@@ -7,3 +7,9 @@
 //!
 //! The full supervision contract is Phase 1; Phase 0 §6 provides the minimal
 //! launch → stream → reconcile needed to prove the walking skeleton.
+
+pub mod launch;
+pub mod tmux;
+
+pub use launch::{harness_token, launch, AgentLaunch};
+pub use tmux::{PaneInfo, TmuxServer};

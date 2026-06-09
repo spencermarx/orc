@@ -12,7 +12,6 @@ name = "fake-agent"
 path = "src/main.rs"
 
 [dependencies]
-crossterm = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

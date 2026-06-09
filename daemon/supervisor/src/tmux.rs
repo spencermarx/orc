@@ -1,0 +1,300 @@
+//! A thin, typed wrapper over the tmux CLI on a **private socket**.
+//!
+//! Each agent runs in its own tmux pane; identity lives in the event log, while pane `@orc_*`
+//! user options are a durable, reconcilable cache (ADR-013). `remain-on-exit` keeps a crashed
+//! agent's pane discoverable (`pane_dead = 1`) so a death is never mistaken for a live agent and the
+//! boot reconcile can rebuild identity from pane metadata.
+//!
+//! Phase 0 uses one tmux session per agent (named by run id) — the minimal topology that proves the
+//! launch → observe → reconcile loop; the product window/pane layout is Phase 4+.
+
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{bail, Context, Result};
+
+/// Field separator for `list-panes` formats (a value that never appears in our fields).
+const FS: char = '\u{1f}';
+
+static SOCKET_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// A handle to a tmux server bound to a private socket.
+#[derive(Debug, Clone)]
+pub struct TmuxServer {
+    socket: String,
+    width: u16,
+    height: u16,
+}
+
+/// One pane as seen by `list-panes`, with its durable `@orc_*` identity cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneInfo {
+    pub pane_id: String,
+    pub pid: i64,
+    pub dead: bool,
+    pub run_id: Option<String>,
+    pub role: Option<String>,
+    pub harness: Option<String>,
+}
+
+impl TmuxServer {
+    /// A server on an explicit socket name (no config file: `-f /dev/null`).
+    pub fn with_socket(socket: impl Into<String>) -> Self {
+        Self {
+            socket: socket.into(),
+            width: 120,
+            height: 40,
+        }
+    }
+
+    /// A server on a unique private socket — for an isolated test or daemon instance.
+    pub fn ephemeral() -> Self {
+        let n = SOCKET_COUNTER.fetch_add(1, Ordering::Relaxed);
+        Self::with_socket(format!("orc-{}-{}", std::process::id(), n))
+    }
+
+    pub fn socket(&self) -> &str {
+        &self.socket
+    }
+
+    fn cmd(&self) -> Command {
+        let mut c = Command::new("tmux");
+        c.args(["-L", &self.socket, "-f", "/dev/null"]);
+        c
+    }
+
+    fn run(&self, args: &[&str]) -> Result<String> {
+        let out = self
+            .cmd()
+            .args(args)
+            .output()
+            .with_context(|| format!("tmux {args:?} (is tmux installed?)"))?;
+        if !out.status.success() {
+            bail!(
+                "tmux {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    /// The name of the holder session that keeps the server alive across agent deaths.
+    const HOLDER: &'static str = "orc-holder";
+
+    /// Whether this server currently has a running tmux process.
+    pub fn is_running(&self) -> bool {
+        self.cmd()
+            .args(["has-session", "-t", Self::HOLDER])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Ensure the server is up with a persistent holder (so the server survives every agent dying)
+    /// and `remain-on-exit` set globally **before** any agent can exit, so a death is always
+    /// observable and reconcilable rather than vanishing.
+    pub fn ensure_started(&self) -> Result<()> {
+        if self.is_running() {
+            return Ok(());
+        }
+        let w = self.width.to_string();
+        let h = self.height.to_string();
+        self.run(&[
+            "new-session",
+            "-d",
+            "-s",
+            Self::HOLDER,
+            "-x",
+            &w,
+            "-y",
+            &h,
+            "--",
+            "sleep",
+            "2147483647",
+        ])?;
+        self.run(&["set-option", "-g", "remain-on-exit", "on"])?;
+        Ok(())
+    }
+
+    /// Launch a program in a fresh pane (a window in the holder server), stamping the durable
+    /// `@orc_*` identity cache. Returns the tmux `pane_id`.
+    pub fn spawn_pane(
+        &self,
+        run_id: &str,
+        role: &str,
+        harness: &str,
+        program: &str,
+        args: &[&str],
+    ) -> Result<String> {
+        self.ensure_started()?;
+        let mut spawn = vec![
+            "new-window",
+            "-t",
+            Self::HOLDER,
+            "-P",
+            "-F",
+            "#{pane_id}",
+            "--",
+            program,
+        ];
+        spawn.extend_from_slice(args);
+        let pane_id = self.run(&spawn)?.trim().to_owned();
+        self.set_pane_opt(&pane_id, "@orc_run_id", run_id)?;
+        self.set_pane_opt(&pane_id, "@orc_role", role)?;
+        self.set_pane_opt(&pane_id, "@orc_harness", harness)?;
+        Ok(pane_id)
+    }
+
+    pub fn set_pane_opt(&self, pane_id: &str, name: &str, value: &str) -> Result<()> {
+        self.run(&["set-option", "-p", "-t", pane_id, name, value])
+            .map(|_| ())
+    }
+
+    pub fn get_pane_opt(&self, pane_id: &str, name: &str) -> Result<Option<String>> {
+        let v = self.run(&["show-options", "-p", "-v", "-t", pane_id, name])?;
+        let v = v.trim();
+        Ok((!v.is_empty()).then(|| v.to_owned()))
+    }
+
+    /// Every pane across the server, with its identity cache — the reconcile substrate.
+    pub fn list_panes(&self) -> Result<Vec<PaneInfo>> {
+        let fmt = format!(
+            "#{{pane_id}}{FS}#{{pane_pid}}{FS}#{{pane_dead}}{FS}#{{@orc_run_id}}{FS}#{{@orc_role}}{FS}#{{@orc_harness}}"
+        );
+        let out = self.run(&["list-panes", "-a", "-F", &fmt])?;
+        let mut panes = Vec::new();
+        for line in out.lines().filter(|l| !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split(FS).collect();
+            if f.len() < 6 {
+                continue;
+            }
+            let opt = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+            panes.push(PaneInfo {
+                pane_id: f[0].to_owned(),
+                pid: f[1].parse().unwrap_or(-1),
+                dead: f[2] == "1",
+                run_id: opt(f[3]),
+                role: opt(f[4]),
+                harness: opt(f[5]),
+            });
+        }
+        Ok(panes)
+    }
+
+    /// Only the agent panes (those carrying an `@orc_run_id`), excluding the holder — the set the
+    /// boot reconcile rebuilds.
+    pub fn agent_panes(&self) -> Result<Vec<PaneInfo>> {
+        Ok(self
+            .list_panes()?
+            .into_iter()
+            .filter(|p| p.run_id.is_some())
+            .collect())
+    }
+
+    /// The pane for a run id, rediscovered from its durable metadata (the boot reconcile path).
+    pub fn find_pane_by_run(&self, run_id: &str) -> Result<Option<PaneInfo>> {
+        Ok(self
+            .list_panes()?
+            .into_iter()
+            .find(|p| p.run_id.as_deref() == Some(run_id)))
+    }
+
+    /// Capture the pane's current visible content (wrapped lines joined).
+    pub fn capture_pane(&self, pane_id: &str) -> Result<String> {
+        self.run(&["capture-pane", "-p", "-J", "-t", pane_id])
+    }
+
+    /// Send literal text (no Enter) — the keystroke route the human and daemon share.
+    pub fn send_text(&self, pane_id: &str, text: &str) -> Result<()> {
+        self.run(&["send-keys", "-t", pane_id, "-l", "--", text])
+            .map(|_| ())
+    }
+
+    /// Press Enter as a separate keystroke (never bundled with the text, so a half-typed line can't
+    /// submit a destructive default).
+    pub fn send_enter(&self, pane_id: &str) -> Result<()> {
+        self.run(&["send-keys", "-t", pane_id, "Enter"]).map(|_| ())
+    }
+
+    pub fn pane_is_dead(&self, pane_id: &str) -> Result<bool> {
+        Ok(self
+            .list_panes()?
+            .iter()
+            .find(|p| p.pane_id == pane_id)
+            .map(|p| p.dead)
+            .unwrap_or(true))
+    }
+
+    pub fn kill_pane(&self, pane_id: &str) -> Result<()> {
+        self.run(&["kill-pane", "-t", pane_id]).map(|_| ())
+    }
+
+    /// Stop the whole server (idempotent — ignores "no server" errors).
+    pub fn kill_server(&self) {
+        let _ = self.cmd().args(["kill-server"]).output();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A test server that always reaps itself.
+    struct Guard(TmuxServer);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.kill_server();
+        }
+    }
+
+    fn server() -> Guard {
+        Guard(TmuxServer::ephemeral())
+    }
+
+    #[test]
+    fn spawn_sets_identity_cache_and_reconciles() {
+        let g = server();
+        let s = &g.0;
+        let pane = s
+            .spawn_pane("run-xyz", "engineer", "fake", "sleep", &["30"])
+            .unwrap();
+
+        // The pane is discoverable and carries its durable identity.
+        let found = s
+            .find_pane_by_run("run-xyz")
+            .unwrap()
+            .expect("pane reconciled by run id");
+        assert_eq!(found.pane_id, pane);
+        assert_eq!(found.role.as_deref(), Some("engineer"));
+        assert_eq!(found.harness.as_deref(), Some("fake"));
+        assert!(!found.dead);
+
+        assert_eq!(
+            s.get_pane_opt(&pane, "@orc_run_id").unwrap().as_deref(),
+            Some("run-xyz")
+        );
+    }
+
+    #[test]
+    fn dead_pane_remains_discoverable() {
+        let g = server();
+        let s = &g.0;
+        // A program that exits immediately; remain-on-exit keeps the pane.
+        let pane = s
+            .spawn_pane("run-dead", "engineer", "fake", "true", &[])
+            .unwrap();
+        // Poll until tmux marks it dead (no sleeps — bounded spin).
+        let mut dead = false;
+        for _ in 0..200 {
+            if s.pane_is_dead(&pane).unwrap() {
+                dead = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(dead, "exited pane should be observable as dead, not vanish");
+        // Still reconcilable by its run id even though dead.
+        assert!(s.find_pane_by_run("run-dead").unwrap().is_some());
+    }
+}

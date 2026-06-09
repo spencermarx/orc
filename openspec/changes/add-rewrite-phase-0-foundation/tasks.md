@@ -38,12 +38,12 @@
 - [x] 4.7 Bind `127.0.0.1` only + origin/token **auth handshake**; reject non-localhost / bad-token test.
 
 ## 5. Test harness + fake-agent (before features)
-- [ ] 5.1 Build the `fake-agent` TTY binary: alternate-screen TUI, bracketed-paste (+ a no-`?2004h` mode), ticking counters/spinners, per-harness permission/question prompts, idle/hang/crash/BEL on script cue; Claude profile emits hooks + transcript JSONL.
-- [ ] 5.2 Launch `fake-agent` through the **same adapter path** a real harness will use.
-- [ ] 5.3 Real-collaborator fixtures: real tmux (private socket), real git (temp repos), real SQLite (temp dbs); setup/teardown helpers.
-- [ ] 5.4 Engine **pure-fold** test scaffold: `(state, event) → (state', commands)` with zero I/O; table-driven.
-- [ ] 5.5 **Virtualized time** + `wait_until` helpers (no sleeps); zero retries on unit/integration/contract lanes.
-- [ ] 5.6 Failure-mode catalogue: scripts + assertions that induce + detect hung / zombie / stalled / orphaned / unanswered.
+- [x] 5.1 Build the `fake-agent` TTY binary: alternate-screen TUI, bracketed-paste (+ a no-`?2004h` mode), ticking counters/spinners, per-harness permission/question prompts, idle/hang/crash/BEL on script cue; Claude profile emits hooks + transcript JSONL.
+- [x] 5.2 Launch `fake-agent` through the **same adapter path** a real harness will use.
+- [x] 5.3 Real-collaborator fixtures: real tmux (private socket), real git (temp repos), real SQLite (temp dbs); setup/teardown helpers.
+- [x] 5.4 Engine **pure-fold** test scaffold: `(state, event) → (state', commands)` with zero I/O; table-driven.
+- [x] 5.5 **Virtualized time** + `wait_until` helpers (no sleeps); zero retries on unit/integration/contract lanes.
+- [x] 5.6 Failure-mode catalogue: scripts + assertions that induce + detect hung / zombie / stalled / orphaned / unanswered.
 
 ## 6. Walking skeleton (threads every layer)
 - [ ] 6.1 Minimal daemon boot sequence: migrate → reconcile against the live tmux fleet → resume; restart re-discovers panes from `@orc_*` options (no loss/dup).

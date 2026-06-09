@@ -33,7 +33,7 @@ orc-api = { path = "daemon/api" }
 orc-harness = { path = "harness/support" }
 
 # Async runtime + web/WS.
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["full", "test-util"] }
 tokio-util = "0.7"
 futures-util = "0.3"
 axum = { version = "0.7", features = ["ws"] }
