@@ -1,7 +1,7 @@
 # ADR-011: Wire reconnect/resume + per-topic monotonic sequence + projection versioning
 
 - **Status:** Accepted (decided in Phase 0)
-- **Source of truth:** [`wire-protocol` spec](../../openspec/changes/add-rewrite-phase-0-foundation/specs/wire-protocol/spec.md)
+- **Source of truth:** [`wire-protocol` spec](../../openspec/specs/wire-protocol/spec.md)
 - **Supplements:** [high-level plan §5.4](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
 
 ## Context

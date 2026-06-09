@@ -1,7 +1,7 @@
 # ADR-004: Parametric supervised-worker protocol
 
 - **Status:** Proposed
-- **Source of truth:** [`domain-model` spec](../../openspec/changes/add-rewrite-phase-0-foundation/specs/domain-model/spec.md)
+- **Source of truth:** [`domain-model` spec](../../openspec/specs/domain-model/spec.md)
 - **Supplements:** [high-level plan §6](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
 
 ## Context

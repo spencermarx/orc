@@ -1,7 +1,7 @@
 # ADR-006: Supervision liveness-facts vs engine health-policy
 
 - **Status:** Accepted (decided in Phase 0)
-- **Source of truth:** [`agent-test-harness` spec](../../openspec/changes/add-rewrite-phase-0-foundation/specs/agent-test-harness/spec.md)
+- **Source of truth:** [`agent-test-harness` spec](../../openspec/specs/agent-test-harness/spec.md)
 - **Supplements:** [high-level plan §7](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
 
 ## Context
