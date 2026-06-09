@@ -7,10 +7,10 @@
 > FE half of §6 can start against the generated `protocol/` types as soon as §4 lands.
 
 ## 1. Clean-slate cutover (FIRST)
-- [ ] 1.1 Delete v1 implementation: `packages/cli`, `packages/commands`, `packages/personas`, the empty `packages/{api,core,hub,ui,web,tui,desktop-mobile,shared-types}` stubs, `config.toml`/`config.local.toml` (v1 schema), `docs/*` (v1), and legacy command dirs (e.g. `.windsurf`).
-- [ ] 1.2 Retire the 14 v1 capability specs under `openspec/specs/*` and the stale `add-worktree-setup-hook` change (wholesale retirement — no per-requirement deltas).
-- [ ] 1.3 Delete the parked `recovery/orcd-prior-rewrite` branch (user-confirmed).
-- [ ] 1.4 Rewrite `README.md`, `CLAUDE.md`, and `migrations/` to describe the new daemon + web-app architecture (no stale "outdated" banners; sourced from the high-level plan).
+- [x] 1.1 Delete v1 implementation: `packages/cli`, `packages/commands`, `packages/personas`, the empty `packages/{api,core,hub,ui,web,tui,desktop-mobile,shared-types}` stubs, `config.toml`/`config.local.toml` (v1 schema), `docs/*` (v1), and legacy command dirs (e.g. `.windsurf`).
+- [x] 1.2 Retire the 14 v1 capability specs under `openspec/specs/*` and the stale `add-worktree-setup-hook` change (wholesale retirement — no per-requirement deltas).
+- [x] 1.3 Delete the parked `recovery/orcd-prior-rewrite` branch (user-confirmed).
+- [x] 1.4 Rewrite `README.md`, `CLAUDE.md`, and `migrations/` to describe the new daemon + web-app architecture (no stale "outdated" banners; sourced from the high-level plan).
 
 ## 2. Workspace foundation
 - [ ] 2.1 Create the monorepo layout: `daemon/` (Rust cargo workspace: `supervisor/ engine/ store/ cost/ api/`), `protocol/`, `app/`, `shell-native/`, `personas/`, `harness/`, `e2e/`, `docs/`.

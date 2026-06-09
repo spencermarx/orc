@@ -21,278 +21,167 @@ Keep this managed block so 'openspec update' can refresh the instructions.
 
 <!-- OPENSPEC:END -->
 
-
-# Migration Changelog
-
-After modifying orc's config schema (`config.toml`, `doctor.sh`), CLI commands, or persona files, update `migrations/CHANGELOG.md`. Entry format instructions are in the HTML comment at the top of that file.
-
 ## What Orc Is
 
-Orc is a lightweight SDLC framework for AI coding agents. It orchestrates the full software development lifecycle — **plan, build, review, deliver** — across multiple projects, adapted to each project's tools and workflow. Every lifecycle phase is a configurable hook: users specify *what tool to use* and *when to involve them*, expressed as natural language interpreted by agents.
+Orc is a lightweight SDLC framework that orchestrates a hierarchy of AI coding agents (Claude Code,
+OpenCode, Codex, Gemini) across the **plan → build → review → deliver** lifecycle. It is a **local-first
+web application sitting on a long-running Rust daemon**. The daemon owns a private tmux server, launches
+each agent CLI as a **long-lived interactive session inside a tmux pane** (never `claude -p`), drives it
+by sending prompts over tmux, observes it through each harness's richest signal, tracks every process's
+health, persists state in **SQLite**, and pushes typed live updates to the UI over a **localhost
+WebSocket**. The UI is a **React + TanStack + Tailwind v4** single-page app, wrapped by **Tauri 2** for
+native desktop (and a responsive mobile companion).
 
-It uses **tmux** for session management, **git worktrees** for isolation, **Beads** (Dolt-backed) for work tracking, and **markdown** for agent behavior. Planning tools (OpenSpec, Kiro, design docs) plug in via `plan_creation_instructions`. Review tools plug in via `review_instructions`. Delivery pipelines are described in `on_completion_instructions`. The coding work is performed by agentic CLIs (Claude Code, OpenCode, Codex, etc.) running in isolated worktrees.
+Three things define the product:
 
-Core philosophy: shell over runtime, markdown is the control plane, beads are the only state, propose don't act.
+1. **Reliability is the product.** No agent session may ever silently become hung, zombie, stalled,
+   orphaned, or left with an unanswered question. Every process is, at all times, in a known typed state
+   with a defined exit. This invariant is engine-enforced and proven by tests that deterministically
+   induce each failure mode.
+2. **One surface, two faces.** Conversation and live agent output are the same stream; the human is
+   inserted only where judgment matters.
+3. **Harness-agnostic.** Orc drives an underlying agent CLI; it never becomes one. Agents run in tmux
+   rather than coupling to any single vendor's SDK — but each adapter observes its agent through that
+   harness's richest channel.
+
+The authoritative architecture is `v2-specs/_planning/orc-rewrite-high-level-plan.md`; the design source
+of truth for any UI is `v2-specs/Orc Design Specification.md`.
 
 ## Architecture
 
-Four-tier agent hierarchy:
-
-1. **Root Orchestrator** — conversational session coordinating across projects. Optional; skip with `orc <project>` for single-project work.
-2. **Project Orchestrator** — receives user requests, decomposes them into goals, dispatches goal orchestrators, monitors goal-level progress. Never writes code or manages engineers directly.
-3. **Goal Orchestrator** — owns one goal (feature/bug/task). Runs in a dedicated git worktree checked out to the goal branch. Spawns a planner to decompose the goal into beads, dispatches engineers, manages the review loop, fast-forward merges approved beads to the goal branch, and handles delivery.
-4. **Engineers** — autonomous agent sessions in isolated git worktrees, each assigned a single bead.
-
-Ephemeral sub-agents: **Planner** (decomposes goals into beads during planning), **Configurator** (guides project config setup via `orc setup`), **Reviewer** (reviews bead output).
-
-### Branch Topology
-
-Each goal gets a dedicated branch using configurable type-based prefixes (`feat/`, `fix/`, `task/`). Bead worktrees branch from the goal branch. Approved beads fast-forward merge back into the goal branch. The system never merges to main unless the user explicitly requests it.
+One daemon (`orcd`) with four internal modules and a **one-way dependency graph**
+(`supervisor → engine`, `api → store → engine`), built as a Rust cargo workspace:
 
 ```
-main ──────────────────────────────────────────→
-  └── fix/auth-bug ────────────────────────────→
-        ├── work/auth-bug/bd-a1b2 → ff-merge
-        └── work/auth-bug/bd-c3d4 → ff-merge
-                                        ↓
-                                  User reviews or PR
+  Tauri 2 shell (native)          ┌──────────── ORC DAEMON (orcd) ─────────────┐
+  ┌───────────────────────┐       │  api/        WS + HTTP, multi-client,       │
+  │  Web UI (React SPA)    │◄────► │              backpressure, auth handshake   │
+  │  TanStack + Tailwind4  │  WS   │  store/      SQLite write model + activity/ │
+  │  one localhost socket  │ 127.  │              outbox log + read projections  │
+  └───────────────────────┘ 0.0.1 │  engine/     PURE FOLD (state,event)→        │
+       desktop + mobile           │              (state',commands); all judgment │
+                                  │  supervisor/ EFFECTS: private tmux server,   │
+                                  │              panes, adapters, liveness facts  │
+                                  └────────────────────│───────────────────────┘
+                                                       ▼  one pane = one agent
+                                              tmux panes (interactive agent CLIs,
+                                              each in its own git worktree)
 ```
 
-### Delivery
+- **The engine is a pure fold** `(state, event) → (state', commands)` that touches no tmux/SQLite/WS and
+  is therefore exhaustively testable without I/O. Effects live **only** in `supervisor/` and `api/`.
+- **Supervision emits raw typed `LivenessFact`s**; the engine's `HealthPolicy` folds facts + per-project
+  timeouts into domain health (Working ↔ Idle/Awaiting → Stalled → auto-respawn → Dead). The supervisor
+  never decides "Stalled."
+- **State is CQRS-lite, not full event sourcing**: a normalized typed write model is the system of
+  record; an append-only `activity_log`/outbox table captures domain events (the War Log + the WS delta
+  source). Correctness-critical state (review-round counter, condition state) lives in authoritative
+  columns; any read model affecting a live UI promise is updated synchronously in the same transaction.
+- **The domain model is the single source of truth; the wire protocol is generated from it** via `ts-rs`,
+  guarded by a drift gate + round-trip + `never`-default tests. OpenSpec specs are the canonical decision
+  record; ADRs in `./docs/adr/` are supplementary and link to the specs.
+- **Personas stay markdown** (system-prompt-layered) and **config stays natural-language hooks** routed at
+  lifecycle moments, never parsed. The engine reifies only deterministic orchestration as typed code.
 
-Two modes when a goal completes:
-- **Configured delivery** (`on_completion_instructions` set): Goal orchestrator executes the delivery pipeline directly — push, PR, ticket updates, etc.
-- **Manual review** (default, `on_completion_instructions` empty): Goal branch is presented for user inspection.
-
-State model uses exactly three primitives: **Beads** (Dolt DB at `{project}/.beads/`), **`.worker-status`** (plain text signal per worktree), and **`.worker-feedback`** (review output per worktree).
-
-## Project Structure
+## Repository Structure
 
 ```
 orc/
-├── assets/
-│   └── orc-ascii.txt                # ASCII art
-├── config.toml                      # Committed defaults
-├── config.local.toml                # User overrides (gitignored)
-├── projects.toml                    # Project registry (gitignored)
-├── migrations/
-│   └── CHANGELOG.md                 # Migration guide (all versions)
-├── packages/
-│   ├── cli/                         # The `orc` command (bash scripts)
-│   │   ├── bin/orc                  # Entry point (positional routing)
-│   │   └── lib/                     # Subcommand scripts + _common.sh
-│   │       ├── adapters/            # Per-CLI adapters (claude.sh, codex.sh, etc.)
-│   │       ├── doctor.sh            # Config validation and migration
-│   │       ├── notify.sh            # Notification viewer
-│   │       └── setup.sh             # Guided project config setup
-│   ├── commands/                    # Slash commands for agent CLIs
-│   │   ├── _canonical/              # Single-source command definitions (all CLIs)
-│   │   ├── claude/orc/              # Legacy Claude commands (symlinked)
-│   │   └── windsurf/                # Legacy Windsurf commands (symlinked)
-│   └── personas/                    # Default persona markdown files
-│       ├── root-orchestrator.md
-│       ├── orchestrator.md
-│       ├── goal-orchestrator.md
-│       ├── engineer.md
-│       ├── reviewer.md
-│       ├── planner.md
-│       └── configurator.md
-└── openspec/                        # Change proposals and specifications
+├─ daemon/                 # orc daemon — Rust cargo workspace
+│   ├─ supervisor/         # EFFECTS: tmux server, panes, adapters, write path, liveness facts
+│   ├─ engine/             # PURE FOLD: lifecycle, gates, conditions, health policy, review loop
+│   ├─ store/              # SQLite write model + activity/outbox log + projections
+│   ├─ cost/               # cost bounded context (telemetry ingest, rollups, availability union)
+│   └─ api/                # WS/HTTP server, multi-client fan-out, backpressure, auth handshake
+├─ protocol/               # single-source-of-truth wire schema + generated TS (ts-rs)
+├─ app/                    # React SPA (TanStack + Tailwind v4); shared core + two layout shells
+├─ shell-native/           # Tauri 2 project (wraps app/, packaging, OS integration)
+├─ personas/               # markdown personas (control plane)
+├─ harness/                # fake-agent, fixtures, behavioral-contract suite, helpers
+├─ e2e/                    # Playwright (web build) + nightly native-shell lane
+├─ docs/                   # architecture, ADRs (./docs/adr/), t-specs
+└─ openspec/               # change proposals and specifications (source of truth for decisions)
 ```
-
-Registered projects get an optional `.orc/` dir for overrides, `.beads/` for state, and `.worktrees/` (gitignored) for engineer workspaces.
 
 ## Tech Stack
 
 | Component | Technology |
 |-----------|------------|
-| Monorepo | NX (integrated mode) |
-| Package Manager | pnpm |
-| CLI | Pure bash scripts (no build step) |
-| Personas | Pure markdown (no runtime dependencies) |
-| Slash commands | Markdown (installed via symlinks) |
-| Work tracking | Beads (Dolt database, MySQL-compatible) |
-| Board visualization | Configurable (Abacus, etc.) with built-in fallback |
-| Session management | tmux |
-| Agent adapter | Sourced-script adapters per CLI (`packages/cli/lib/adapters/`) |
-| Delivery | `gh` CLI for PR creation (optional) |
+| Backend daemon | Rust (tokio + axum + rusqlite single-writer actor + portable-pty fallback) |
+| Wire codegen | `ts-rs` (Rust domain model → generated TypeScript, drift-gated) |
+| Frontend | React + Vite + TanStack Router + TanStack Query v5 + Zustand |
+| Styling | Tailwind v4 (`@theme` tokens, `cva` variants, `@custom-variant` dark; no raw CSS) |
+| Native shell | Tauri 2 (desktop + responsive mobile companion) |
+| Transport | localhost WebSocket (`ws://127.0.0.1:<port>`), origin/token handshake |
+| Process host | tmux (private socket) — invisible transport + human-attach surface |
+| State | SQLite (WAL) — typed write model + append-only activity/outbox log |
+| Personas | Pure markdown (system-prompt-layered) |
+| Test harness | `fake-agent` deterministic TTY binary; real tmux/git/SQLite collaborators |
+| E2E | Playwright against the localhost web build |
+| Monorepo | Cargo workspace (Rust) + pnpm workspace (TypeScript) |
 
 ## Build & Development Commands
 
 ```bash
-# Setup
-git clone https://github.com/thefinalsource/orc.git
-cd orc && pnpm install
-pnpm orc:install              # Symlinks `orc` to PATH, creates config, installs commands
+# Rust daemon (single entry per verb)
+cargo build --workspace          # build the daemon
+cargo test  --workspace          # unit + integration lanes
+cargo clippy --workspace -- -D warnings   # lint
+cargo fmt --all                  # format
 
-# CLI (no build step — bash scripts)
-# Edit scripts directly in packages/cli/lib/
-
-# Personas (no build step — markdown)
-# Edit directly in packages/personas/
+# TypeScript app (pnpm workspace)
+pnpm install
+pnpm -r build                    # build app + protocol
+pnpm -r test                     # component lane (Vitest)
+pnpm -r lint                     # eslint
+pnpm e2e                         # Playwright against the localhost web build
 ```
-
-## CLI Commands
-
-### Navigation (positional arguments)
-
-```bash
-orc                            # Root orchestrator (create or attach)
-orc <project>                  # Project orchestrator (create or attach)
-orc <project> <bead>           # Attach to worktree (engineering plane)
-```
-
-### Admin (explicit subcommands)
-
-```bash
-orc init                       # First-time setup + install slash commands
-orc add <key> <path>           # Register project + install commands
-orc remove <key>               # Unregister a project
-orc list                       # Show registered projects
-orc status                     # Dashboard: projects, goals, workers (goal-grouped)
-orc halt <project> <bead>      # Stop an engineer
-orc teardown [project] [bead]  # Hierarchical cleanup (bead, project, or all)
-orc config [project]           # Open config in $EDITOR
-orc board <project>            # Open board view
-orc leave                      # Detach from tmux
-orc doctor [--fix|--interactive]  # Validate config, fix renames, or interactive migration
-orc notify [--all|--clear|--goto N]  # View and navigate notifications
-orc setup <project>            # Guided project config setup
-```
-
-### Internal (still work, hidden from help)
-
-```bash
-orc spawn <project> <bead>     # Create worktree + launch engineer
-orc spawn-goal <project> <goal> # Launch goal orchestrator
-orc review <project> <bead>    # Launch review pane in worktree
-```
-
-Exit codes: `0` success, `1` usage error, `2` state error, `3` project not found.
-
-## Slash Commands (installed per agent CLI)
-
-| Command | Role | Workflow |
-|---------|------|----------|
-| `/orc` | Any | Orientation: your role, available commands, state |
-| `/orc:status` | Any | Run `orc status`, highlight actionable items |
-| `/orc:plan` | Project Orch | Decompose request into goals with named branches |
-| `/orc:dispatch` | Project/Goal Orch | Spawn goal orchestrators or engineers for ready beads |
-| `/orc:check` | Project/Goal Orch | Poll status → handle review/blocked/found/dead |
-| `/orc:complete-goal` | Goal Orch | Trigger delivery when all beads and goal-level review are complete |
-| `/orc:view` | Orchestrator | Create/adjust tmux layouts for monitoring |
-| `/orc:done` | Engineer | Self-review → signal review → STOP |
-| `/orc:blocked` | Engineer | Signal blocked with reason → STOP |
-| `/orc:feedback` | Engineer | Read .worker-feedback → fix → re-signal → STOP |
-| `/orc:leave` | Any | Report state → detach from tmux |
-
-Commands are installed by `orc init` (into orc repo), `orc add` (into projects), and `orc spawn` (into worktrees).
-
-## Configuration
-
-Resolution order (most specific wins): `{project}/.orc/config.toml` > `config.local.toml` > `config.toml`
-
-Key config sections:
-
-```toml
-[branching]
-strategy = ""                  # Natural language branch naming preference
-                               # Default: feat/, fix/, task/ + ticket prefix if available
-
-[worktree]
-setup_instructions = ""        # Project-specific bootstrapping for new worktrees
-                               # e.g., "Run pnpm install. Copy .env from {project_root}."
-
-[planning.goal]
-plan_creation_instructions = ""
-bead_creation_instructions = ""
-when_to_involve_user_in_plan = ""
-
-[dispatch.goal]
-assignment_instructions = ""
-
-[approval]
-ask_before_dispatching = "ask"
-ask_before_reviewing = "auto"
-ask_before_merging = "ask"
-
-[delivery.goal]
-on_completion_instructions = ""
-when_to_involve_user_in_delivery = ""
-
-[notifications]
-system = false
-sound = false
-
-[updates]
-check_on_launch = true
-```
-
-The goal orchestrator uses `/orc:complete-goal` which reads delivery settings.
-
-Persona resolution: `{project}/.orc/{role}.md` > `{orc-repo}/packages/personas/{role}.md`
-
-Project personas are ADDITIVE — they layer on top of CLAUDE.md, .claude/ rules, and existing AI config.
-
-## Prerequisites
-
-`bd` (Beads), `tmux` (3.0+), `git`, `bash` (3.2+), an agent CLI (`claude`/`opencode`/`codex`).
 
 ## Code Conventions
 
-- **Shell over runtime**: if bash can do it, don't write TypeScript
-- **Markdown is the control plane**: agent behavior lives in `.md` files, not application code
-- Conventional commits: `<type>(<scope>): <description>` (feat, fix, docs, style, refactor, test, chore)
-- TypeScript (where used): strict mode, ESM only, `type` over `interface`, no `any`, exhaustive switch with `never` default
-- Naming: kebab-case files, camelCase identifiers, kebab-case commands
-- Testing: Detroit school — test observable behavior, use real dependencies, mock only external systems
-- **Cross-OS**: no `readlink -f`, no `grep -P`, portable `mktemp`, `$OSTYPE` for sed -i
+- **Strong typing always.** Discriminated unions mirrored across the wire (Rust serde ↔ generated TS),
+  exhaustive `match`/`switch` with a `never`/no-catch-all default, branded primitives. Never a
+  stringly-typed/`any` blob where a precise type is knowable.
+- **Functional core, imperative shell.** The engine is a pure fold with zero I/O; effects live only in
+  `supervisor/` and `api/`. Illegal states are unrepresentable (or rejected by a validating constructor).
+- **DRY.** One definition per concept — the parametric supervised-worker protocol is modeled once and
+  instantiated per tier; conditions and lifecycle phases are data-driven descriptors, not scattered
+  conditionals.
+- **Direct cutover, no dead code.** Every replaced artifact is deleted in the same change that replaces
+  it. No migration shims, dual-writes, compat flags, shadow stores, or `*-old`/`*-legacy` files. Docs are
+  rewritten, not annotated. The `no-v1-survivors` CI gate enforces this and fails on any `v2`-named
+  product artifact.
+- **The domain model is the source of truth; the wire is generated from it.** Never hand-author a wire
+  type independently of the model.
+- **React render/logic separation + Storybook-first.** Presentational components (no logic) / hooks /
+  plain-TS domain / anti-corruption gateways; verify shared components in Storybook before wiring to data.
+- **Tailwind v4 only.** Utilities + `@theme` tokens + `cva` variants; `styles.css` holds only
+  `@theme`/`@keyframes`/`@layer base`. No hand-rolled class definitions or `[data-*]` cascade overrides.
+- Conventional commits: `<type>(<scope>): <description>` (feat, fix, docs, test, chore, build, ci, refactor).
+- Naming: kebab-case files, camelCase TS identifiers, snake_case Rust; **no `v2` in any product naming**
+  (daemon `orcd`, wire schema `protocol`, app `app`, native shell `shell-native`).
 
-## The Review Loop
+## Testing
 
-Two-plane model: each worktree window has an engineering pane (persistent) and a review pane (ephemeral, right side, 40%). Engineers signal `review` via `.worker-status` → goal orchestrator creates review pane → reviewer writes verdict to `.worker-feedback` → if approved, bead is fast-forward merged to goal branch and worktree is torn down → if not approved, review pane destroyed, engineer gets feedback and re-signals → repeats up to `max_rounds` (default 3) then escalates to human.
+Khorikov classical/Detroit school: **real collaborators** (real tmux on a private socket, real git in
+temp repos, real SQLite in temp DBs); mock only true externals. Shape ≈ Unit 35% · Integration 40% ·
+Contract 5% · Component 15% · E2E 5%.
 
-Review mode is configurable via `[review.dev]` (bead-level) and `[review.goal]` (goal-level) config sections with `review_instructions` fields.
+- **`fake-agent` is the keystone**: a deterministic TTY binary held to the real-CLI fidelity bar
+  (alt-screen, bracketed-paste, ticking counters, permission menus, hang/crash/BEL; Claude profile emits
+  hooks + transcript JSONL), launched through the same adapter path a real harness uses.
+- **No sleeps anywhere** — use `wait_until` + virtualized time; zero retries on the unit/integration/
+  contract lanes.
+- **Contract tests:** wire schema is the single source of truth → drift gate + round-trip +
+  `never`-default tests.
+- **The engine (pure fold) gets exhaustive table-driven tests** with zero I/O.
+- **E2E:** Playwright against the real localhost web build + real daemon + `fake-agent` fleet.
 
-## Approval Policy
+## Architecture Decision Records
 
-Three configurable gates: `ask_before_dispatching`, `ask_before_reviewing`, `ask_before_merging`. Each can be `"ask"` (human confirms) or `"auto"` (orchestrator proceeds). Defaults: ask_before_dispatching=ask, ask_before_reviewing=auto, ask_before_merging=ask. Always escalates on: blocked engineers, max review rounds, merge conflicts, out-of-scope discoveries.
-
-Delivery is controlled via `[delivery.goal] on_completion_instructions`. When set, the goal orchestrator executes the delivery pipeline (push, PR, etc.). When empty (default), the goal branch is presented for user inspection. The system never merges to the project's main/default branch unless the user explicitly requests it.
-
-## tmux Layout
-
-All agents in one tmux session (`orc`). Each goal gets its own window with the goal orchestrator as pane 0 (left/main) and engineers splitting in on the right:
-
-```
-orc                              ← Root orchestrator (window)
-status                           ← Dashboard (window)
-{project}                        ← Project orchestrator (window)
-{project}/{goal}                 ← Goal window (main-vertical layout)
-  ├── pane 0: Goal orchestrator   (title: "goal: <name>", persistent, left ~60%)
-  ├── pane N: Engineer            (title: "eng: <bead>", right column)
-  ├── pane N+1: Engineer          (title: "eng: <bead>", right column)
-  └── pane N+2: Reviewer          (title: "review: ...", ephemeral, splits vertically below its eng pane)
-{project}/board                  ← Board view (window)
-```
-
-### Pane Overflow
-
-When a window cannot fit another pane (below `layout.min_pane_width` or `layout.min_pane_height` thresholds), the system creates overflow windows with a `:N` suffix (e.g., `{project}:2`, `{project}/{goal}:2`). Teardown cleans up overflow windows automatically.
-
-### Pane Navigation
-
-Panes are identified by their titles (`goal: <name>`, `eng: <bead>`, `review: <project>/<bead>`). Use `tmux list-panes -t orc:<window> -F '#{pane_index}:#{pane_title}'` to find specific panes. The review pane splits vertically below its engineer pane (40% height) and is destroyed after each review round.
-
-### Layout Configuration
-
-```toml
-[layout]
-min_pane_width = 40    # Minimum columns before overflow
-min_pane_height = 10   # Minimum rows before overflow
-```
-
-Status bar shows aggregate health (goal count + worker states). Window names are stable identifiers — status indicators (● ✓ ✗) are rendered via `@orc_status` user option in the window-status-format, not embedded in names. Pane borders show titles. Activity monitoring highlights active windows. The `orc status` dashboard groups workers under their parent goal for hierarchical visibility.
+OpenSpec capability specs are the canonical decision record. A supplementary ADR register lives under
+`./docs/adr/` (ADR-001…ADR-014); each record is a titled, status-bearing stub that **links to** the
+authoritative spec rather than restating it.
 
 <!-- OCR:START -->
 # Open Code Review Instructions

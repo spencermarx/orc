@@ -1,6 +1,0 @@
-{
-  "name": "@orc/cli",
-  "version": "0.2.10",
-  "private": true,
-  "description": "The orc command — pure bash CLI for multi-project agent orchestration"
-}
