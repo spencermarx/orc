@@ -18,3 +18,5 @@ projects.toml
 
 # pnpm
 pnpm-lock.yaml
+
+v2-specs/_planning/next-prompt.md
