@@ -52,6 +52,6 @@
 - [x] 6.4 An **e2e test** (Playwright against the localhost web build + real daemon + `fake-agent`) asserts the full slice green.
 
 ## 7. Validation
-- [ ] 7.1 `openspec validate add-rewrite-phase-0-foundation --strict` passes.
-- [ ] 7.2 All CI lanes + both gates (`no-v1-survivors`, wire-drift) green on a fresh checkout.
-- [ ] 7.3 Update the ADR stubs touched by Phase 0 (010 backend, 011 wire, 006 engine split, 013 harness, 014 cutover) from stub → decided, each linking its authoritative spec.
+- [x] 7.1 `openspec validate add-rewrite-phase-0-foundation --strict` passes.
+- [x] 7.2 All CI lanes + both gates (`no-v1-survivors`, wire-drift) green on a fresh checkout.
+- [x] 7.3 Update the ADR stubs touched by Phase 0 (010 backend, 011 wire, 006 engine split, 013 harness, 014 cutover) from stub → decided, each linking its authoritative spec.

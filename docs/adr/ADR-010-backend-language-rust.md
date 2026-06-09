@@ -1,6 +1,6 @@
 # ADR-010: Backend language = Rust
 
-- **Status:** Proposed
+- **Status:** Accepted (decided in Phase 0)
 - **Source of truth:** [`workspace-foundation` spec](../../openspec/changes/add-rewrite-phase-0-foundation/specs/workspace-foundation/spec.md)
 - **Supplements:** [high-level plan §5.6](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
 

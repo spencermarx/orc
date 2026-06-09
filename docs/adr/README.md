@@ -12,15 +12,15 @@ competing source.
 | [003](ADR-003-conditions-as-data.md) | Conditions as data-driven descriptors | Proposed | `domain-model` |
 | [004](ADR-004-parametric-supervised-worker.md) | Parametric supervised-worker protocol | Proposed | `domain-model` |
 | [005](ADR-005-lifecycle-phases-as-data.md) | Lifecycle phases as data | Proposed | `domain-model` |
-| [006](ADR-006-liveness-facts-vs-health-policy.md) | Supervision liveness-facts vs engine health-policy | Proposed | `agent-test-harness` |
+| [006](ADR-006-liveness-facts-vs-health-policy.md) | Supervision liveness-facts vs engine health-policy | **Accepted** | `agent-test-harness` |
 | [007](ADR-007-cost-bounded-context.md) | Cost as a bounded context | Proposed | cost capability (Phase 3) |
 | [008](ADR-008-anti-slop-typed-primitives.md) | Anti-slop as enforceable typed primitives | Proposed | design system (Phase 4) |
 | [009](ADR-009-shared-core-two-shells.md) | Shared core + two responsive shells | Proposed | shell (Phase 4) |
-| [010](ADR-010-backend-language-rust.md) | Backend language = Rust | Proposed | `workspace-foundation` |
-| [011](ADR-011-wire-resume-monotonic-sequence.md) | Wire reconnect/resume + monotonic sequence | Proposed | `wire-protocol` |
+| [010](ADR-010-backend-language-rust.md) | Backend language = Rust | **Accepted** | `workspace-foundation` |
+| [011](ADR-011-wire-resume-monotonic-sequence.md) | Wire reconnect/resume + monotonic sequence | **Accepted** | `wire-protocol` |
 | [012](ADR-012-layered-react-storybook-first.md) | Layered React + Storybook-first | Proposed | app (Phase 4) |
-| [013](ADR-013-per-harness-strategies-tmux-lifecycle.md) | Per-harness state strategies + tmux lifecycle | Proposed | `agent-test-harness` |
-| [014](ADR-014-direct-cutover-no-v1-survivors.md) | Direct-cutover + no-v1-survivors gate | Proposed | `clean-slate-cutover` |
+| [013](ADR-013-per-harness-strategies-tmux-lifecycle.md) | Per-harness state strategies + tmux lifecycle | **Accepted** | `agent-test-harness` |
+| [014](ADR-014-direct-cutover-no-v1-survivors.md) | Direct-cutover + no-v1-survivors gate | **Accepted** | `clean-slate-cutover` |
 
-Phase 0 flips ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to *Accepted* as their
-specs are implemented (see the change `tasks.md` §7).
+Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
+their specs are implemented and verified (see the change `tasks.md` §7).

@@ -1,6 +1,6 @@
 # ADR-014: Direct-cutover discipline + the no-v1-survivors CI gate
 
-- **Status:** Proposed
+- **Status:** Accepted (decided in Phase 0)
 - **Source of truth:** [`clean-slate-cutover` spec](../../openspec/changes/add-rewrite-phase-0-foundation/specs/clean-slate-cutover/spec.md)
 - **Supplements:** [high-level plan §1.1](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
 
