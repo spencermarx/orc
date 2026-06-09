@@ -1,9 +1,9 @@
 // `@orc/protocol` — the generated TypeScript wire types.
 //
 // The contents of `bindings/` are generated from the Rust `orc-protocol` crate via `ts-rs` and are
-// guarded by a drift gate (`scripts/check-wire-drift.sh`). Never hand-edit them. This barrel
-// re-exports them so the app imports a single typed surface: `import type { ... } from "@orc/protocol"`.
+// guarded by the wire-drift gate (`scripts/check-wire-drift.sh`). Never hand-edit them. This barrel
+// re-exports the whole typed vocabulary so the app imports a single surface:
 //
-// Populated in Phase 0 §4 once the bindings are generated.
+//   import type { ServerMessage, ClientMessage, Topic, Seq } from "@orc/protocol";
 
-export {};
+export type * from "./bindings/index";

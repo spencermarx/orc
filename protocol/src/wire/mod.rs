@@ -1,5 +1,16 @@
 //! `wire` — the typed daemon↔UI envelope (Command / Query / Subscribe·Event), derived from the
-//! [`crate::domain`] model and generated to TypeScript via `ts-rs`.
+//! [`crate::domain`] model and generated to TypeScript via `ts-rs` (drift-gated).
 //!
-//! Implemented in Phase 0 §4 (envelope, codegen + drift gate, round-trip + `never`-default tests,
-//! resume cursor, idempotency).
+//! See [`envelope`] for the [`ClientMessage`]/[`ServerMessage`] discriminated unions and [`topic`]
+//! for the [`Topic`]/[`Seq`] resume-cursor types. The committed `protocol/bindings/` are generated
+//! by the `export_bindings` test (`protocol/tests/export_bindings.rs`); CI's wire-drift gate fails
+//! on any divergence.
+
+mod envelope;
+mod topic;
+
+pub use envelope::{
+    ClientMessage, Command, CommandOutcome, CommandResult, Delta, Query, QueryKind, QueryResult,
+    QueryResultKind, ServerMessage, Snapshot, Subscribe, Unsubscribe, WireError,
+};
+pub use topic::{Seq, Topic};

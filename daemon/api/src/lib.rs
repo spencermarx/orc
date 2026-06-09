@@ -3,5 +3,15 @@
 //! localhost-only origin/token auth handshake.
 //!
 //! `api` depends on `store` and `engine` (`api → store → engine`) and serializes the `protocol`
-//! wire types. Phase 0 §4 implements the envelope, resume cursor, idempotency, fan-out, and auth;
-//! §6 wires it into the walking skeleton.
+//! wire types. Phase 0 §4 implements the reusable mechanisms below; §6 wires them into the
+//! walking-skeleton WS server.
+
+pub mod auth;
+pub mod cursor;
+pub mod hub;
+pub mod idempotency;
+
+pub use auth::{bind_addr, AuthConfig, AuthError, BIND_ADDR};
+pub use cursor::TopicLog;
+pub use hub::{ClientId, Hub};
+pub use idempotency::{Applied, IdempotencyRegistry};

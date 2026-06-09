@@ -1,0 +1,60 @@
+// §4.3 (TypeScript direction) — type-level wire contract test, checked by `tsc --noEmit`.
+//
+// Proves the "deserialize in TypeScript" direction: sample JSON values (exactly what the Rust side
+// serializes) must conform to the generated types, and an exhaustive `switch` over the envelope tag
+// has a `never` default — so adding a Rust variant (and regenerating) breaks this until handled.
+
+import type { ClientMessage, ServerMessage } from "./bindings/index";
+
+// Values the daemon sends — must conform to ServerMessage.
+const fromDaemon: ServerMessage[] = [
+  { type: "CommandResult", data: { id: "c1", outcome: { outcome: "Applied" } } },
+  { type: "CommandResult", data: { id: "c2", outcome: { outcome: "Duplicate" } } },
+  { type: "QueryResult", data: { id: "q1", kind: { query: "DaemonStatus", version: "0.0.0", agents: 1 } } },
+  { type: "Snapshot", data: { topic: { topic: "Fleet" }, seq: 0 } },
+  {
+    type: "Delta",
+    data: {
+      topic: { topic: "AgentStream", run: "r1" },
+      seq: 1,
+      event: { event: "AgentOutput", run: "r1", chunk: "hi" },
+    },
+  },
+  { type: "Error", data: { error: "Unauthorized" } },
+];
+
+// Values a client sends — must conform to ClientMessage.
+const toDaemon: ClientMessage[] = [
+  {
+    type: "Command",
+    data: { id: "c1", idempotency_key: "k1", kind: { command: "Ping", nonce: "n" } },
+  },
+  { type: "Query", data: { id: "q1", kind: { query: "DaemonStatus" } } },
+  { type: "Subscribe", data: { topic: { topic: "AgentStream", run: "r1" }, from: 7 } },
+  { type: "Unsubscribe", data: { topic: { topic: "Fleet" } } },
+];
+
+// Exhaustive narrowing with a `never` default — no catch-all arm.
+function handle(msg: ServerMessage): string {
+  switch (msg.type) {
+    case "CommandResult":
+      return msg.data.id;
+    case "QueryResult":
+      return msg.data.id;
+    case "Snapshot":
+      return String(msg.data.seq);
+    case "Delta":
+      return String(msg.data.seq);
+    case "Error":
+      return msg.data.error;
+    default: {
+      const _never: never = msg;
+      return _never;
+    }
+  }
+}
+
+// Reference the bindings so unused-symbol lints stay quiet; this file emits nothing.
+void fromDaemon;
+void toDaemon;
+void handle;

@@ -14,5 +14,5 @@
     "noEmit": true,
     "forceConsistentCasingInFileNames": true
   },
-  "include": ["index.ts", "bindings/**/*.ts"]
+  "include": ["index.ts", "contract.test-d.ts", "bindings/**/*.ts"]
 }

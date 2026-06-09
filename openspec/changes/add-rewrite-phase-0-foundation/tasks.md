@@ -29,13 +29,13 @@
 - [x] 3.6 Unit-test exhaustiveness (no catch-all; `never`-default) and the legal-state matrix.
 
 ## 4. Wire protocol (derived from §3)
-- [ ] 4.1 Define the typed envelope: `Command` (correlated req/resp + idempotency key), `Query` (snapshot), `Subscribe`/`Event` (snapshot-then-delta) as discriminated unions.
-- [ ] 4.2 Generate the TS types from the Rust source of truth via `ts-rs`; commit generated output to `protocol/`; flip the §2.5 drift gate to enforcing.
-- [ ] 4.3 Add **round-trip** + **`never`-default** serialization tests both directions.
-- [ ] 4.4 Implement per-topic **monotonic sequence** = resume cursor; reconnect-resume test (no loss/dup).
-- [ ] 4.5 Implement **command idempotency** (duplicate applied once) + test.
-- [ ] 4.6 Implement **multi-client fan-out** (per-client cursors) + **backpressure** (bounded buffers / flow control); slow-client-doesn't-stall-others test.
-- [ ] 4.7 Bind `127.0.0.1` only + origin/token **auth handshake**; reject non-localhost / bad-token test.
+- [x] 4.1 Define the typed envelope: `Command` (correlated req/resp + idempotency key), `Query` (snapshot), `Subscribe`/`Event` (snapshot-then-delta) as discriminated unions.
+- [x] 4.2 Generate the TS types from the Rust source of truth via `ts-rs`; commit generated output to `protocol/`; flip the §2.5 drift gate to enforcing.
+- [x] 4.3 Add **round-trip** + **`never`-default** serialization tests both directions.
+- [x] 4.4 Implement per-topic **monotonic sequence** = resume cursor; reconnect-resume test (no loss/dup).
+- [x] 4.5 Implement **command idempotency** (duplicate applied once) + test.
+- [x] 4.6 Implement **multi-client fan-out** (per-client cursors) + **backpressure** (bounded buffers / flow control); slow-client-doesn't-stall-others test.
+- [x] 4.7 Bind `127.0.0.1` only + origin/token **auth handshake**; reject non-localhost / bad-token test.
 
 ## 5. Test harness + fake-agent (before features)
 - [ ] 5.1 Build the `fake-agent` TTY binary: alternate-screen TUI, bracketed-paste (+ a no-`?2004h` mode), ticking counters/spinners, per-harness permission/question prompts, idle/hang/crash/BEL on script cue; Claude profile emits hooks + transcript JSONL.
