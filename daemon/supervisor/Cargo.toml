@@ -1,0 +1,20 @@
+[package]
+name = "orc-supervisor"
+description = "Effects at the edge: the private tmux server, panes, harness adapters, write path, and raw typed LivenessFacts."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+orc-protocol = { workspace = true }
+orc-engine = { workspace = true }
+tokio = { workspace = true }
+portable-pty = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+ulid = { workspace = true }

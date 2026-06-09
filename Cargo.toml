@@ -1,0 +1,67 @@
+# Orc daemon — single Rust cargo workspace.
+# Dependency direction is one-way: supervisor → engine; api → store → engine.
+# `protocol` is foundational (the single source-of-truth domain model + wire schema).
+[workspace]
+resolver = "2"
+members = [
+  "protocol",
+  "daemon/engine",
+  "daemon/store",
+  "daemon/cost",
+  "daemon/supervisor",
+  "daemon/api",
+  "daemon/orcd",
+  "harness/support",
+  "harness/fake-agent",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.95"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+# Internal crates (path deps; versions unified via the workspace).
+orc-protocol = { path = "protocol" }
+orc-engine = { path = "daemon/engine" }
+orc-store = { path = "daemon/store" }
+orc-cost = { path = "daemon/cost" }
+orc-supervisor = { path = "daemon/supervisor" }
+orc-api = { path = "daemon/api" }
+orc-harness = { path = "harness/support" }
+
+# Async runtime + web/WS.
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+futures-util = "0.3"
+axum = { version = "0.7", features = ["ws"] }
+tower = "0.5"
+tokio-tungstenite = "0.24"
+
+# Serialization + wire codegen.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ts-rs = "10"
+
+# Persistence.
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+# Process / PTY supervision.
+portable-pty = "0.8"
+crossterm = "0.28"
+
+# Ids, time, errors, logging.
+ulid = "1"
+anyhow = "1"
+thiserror = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Test helpers.
+tempfile = "3"
+
+[profile.release]
+lto = "thin"
+strip = true

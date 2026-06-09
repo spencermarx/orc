@@ -1,0 +1,10 @@
+{
+  "name": "@orc/app",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "React SPA (TanStack + Tailwind v4) — shared core + two layout shells. Phase 0 ships only the walking-skeleton single streamed pane.",
+  "dependencies": {
+    "@orc/protocol": "workspace:*"
+  }
+}

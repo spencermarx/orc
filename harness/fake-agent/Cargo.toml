@@ -1,0 +1,18 @@
+[package]
+name = "fake-agent"
+description = "Deterministic TTY binary at the real-CLI fidelity bar; the keystone of the supervision test suite."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "fake-agent"
+path = "src/main.rs"
+
+[dependencies]
+crossterm = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }

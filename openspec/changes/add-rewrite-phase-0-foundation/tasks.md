@@ -13,12 +13,12 @@
 - [x] 1.4 Rewrite `README.md`, `CLAUDE.md`, and `migrations/` to describe the new daemon + web-app architecture (no stale "outdated" banners; sourced from the high-level plan).
 
 ## 2. Workspace foundation
-- [ ] 2.1 Create the monorepo layout: `daemon/` (Rust cargo workspace: `supervisor/ engine/ store/ cost/ api/`), `protocol/`, `app/`, `shell-native/`, `personas/`, `harness/`, `e2e/`, `docs/`.
-- [ ] 2.2 Pin the Rust toolchain (`rust-toolchain.toml`) and the TS toolchain (pnpm workspace + Node/Bun version pin); single `build`/`test`/`lint` entry per side.
-- [ ] 2.3 Stand up the layered CI lanes (unit · integration · contract · component · e2e).
-- [ ] 2.4 Implement the **`no-v1-survivors` gate** as *enforcing* (v1 is already gone): fail on any retired v1 path, the bash CLI, a `packages/*` stub, a surviving v1 spec dir, or a `v2`-named product artifact. (Exempt the temporary `v2-specs/` planning staging.)
-- [ ] 2.5 Add the **wire-drift gate** to CI (no-op until `protocol/` exists in §4).
-- [ ] 2.6 Create `./docs/adr/` and seed ADR-001…ADR-014 as titled, status-bearing stubs that **link to the authoritative OpenSpec specs** (specs are the source of truth; ADRs are supplementary).
+- [x] 2.1 Create the monorepo layout: `daemon/` (Rust cargo workspace: `supervisor/ engine/ store/ cost/ api/`), `protocol/`, `app/`, `shell-native/`, `personas/`, `harness/`, `e2e/`, `docs/`.
+- [x] 2.2 Pin the Rust toolchain (`rust-toolchain.toml`) and the TS toolchain (pnpm workspace + Node/Bun version pin); single `build`/`test`/`lint` entry per side.
+- [x] 2.3 Stand up the layered CI lanes (unit · integration · contract · component · e2e).
+- [x] 2.4 Implement the **`no-v1-survivors` gate** as *enforcing* (v1 is already gone): fail on any retired v1 path, the bash CLI, a `packages/*` stub, a surviving v1 spec dir, or a `v2`-named product artifact. (Exempt the temporary `v2-specs/` planning staging.)
+- [x] 2.5 Add the **wire-drift gate** to CI (no-op until `protocol/` exists in §4).
+- [x] 2.6 Create `./docs/adr/` and seed ADR-001…ADR-014 as titled, status-bearing stubs that **link to the authoritative OpenSpec specs** (specs are the source of truth; ADRs are supplementary).
 
 ## 3. Domain model (authored before the wire)
 - [ ] 3.1 Define the typed entity hierarchy (Workspace→Project→Goal/Captain→Bead) + ephemeral agents (Scout/Board/Reviewer/Conflict-resolver) as discriminated unions.

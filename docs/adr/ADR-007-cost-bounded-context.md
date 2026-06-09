@@ -1,0 +1,16 @@
+# ADR-007: Cost as a bounded context
+
+- **Status:** Proposed
+- **Source of truth:** the `cost` capability spec (lands in Phase 3)
+- **Supplements:** [high-level plan §5.3](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
+
+## Context
+Cost telemetry has its own grain, idempotency, and availability semantics that should not leak into
+the core engine.
+
+## Decision
+Keep cost as its **own bounded context** (`cost/`): a `session → bead → goal` FK rollup chain,
+restart-idempotent ingestion, and availability typed as a `Known | Estimated | Unavailable` union.
+
+> OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
+> authoritative spec; it does not restate it as a competing source of truth.

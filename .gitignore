@@ -1,22 +1,37 @@
 # Dependencies
 node_modules/
 
-# Orc local state (machine-specific)
-config.local.toml
-projects.toml
+# Rust build output
+target/
+**/target/
 
-# Project runtime state
+# TypeScript / Vite build output
+dist/
+storybook-static/
+
+# Daemon runtime state (machine-specific)
+.orc-runtime/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Git worktrees created at runtime
 .worktrees/
-.beads/
-.goals/
 
-# NX
-.nx/
+# Playwright / e2e artifacts
+test-results/
+playwright-report/
+blob-report/
+.playwright/
+
+# Tauri generated
+shell-native/gen/
 
 # OS
 .DS_Store
 
-# pnpm
-pnpm-lock.yaml
-
+# Transient Phase-0 planning prompt (the source brief; not a shipped artifact)
 v2-specs/_planning/next-prompt.md

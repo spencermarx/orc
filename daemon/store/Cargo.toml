@@ -1,0 +1,20 @@
+[package]
+name = "orc-store"
+description = "SQLite write model + append-only activity/outbox log + read projections (CQRS-lite)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+orc-protocol = { workspace = true }
+orc-engine = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+ulid = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

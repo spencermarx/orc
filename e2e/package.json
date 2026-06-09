@@ -1,0 +1,10 @@
+{
+  "name": "@orc/e2e",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Playwright end-to-end tests against the localhost web build + real daemon + fake-agent.",
+  "dependencies": {
+    "@orc/protocol": "workspace:*"
+  }
+}

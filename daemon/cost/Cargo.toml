@@ -1,0 +1,12 @@
+[package]
+name = "orc-cost"
+description = "Cost bounded context: telemetry ingest, FK rollups, and a Known|Estimated|Unavailable availability union."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+orc-protocol = { workspace = true }
+serde = { workspace = true }

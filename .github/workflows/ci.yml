@@ -1,0 +1,123 @@
+name: CI
+
+# Layered test lanes (unit · integration · contract · component · e2e) plus the two cutover/wire
+# gates. The `contract` and `e2e` lanes are the merge-gating checks (configure them as required
+# status checks in branch protection); the `no-v1-survivors` and `wire-drift` gates fail the build
+# on any v1 survivor or wire-protocol drift.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ── Gates ──────────────────────────────────────────────────────────────────
+  no-v1-survivors:
+    name: gate · no-v1-survivors
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/no-v1-survivors.sh
+
+  wire-drift:
+    name: gate · wire-drift
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - run: bash scripts/check-wire-drift.sh
+
+  # ── Lane 1: unit (Rust lib tests + TS domain units; no I/O) ─────────────────
+  unit:
+    name: lane · unit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace --lib
+
+  # ── Lane 2: integration (real tmux / git / SQLite collaborators) ────────────
+  integration:
+    name: lane · integration
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: integration tests (real collaborators, zero retries)
+        run: cargo test --workspace --test '*'
+
+  # ── Lane 3: contract (wire round-trip + never-default + drift) — GATING ─────
+  contract:
+    name: lane · contract (gating)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - name: wire contract tests
+        run: cargo test -p orc-protocol
+      - name: wire-drift gate
+        run: bash scripts/check-wire-drift.sh
+
+  # ── Lane 4: component (Storybook / Vitest / axe / RTL) ──────────────────────
+  component:
+    name: lane · component
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "9.15.4"
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ".node-version"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm -r run build
+      - run: pnpm -r run lint
+      - run: pnpm -r run test
+
+  # ── Lane 5: end-to-end (Playwright on the localhost web build) — GATING ─────
+  e2e:
+    name: lane · e2e (gating)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y tmux
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.95.0"
+      - uses: Swatinem/rust-cache@v2
+      - uses: pnpm/action-setup@v4
+        with:
+          version: "9.15.4"
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: ".node-version"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: walking-skeleton e2e
+        run: pnpm e2e

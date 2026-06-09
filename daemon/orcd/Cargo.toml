@@ -1,0 +1,24 @@
+[package]
+name = "orcd"
+description = "The orc daemon binary: boot (migrate → reconcile → resume), the WS server, and agent supervision."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "orcd"
+path = "src/main.rs"
+
+[dependencies]
+orc-protocol = { workspace = true }
+orc-engine = { workspace = true }
+orc-store = { workspace = true }
+orc-cost = { workspace = true }
+orc-supervisor = { workspace = true }
+orc-api = { workspace = true }
+tokio = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
