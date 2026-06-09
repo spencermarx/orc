@@ -1,0 +1,40 @@
+//! The domain model — the single source of truth for the system's core types.
+//!
+//! Authored before the wire ([`crate::wire`]) so the contract is *derived* from a modeled domain
+//! rather than frozen over an unmodeled one. Every union here narrows exhaustively; the
+//! `RunState × DomainStatus` legal matrix makes the v1 stale/blocked/unanswered leaks
+//! unrepresentable or rejected at the boundary.
+
+mod agent;
+mod command;
+mod condition;
+mod entity;
+mod event;
+mod ids;
+mod phase;
+mod run_state;
+mod state_matrix;
+mod status;
+mod supervised_worker;
+
+pub use agent::{Agent, AgentRole, EntityRef, Harness};
+pub use command::{CommandKind, CommandTag};
+pub use condition::{
+    AutoResolveTrigger, Condition, ConditionDescriptor, ConditionKind, NeedsYou, Routing,
+    CONDITION_KINDS,
+};
+pub use entity::{AutonomyPosture, Entity};
+pub use event::{EventKind, EventTag};
+pub use ids::{
+    AgentId, BeadId, CommandId, ConditionId, EventId, GoalId, IdempotencyKey, ProjectId, RunId,
+    WorkspaceId,
+};
+pub use phase::{LifecyclePhase, LifecycleRail, PhaseDescriptor, LIFECYCLE_PHASES};
+pub use run_state::RunState;
+pub use state_matrix::{
+    allowed_run_states, is_legal, legal_combinations, IllegalStateError, NodeState,
+};
+pub use status::{DomainStatus, DomainStatusKind};
+pub use supervised_worker::{
+    supervised_worker_for, SupervisedWorker, SupervisionTier, SupervisorDirective, WorkerSignal,
+};

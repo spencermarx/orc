@@ -21,12 +21,12 @@
 - [x] 2.6 Create `./docs/adr/` and seed ADR-001…ADR-014 as titled, status-bearing stubs that **link to the authoritative OpenSpec specs** (specs are the source of truth; ADRs are supplementary).
 
 ## 3. Domain model (authored before the wire)
-- [ ] 3.1 Define the typed entity hierarchy (Workspace→Project→Goal/Captain→Bead) + ephemeral agents (Scout/Board/Reviewer/Conflict-resolver) as discriminated unions.
-- [ ] 3.2 Define `RunState` × `DomainStatus` and enumerate the **legal** combination matrix so illegal states are unrepresentable/rejected.
-- [ ] 3.3 Define the 9 conditions as **data-driven descriptors** (`needs_you`, `auto_resolve_on`, KIND label, routing) and the 8 lifecycle phases as a **configurable data structure**.
-- [ ] 3.4 Define the **parametric supervised-worker protocol** (one definition, instantiated per tier).
-- [ ] 3.5 Define command-kind and event-kind unions (skeleton-level; expanded in later phases).
-- [ ] 3.6 Unit-test exhaustiveness (no catch-all; `never`-default) and the legal-state matrix.
+- [x] 3.1 Define the typed entity hierarchy (Workspace→Project→Goal/Captain→Bead) + ephemeral agents (Scout/Board/Reviewer/Conflict-resolver) as discriminated unions.
+- [x] 3.2 Define `RunState` × `DomainStatus` and enumerate the **legal** combination matrix so illegal states are unrepresentable/rejected.
+- [x] 3.3 Define the 9 conditions as **data-driven descriptors** (`needs_you`, `auto_resolve_on`, KIND label, routing) and the 8 lifecycle phases as a **configurable data structure**.
+- [x] 3.4 Define the **parametric supervised-worker protocol** (one definition, instantiated per tier).
+- [x] 3.5 Define command-kind and event-kind unions (skeleton-level; expanded in later phases).
+- [x] 3.6 Unit-test exhaustiveness (no catch-all; `never`-default) and the legal-state matrix.
 
 ## 4. Wire protocol (derived from §3)
 - [ ] 4.1 Define the typed envelope: `Command` (correlated req/resp + idempotency key), `Query` (snapshot), `Subscribe`/`Event` (snapshot-then-delta) as discriminated unions.
