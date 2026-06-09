@@ -1,0 +1,190 @@
+/* ===========================================================
+   Orc — Hi-fi dark skin (Phase 3, refined).
+   Loaded AFTER wireframe.css. Goal: Linear / Raycast / Cursor-grade
+   restraint — near-borderless surfaces, compressed light type,
+   a brighter green reserved hard. Tokens drive most of it.
+   =========================================================== */
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;450;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+:root{
+  /* surfaces — near-black, neutral, barely-separated */
+  /* surfaces — deep, neutral-cool near-black with subtle elevation */
+  --paper:#0a0a0b;    /* app background — zinc near-black */
+  --paper2:#0d0d0f;   /* sidebar / raised strip */
+  --white:#0f0f12;    /* panel + card surface (a hair above bg) */
+  --raise:#1a1a1d;    /* controls, kbd, inputs */
+  /* seams — barely-there hairlines, not hard lines */
+  --stroke:rgba(255,255,255,.055);
+  --stroke2:rgba(255,255,255,.10);
+  --strokek:rgba(255,255,255,.16);
+  /* text — restrained, hierarchy by weight+color not size */
+  --ink:#e8eaed; --ink2:#9096a0; --ink3:#646a73; --ink4:#42474f;
+  /* accent — Orc green, brighter, reserved hard */
+  --green:#5bd06b; --acc2:#82e592;
+  /* status — one harmonized family: similar lightness/chroma, softer than the green accent */
+  --amber:#e0af68; --red:#ec6a5e; --blue:#7aa2f7;
+  /* type */
+  --sans:'Inter',-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
+  --mono:'JetBrains Mono',ui-monospace,monospace;
+  --hand:'Inter',sans-serif;
+}
+
+body{background:#060607}
+*{ -webkit-font-smoothing:antialiased; text-rendering:optimizeLegibility; }
+
+/* ---- TYPE: compressed, light. Hierarchy via weight + color ---- */
+.wf{font-size:11.5px;letter-spacing:-0.005em}
+.ptitle{font-size:13px;font-weight:600;letter-spacing:-0.01em;line-height:1.2}
+.psub{font-size:10.5px;color:var(--ink3)}
+.metric .lab{font-size:9.5px;letter-spacing:.08em;color:var(--ink3)}
+.metric .num{font-size:14px;font-weight:550;margin:5px 0 3px}
+.metric .sub{font-size:10px;color:var(--ink3)}
+.pcard-head .t{font-size:12px;font-weight:550;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.pcard-head{gap:8px}
+.card-head .t{font-size:11.5px;font-weight:550}
+.ptitle.mono{font-size:12.5px;font-weight:550;letter-spacing:0}
+.h{font-family:var(--sans)}
+.anno{font-family:var(--sans);font-style:italic;color:var(--blue)}
+.in-title{font-size:12px;font-weight:550}
+.dec{font-weight:550}
+.lm-t{font-size:12px;font-weight:600}
+
+/* ---- accent discipline: strip green off non-primary chrome ---- */
+.posture{color:var(--ink3);border-color:var(--stroke2)}
+.posture.yolo{color:var(--ink2);border-color:var(--stroke2)}      /* YOLO is a label, not an accent */
+.action{color:var(--green);border-color:rgba(91,208,107,.35);font-weight:550}
+.action:hover{border-color:var(--green)}
+.dot.green{background:var(--green);box-shadow:0 0 0 2px rgba(91,208,107,.14)}  /* live pops via subtle halo, not glow-soup */
+
+/* ---- terminal stream block — true editor black ---- */
+.term{background:#060607;border-color:var(--stroke)}
+.term::before{background:linear-gradient(#060607,rgba(6,6,7,0))}
+.term.warm{background:#110e07;border-color:rgba(224,175,104,.4)}
+.term .c,.feed .c,.stream .c{color:var(--acc2)}
+.term .cur,.stream .cur,.modal-top .cur,.field .cur,.composer .cur{background:var(--acc2);animation:orcblink 1.15s step-end infinite}
+@keyframes orcblink{50%{opacity:0}}
+.feed{border-left-color:var(--stroke2)}
+
+/* ---- surfaces: flat, near-borderless ---- */
+.card,.pcard,.panel,.metrics,.gate,.lc-master,.set-scope,.member,.gnode{background:var(--white)}
+.card,.pcard,.panel{border-color:var(--stroke);border-radius:9px}
+.card-head,.pcard-path,.card-foot,.pcard-foot,.panel-h{border-color:var(--stroke)}
+.pcard-foot{background:rgba(255,255,255,.012)}
+.metrics{border-color:var(--stroke);border-radius:10px}
+.metric{border-right-color:var(--stroke)}
+
+/* ---- sidebar: borderless, quiet selection (raised, not darker) ---- */
+.sidenav{background:var(--paper2);border-right-color:var(--stroke)}
+.sn-item.on,.sn-proj.on,.sn-goal.on{background:rgba(255,255,255,.05);box-shadow:none}
+.sn-item:hover,.sn-proj:hover,.sn-goal:hover,.inrow:hover{background:rgba(255,255,255,.028)}
+.sn-item.on,.sn-item.on .sn-ic{color:var(--ink)}
+.sn-pico{border-color:var(--stroke2);border-radius:3px}
+.sn-proj.on .sn-pico{border-color:var(--ink3)}
+.sn-goals{border-left-color:var(--stroke2)}
+.sn-foot{border-top-color:var(--stroke)}
+.sn-user{background:var(--raise);color:var(--ink2);box-shadow:inset 0 0 0 1px var(--stroke2)}
+.sn-ct{background:rgba(224,175,104,.15);color:var(--amber);font-weight:600}
+
+/* ---- top bar / command button ---- */
+.topbar{background:var(--paper);border-bottom-color:var(--stroke)}
+.cmdk{background:var(--raise);border-color:var(--stroke2);border-radius:7px}
+.cmdk .k{border-color:var(--stroke2)}
+.tb-live .pulse{background:var(--green);animation:orcpulse 2.4s ease-in-out infinite}
+@keyframes orcpulse{50%{opacity:.35}}
+
+/* ---- segmented controls / chips ---- */
+.seg{border-color:var(--stroke2);border-radius:7px} .seg b{border-color:var(--stroke2)}
+.seg b.on{background:var(--raise);color:var(--ink)}
+.chip{border-color:var(--stroke2)} .chip.on{background:var(--raise);border-color:var(--strokek);color:var(--ink)}
+
+/* ---- decision / governance callouts ---- */
+.decision{background:rgba(224,175,104,.07);border-color:rgba(224,175,104,.4)}
+.hook-v,.pre,.docfiles .f{background:var(--raise);border-color:var(--stroke2)}
+.docfiles .f.on{background:var(--raise);border-color:var(--strokek)}
+.set-nav .sn.on{background:rgba(255,255,255,.05);border-color:transparent}
+
+/* ---- composer + dock ---- */
+.dock{background:var(--paper2);border-left-color:var(--stroke)}
+.composer{background:var(--paper);border-top-color:var(--stroke)}
+.composer .box{border-color:var(--stroke2);border-radius:7px}
+.btn{background:var(--raise);border-color:var(--stroke2);border-radius:6px}
+.btn.send{border-color:rgba(91,208,107,.4);color:var(--ink)}
+.btn.prim{background:rgba(91,208,107,.14);border-color:rgba(91,208,107,.4);color:var(--acc2)}
+.turn.you{border-left-color:var(--green)}
+.turn.you .role{color:var(--acc2)}
+
+/* ---- toggles ---- */
+.toggle .sw{background:rgba(91,208,107,.2);border-color:var(--green)}
+.toggle .sw::after{background:var(--green)}
+.toggle .sw.off{background:var(--raise);border-color:var(--stroke2)}
+.toggle .sw.off::after{background:var(--ink4)}
+
+/* ---- overlays ---- */
+.scrim{background:rgba(0,0,0,.62);backdrop-filter:blur(2px)}
+.modal{background:var(--paper2);border-color:var(--strokek);border-radius:12px;box-shadow:0 32px 90px rgba(0,0,0,.7)}
+.modal-top,.field,.modal-foot,.pglabel{border-color:var(--stroke)}
+.field .inp{background:var(--raise);border-color:var(--stroke2);border-radius:7px}
+.presult.sel{background:var(--raise)}
+
+/* ---- lifecycle rail ---- */
+.phase .node{background:var(--paper);border-color:var(--stroke2)}
+.phase.now .node{box-shadow:0 0 0 4px rgba(91,208,107,.13)}
+
+/* ---- inbox ---- */
+.inrow{border-radius:8px}
+.in-act{background:transparent;border-color:var(--stroke2);border-radius:6px}
+
+/* ---- tables / leaf / graph ---- */
+.tbl th,.tbl td{border-color:var(--stroke)}
+.leaf-head,.pane-h,.spine{border-color:var(--stroke)}
+.companion{background:var(--paper2)}
+.verdict{background:rgba(224,175,104,.07);border-color:rgba(224,175,104,.4)}
+.stream .took{border-left-color:var(--green)}
+.stream .took .tag{color:var(--acc2)}
+.bead-switcher{background:var(--raise);border-color:var(--stroke2)}
+.glegend{background:var(--paper2);border-color:var(--stroke)}
+.gnode{border-radius:8px}
+
+/* ---- shadcn-grade controls: small, sleek, low radius ---- */
+.card,.pcard,.panel{border-radius:8px}
+.btn{padding:3px 10px;font-size:11px;border-radius:6px;transition:background .12s,border-color .12s}
+.btn:hover{background:#232327;border-color:var(--strokek)}
+.btn.prim:hover{background:rgba(91,208,107,.2)}
+.action{padding:4px 10px;font-size:11.5px;border-radius:7px;transition:border-color .12s}
+.seg{border-radius:6px}.seg b{padding:3px 10px;font-size:10.5px}
+.in-act{padding:3px 10px;font-size:10.5px;border-radius:6px;transition:background .12s,border-color .12s}
+.in-act:hover{background:var(--raise)}
+.cmdk{padding:3px 9px;font-size:11px;border-radius:6px}
+.chip{padding:2px 9px;font-size:10.5px}
+.bead-switcher{padding:2px 8px;font-size:10px}
+.posture{padding:2px 7px;font-size:10px}
+.composer .box{border-radius:7px}
+.modal{border-radius:11px}
+
+/* ---- board / plan typography — tighter ---- */
+.panel-h{font-size:11.5px;font-weight:600}
+.member .rn{font-size:11px;font-weight:550}
+.member .rr{font-size:9.5px}
+.member{padding:6px 9px}
+.member.add{font-size:10.5px;font-weight:500;color:var(--ink3)}
+.plandoc{font-size:11.5px}
+.plandoc h1{font-size:14px}
+.plandoc h2{font-size:12px}
+.plan-sec .st{font-size:11.5px}
+.decision .dq{font-size:11.5px}
+.decision .dh{font-size:10px}
+.toc{font-size:10.5px}
+.hook-l{font-size:11.5px}
+
+/* ---- collapsed chat drawer: call attention ---- */
+.dock.collapsed{background:var(--paper2);border-left-color:var(--stroke)}
+.dock.collapsed::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--green);opacity:.55}
+.dock.collapsed:hover{background:#141417}
+.dock-handle .nub{box-shadow:0 0 0 3px rgba(91,208,107,.18)}
+.dh-exp{color:var(--ink2)}
+/* ---- open dock: same green edge + live indicator as collapsed ---- */
+.dock{position:relative}
+.dock::before{content:"";position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--green);opacity:.5;z-index:1}
+.dock-head .lnub,.dock-head .hnub{box-shadow:0 0 0 3px rgba(91,208,107,.18)}
+.pane-h .hnub{box-shadow:0 0 0 3px rgba(91,208,107,.18)}
+.pane-h .hnub.blue{box-shadow:0 0 0 3px rgba(122,162,247,.18)}

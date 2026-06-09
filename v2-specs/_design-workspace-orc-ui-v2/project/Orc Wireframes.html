@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Orc — Phase 2 Wireframes</title>
+<link rel="stylesheet" href="wireframe.css"/>
+<style>
+  html,body{margin:0;height:100%;background:#e9e7e1}
+  #root{height:100%}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+
+<script type="text/babel" src="design-canvas.jsx"></script>
+<script type="text/babel" src="shell.jsx"></script>
+<script type="text/babel" src="screens-a.jsx"></script>
+<script type="text/babel" src="screens-b.jsx"></script>
+
+<script type="text/babel">
+const W = 1280, H = 800;
+
+function App(){
+  return (
+    <DesignCanvas>
+      <DCSection id="survey" title="Shell · Survey screens"
+        subtitle="Modern top-bar nav: a monospace breadcrumb-switcher + ⌘K carry navigation — no activity rail. Each survey screen IS that orchestrator's session. Inbox is the one non-session exception.">
+        <DCArtboard id="home" label="Home · root-orc session" width={W} height={H}><ScHome/></DCArtboard>
+        <DCArtboard id="inbox" label="Inbox · live condition queue" width={W} height={H}><ScInbox/></DCArtboard>
+        <DCArtboard id="project" label="Project · project-orc session" width={W} height={H}><ScProject/></DCArtboard>
+      </DCSection>
+
+      <DCSection id="collapsed" title="Collapsed states"
+        subtitle="The sidebar and the right chat drawer both collapse to reclaim width. Sidebar → ☰ in the top bar reopens it. Chat → a thin right-edge handle (node label + live nub) reopens it.">
+        <DCArtboard id="sidecol" label="Sidebar collapsed (☰ reopens)" width={W} height={H}><DemoSideCollapsed/></DCArtboard>
+        <DCArtboard id="dockcol" label="Chat drawer collapsed (edge handle)" width={W} height={H}><DemoDockCollapsed/></DCArtboard>
+        <DCArtboard id="bothcol" label="Both collapsed — full-width focus" width={W} height={H}><DemoBothCollapsed/></DCArtboard>
+      </DCSection>
+
+      <DCSection id="plan" title="Create &amp; co-plan"
+        subtitle="New-goal flow chooses planning involvement per goal. Co-planning = the Plan-phase face of the Goal screen: board deliberates to consensus, presents synthesis + decision points, you push back in a loop until you approve.">
+        <DCArtboard id="newgoal" label="New goal · creation flow" width={W} height={H}><ScNewGoal/></DCArtboard>
+        <DCArtboard id="goalplan" label="Goal · Plan (co-planning loop)" width={W} height={H}><ScGoalPlan/></DCArtboard>
+      </DCSection>
+
+      <DCSection id="build" title="Build, review &amp; drill"
+        subtitle="The Goal screen is roster + work across the lifecycle. Build phase: bead mini-terminals ⇄ dependency graph (incl. the new conflict-resolver). Drilling any node opens its leaf Session.">
+        <DCArtboard id="goalbuild" label="Goal · Build (bead bento)" width={W} height={H}><ScGoalBuild/></DCArtboard>
+        <DCArtboard id="goalgraph" label="Goal · Build (dependency graph)" width={W} height={H}><ScGoalGraph/></DCArtboard>
+        <DCArtboard id="session" label="Session · engineer + reviewer (leaf)" width={W} height={H}><ScSession/></DCArtboard>
+      </DCSection>
+
+      <DCSection id="util" title="Utility"
+        subtitle="⌘K keeps depth flat (go / jump / chat / act). Settings surfaces autonomy gates + orchestrator-owned health timeouts + board composition + cost governance.">
+        <DCArtboard id="palette" label="Command palette (⌘K)" width={W} height={H}><ScPalette/></DCArtboard>
+        <DCArtboard id="agentcli" label="Settings · Agent CLI (harness + autonomy)" width={W} height={H}><ScAgentCLI/></DCArtboard>
+        <DCArtboard id="settings" label="Settings · Lifecycle (NL hooks)" width={W} height={H}><ScSettings/></DCArtboard>
+        <DCArtboard id="usage" label="Settings · Usage & cost" width={W} height={H}><ScUsageCost/></DCArtboard>
+        <DCArtboard id="appearance" label="Settings · Appearance" width={W} height={H}><ScAppearance/></DCArtboard>
+      </DCSection>
+    </DesignCanvas>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+
+<template id="__bundler_thumbnail">
+<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+  <rect width="100" height="100" fill="#1c1f24"/>
+  <rect x="30" y="30" width="40" height="40" rx="6" fill="none" stroke="#57b04a" stroke-width="3"/>
+  <text x="50" y="60" font-family="monospace" font-size="22" fill="#57b04a" text-anchor="middle">⚔</text>
+</svg>
+</template>
+</body>
+</html>

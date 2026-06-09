@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Orc — Mobile Hi-Fi</title>
+<link rel="stylesheet" href="wireframe.css"/>
+<link rel="stylesheet" href="hifi.css"/>
+<link rel="stylesheet" href="mobile.css"/>
+<style>
+  html,body{margin:0;height:100%;background:#0a0a0b}
+  #root{height:100%}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script src="https://unpkg.com/react@18.3.1/umd/react.development.js" integrity="sha384-hD6/rw4ppMLGNu3tX5cjIb+uRZ7UkRJ6BPkLpg4hAu/6onKUg4lLsHAs9EBPT82L" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/react-dom@18.3.1/umd/react-dom.development.js" integrity="sha384-u6aeetuaXnQ38mYT8rp6sbXaQe3NL9t+IBXmnYxwkUI2Hw4bsp2Wvmx4yRQF1uAm" crossorigin="anonymous"></script>
+<script src="https://unpkg.com/@babel/standalone@7.29.0/babel.min.js" integrity="sha384-m08KidiNqLdpJqLq95G/LEi8Qvjl/xUYll3QILypMoQ65QorJ9Lvtp2RXYGBFj1y" crossorigin="anonymous"></script>
+
+<script type="text/babel" src="design-canvas.jsx"></script>
+<script type="text/babel" src="ios-frame.jsx"></script>
+<script type="text/babel" src="mobile-nav.jsx"></script>
+<script type="text/babel" src="mobile-goal.jsx"></script>
+<script type="text/babel" src="mobile-settings.jsx"></script>
+
+<script type="text/babel">
+const DW = 402, DH = 874;
+function Phone({Comp}){
+  return <IOSDevice dark><Comp/></IOSDevice>;
+}
+
+function App(){
+  return (
+    <DesignCanvas>
+      <DCSection id="nav" title="Navigation & overview"
+        subtitle="Mobile Orc is a command-and-triage companion — monitor, approve, answer, unblock, steer. Top-level destinations live in a bottom tab bar (Hub · Inbox · Search · Settings); the sidebar tree becomes drill-in navigation.">
+        <DCArtboard id="hub" label="Hub" width={DW} height={DH}><Phone Comp={MHub}/></DCArtboard>
+        <DCArtboard id="inbox" label="Inbox · the mobile hero" width={DW} height={DH}><Phone Comp={MInbox}/></DCArtboard>
+        <DCArtboard id="project" label="Project (drilled from Hub)" width={DW} height={DH}><Phone Comp={MProject}/></DCArtboard>
+      </DCSection>
+
+      <DCSection id="goal" title="The Goal — monitor & approve"
+        subtitle="The hinge screen, pushed full-screen with back nav. Lifecycle rail scrolls horizontally; bead bento and the DAG stack/rotate vertically; the conversation dock collapses to a bottom bar that pulls up into a sheet. Co-planning is a key mobile approval moment.">
+        <DCArtboard id="build" label="Goal · Build (bead bento)" width={DW} height={DH}><Phone Comp={MGoalBuild}/></DCArtboard>
+        <DCArtboard id="graph" label="Goal · Build (vertical DAG)" width={DW} height={DH}><Phone Comp={MGoalGraph}/></DCArtboard>
+        <DCArtboard id="plan" label="Goal · Plan (co-planning, approve)" width={DW} height={DH}><Phone Comp={MGoalPlan}/></DCArtboard>
+        <DCArtboard id="convo" label="Conversation sheet (the dock)" width={DW} height={DH}><Phone Comp={MConversation}/></DCArtboard>
+      </DCSection>
+
+      <DCSection id="leaf" title="Steer & command"
+        subtitle="Work directly with one agent (Engineer/Reviewer swap, not split, on a narrow screen), command from anywhere via ⌘K search, and create a goal full-screen.">
+        <DCArtboard id="session" label="Session (engineer)" width={DW} height={DH}><Phone Comp={MSession}/></DCArtboard>
+        <DCArtboard id="palette" label="Command palette (Search)" width={DW} height={DH}><Phone Comp={MPalette}/></DCArtboard>
+        <DCArtboard id="newgoal" label="New goal" width={DW} height={DH}><Phone Comp={MNewGoal}/></DCArtboard>
+      </DCSection>
+
+      <DCSection id="settings" title="Settings"
+        subtitle="Four pages that each earn their place, scoped per project. List + a representative detail page.">
+        <DCArtboard id="set" label="Settings (list)" width={DW} height={DH}><Phone Comp={MSettings}/></DCArtboard>
+        <DCArtboard id="cli" label="Settings · Agent CLI" width={DW} height={DH}><Phone Comp={MAgentCLI}/></DCArtboard>
+        <DCArtboard id="life" label="Settings · Lifecycle" width={DW} height={DH}><Phone Comp={MLifecycle}/></DCArtboard>
+        <DCArtboard id="usage" label="Settings · Usage & cost" width={DW} height={DH}><Phone Comp={MUsageCost}/></DCArtboard>
+        <DCArtboard id="appear" label="Settings · Appearance" width={DW} height={DH}><Phone Comp={MAppearance}/></DCArtboard>
+      </DCSection>
+    </DesignCanvas>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+
+<template id="__bundler_thumbnail">
+<svg viewBox="0 0 100 100" xmlns="http://www.w3.org/2000/svg">
+  <rect width="100" height="100" fill="#0d0d0f"/>
+  <rect x="34" y="24" width="32" height="52" rx="7" fill="none" stroke="#5bd06b" stroke-width="3"/>
+  <circle cx="50" cy="68" r="2.5" fill="#5bd06b"/>
+</svg>
+</template>
+</body>
+</html>
