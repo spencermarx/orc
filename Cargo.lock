@@ -686,12 +686,14 @@ dependencies = [
  "orc-store",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
  "tower",
  "tracing",
+ "ulid",
 ]
 
 [[package]]
@@ -721,6 +723,7 @@ dependencies = [
  "orc-protocol",
  "orc-store",
  "orc-supervisor",
+ "orcd",
  "serde",
  "serde_json",
  "tempfile",

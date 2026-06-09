@@ -31,6 +31,14 @@ impl FleetState {
     pub fn is_empty(&self) -> bool {
         self.agents.is_empty()
     }
+
+    /// Rebuild fleet state from a reconcile sweep (e.g. the live tmux fleet on daemon boot). Each
+    /// run is reported exactly once, with no in-memory process state assumed.
+    pub fn reconciled(runs: impl IntoIterator<Item = (RunId, RunState)>) -> Self {
+        FleetState {
+            agents: runs.into_iter().collect(),
+        }
+    }
 }
 
 /// A typed input to the fold — a supervisor observation (skeleton-level).

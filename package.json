@@ -11,7 +11,7 @@
     "build": "pnpm -r run build",
     "test": "pnpm -r run test",
     "lint": "pnpm -r run lint",
-    "e2e": "pnpm --filter @orc/e2e run test",
+    "e2e": "pnpm --filter @orc/e2e run e2e",
     "check:no-v1-survivors": "bash scripts/no-v1-survivors.sh",
     "check:wire-drift": "bash scripts/check-wire-drift.sh"
   }

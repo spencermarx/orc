@@ -4,7 +4,13 @@
   "private": true,
   "type": "module",
   "description": "Playwright end-to-end tests against the localhost web build + real daemon + fake-agent.",
+  "scripts": {
+    "e2e": "playwright test"
+  },
   "dependencies": {
     "@orc/protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.49.0"
   }
 }

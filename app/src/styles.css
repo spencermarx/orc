@@ -1,0 +1,20 @@
+@import "tailwindcss";
+
+/* Tailwind v4 design tokens. Phase 0 seeds a minimal palette; the full token set is ported from the
+   design workspace in Phase 4. Only @theme / @keyframes / @layer base belong in this file. */
+@theme {
+  --color-canvas: #0b0e14;
+  --color-surface: #11151c;
+  --color-ink: #c9d1d9;
+  --color-muted: #6b7280;
+  --color-accent: #00ff88;
+}
+
+@layer base {
+  body {
+    margin: 0;
+    background-color: var(--color-canvas);
+    color: var(--color-ink);
+    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+  }
+}

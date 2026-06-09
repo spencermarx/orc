@@ -46,10 +46,10 @@
 - [x] 5.6 Failure-mode catalogue: scripts + assertions that induce + detect hung / zombie / stalled / orphaned / unanswered.
 
 ## 6. Walking skeleton (threads every layer)
-- [ ] 6.1 Minimal daemon boot sequence: migrate → reconcile against the live tmux fleet → resume; restart re-discovers panes from `@orc_*` options (no loss/dup).
-- [ ] 6.2 WS server up; UI connects; one **idempotent command** round-trips end to end.
-- [ ] 6.3 Launch one `fake-agent` in a tmux pane; stream its output through the daemon to the UI (single streamed pane — no product surface).
-- [ ] 6.4 An **e2e test** (Playwright against the localhost web build + real daemon + `fake-agent`) asserts the full slice green.
+- [x] 6.1 Minimal daemon boot sequence: migrate → reconcile against the live tmux fleet → resume; restart re-discovers panes from `@orc_*` options (no loss/dup).
+- [x] 6.2 WS server up; UI connects; one **idempotent command** round-trips end to end.
+- [x] 6.3 Launch one `fake-agent` in a tmux pane; stream its output through the daemon to the UI (single streamed pane — no product surface).
+- [x] 6.4 An **e2e test** (Playwright against the localhost web build + real daemon + `fake-agent`) asserts the full slice green.
 
 ## 7. Validation
 - [ ] 7.1 `openspec validate add-rewrite-phase-0-foundation --strict` passes.

@@ -1,0 +1,388 @@
+//! The walking-skeleton WS/HTTP server (§6.2/§6.3).
+//!
+//! Effects are injected through the [`AgentHost`] port, so this crate stays free of tmux/git/process
+//! deps (the `orcd` composition root supplies a tmux-backed host) — preserving the one-way
+//! dependency graph (`api → store → engine`). The server boots (reconcile against the live fleet),
+//! binds `127.0.0.1`, runs the auth handshake, round-trips idempotent commands, and streams a
+//! launched agent's pane output to subscribers via the monotonic-sequence [`TopicLog`] + [`Hub`].
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Result;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{ConnectInfo, Query as AxumQuery, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::Router;
+use futures_util::{SinkExt, StreamExt};
+use tokio::sync::{oneshot, Mutex};
+use tokio::task::JoinHandle;
+
+use orc_engine::{fold, EngineCommand, EngineEvent, FleetState};
+use orc_protocol::domain::{AgentRole, CommandKind, EventKind, Harness, RunId, RunState};
+use orc_protocol::wire::{
+    ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
+    QueryResultKind, Seq, ServerMessage, Snapshot, Subscribe, Topic, WireError,
+};
+use orc_store::Db;
+
+use crate::auth::{bind_addr, AuthConfig};
+use crate::cursor::TopicLog;
+use crate::hub::Hub;
+use crate::idempotency::IdempotencyRegistry;
+
+/// The durable topic the walking skeleton streams over.
+const TOPIC: &str = "fleet";
+
+/// The effect port: launching agents and observing their panes. Implemented by the composition root
+/// (`orcd`) over the tmux supervisor; mockable in tests.
+pub trait AgentHost: Send + Sync + 'static {
+    /// Launch an agent run, returning its tmux pane id.
+    fn launch(&self, run_id: &str, label: &str) -> Result<String>;
+    /// Capture a pane's current visible content.
+    fn capture(&self, pane_id: &str) -> Result<String>;
+    /// Whether the pane's process is still alive.
+    fn is_alive(&self, pane_id: &str) -> Result<bool>;
+    /// `(run_id, dead)` for every agent pane currently in the fleet — the boot reconcile sweep.
+    fn reconcile(&self) -> Result<Vec<(String, bool)>>;
+}
+
+/// Server configuration.
+pub struct ServeConfig {
+    pub token: String,
+    pub db: Db,
+    pub version: String,
+}
+
+struct Inner {
+    db: Db,
+    fleet: FleetState,
+    hub: Hub,
+    log: TopicLog,
+    idem: IdempotencyRegistry,
+}
+
+struct AppState<H: AgentHost> {
+    auth: AuthConfig,
+    host: H,
+    version: String,
+    inner: Mutex<Inner>,
+}
+
+/// A running server handle; `shutdown` stops it gracefully.
+pub struct RunningServer {
+    pub addr: SocketAddr,
+    shutdown: oneshot::Sender<()>,
+    join: JoinHandle<()>,
+}
+
+impl RunningServer {
+    /// The `ws://` URL for a client to connect with a token.
+    pub fn ws_url(&self, token: &str) -> String {
+        format!("ws://{}/ws?token={}", self.addr, token)
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.shutdown.send(());
+        let _ = self.join.await;
+    }
+}
+
+/// Boot the daemon (reconcile against the live fleet), bind `127.0.0.1:port` (0 = ephemeral), and
+/// serve until shut down.
+pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Result<RunningServer> {
+    // Boot: migrate (done in Db::open) → reconcile against the live tmux fleet → resume.
+    let runs = host.reconcile()?.into_iter().map(|(rid, dead)| {
+        (
+            RunId::new(rid),
+            if dead {
+                RunState::Dead
+            } else {
+                RunState::Working
+            },
+        )
+    });
+    let fleet = FleetState::reconciled(runs);
+
+    let state = Arc::new(AppState {
+        auth: AuthConfig::new(config.token),
+        host,
+        version: config.version,
+        inner: Mutex::new(Inner {
+            db: config.db,
+            fleet,
+            hub: Hub::new(),
+            log: TopicLog::new(),
+            idem: IdempotencyRegistry::new(),
+        }),
+    });
+
+    let app = Router::new()
+        .route("/health", get(|| async { "ok" }))
+        .route("/ws", get(ws_handler::<H>))
+        .with_state(state);
+
+    let listener = tokio::net::TcpListener::bind(bind_addr(port)).await?;
+    let addr = listener.local_addr()?;
+    let (shutdown, rx) = oneshot::channel();
+    let join = tokio::spawn(async move {
+        let svc = app.into_make_service_with_connect_info::<SocketAddr>();
+        let _ = axum::serve(listener, svc)
+            .with_graceful_shutdown(async {
+                let _ = rx.await;
+            })
+            .await;
+    });
+    Ok(RunningServer {
+        addr,
+        shutdown,
+        join,
+    })
+}
+
+async fn ws_handler<H: AgentHost>(
+    ws: WebSocketUpgrade,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    AxumQuery(params): AxumQuery<HashMap<String, String>>,
+    headers: HeaderMap,
+    State(state): State<Arc<AppState<H>>>,
+) -> Response {
+    let token = params.get("token").map(String::as_str);
+    let origin = headers.get("origin").and_then(|v| v.to_str().ok());
+    if state.auth.authorize(peer.ip(), token, origin).is_err() {
+        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+    }
+    ws.on_upgrade(move |socket| handle_socket(socket, state))
+}
+
+async fn handle_socket<H: AgentHost>(socket: WebSocket, state: Arc<AppState<H>>) {
+    // Register a per-client bounded buffer (backpressure) and split the socket.
+    let mut rx = {
+        let mut inner = state.inner.lock().await;
+        inner.hub.connect(256).1
+    };
+    let (mut sink, mut stream) = socket.split();
+    // Everything already delivered to this client (replay watermark for dedup on subscribe).
+    let mut delivered_through = Seq::ZERO;
+
+    loop {
+        tokio::select! {
+            maybe_delta = rx.recv() => {
+                match maybe_delta {
+                    Some(delta) => {
+                        if delta.seq > delivered_through {
+                            delivered_through = delta.seq;
+                            if send(&mut sink, ServerMessage::Delta(delta)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+            msg = stream.next() => {
+                match msg {
+                    Some(Ok(Message::Text(text))) => {
+                        if handle_text(&state, &mut sink, &text, &mut delivered_through).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(Ok(Message::Close(_))) | None => break,
+                    Some(Ok(_)) => {} // ignore binary/ping/pong
+                    Some(Err(_)) => break,
+                }
+            }
+        }
+    }
+}
+
+type Sink = futures_util::stream::SplitSink<WebSocket, Message>;
+
+async fn send(sink: &mut Sink, msg: ServerMessage) -> Result<(), axum::Error> {
+    let text = serde_json::to_string(&msg).expect("serialize ServerMessage");
+    sink.send(Message::Text(text)).await
+}
+
+async fn handle_text<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    sink: &mut Sink,
+    text: &str,
+    delivered_through: &mut Seq,
+) -> Result<(), axum::Error> {
+    match serde_json::from_str::<ClientMessage>(text) {
+        Ok(ClientMessage::Command(cmd)) => {
+            let resp = handle_command(state, cmd).await;
+            send(sink, resp).await
+        }
+        Ok(ClientMessage::Query(q)) => {
+            let agents = state.inner.lock().await.fleet.len() as u32;
+            let kind = match q.kind {
+                QueryKind::DaemonStatus => QueryResultKind::DaemonStatus {
+                    version: state.version.clone(),
+                    agents,
+                },
+            };
+            send(
+                sink,
+                ServerMessage::QueryResult(QueryResult { id: q.id, kind }),
+            )
+            .await
+        }
+        Ok(ClientMessage::Subscribe(sub)) => subscribe(state, sink, sub, delivered_through).await,
+        Ok(ClientMessage::Unsubscribe(_)) => Ok(()),
+        Err(e) => {
+            send(
+                sink,
+                ServerMessage::Error(WireError::BadRequest {
+                    detail: e.to_string(),
+                }),
+            )
+            .await
+        }
+    }
+}
+
+/// Snapshot-then-delta: send the current head, replay deltas after the client's cursor, and set the
+/// watermark so the live Hub stream does not re-deliver them (no loss, no dup).
+async fn subscribe<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    sink: &mut Sink,
+    sub: Subscribe,
+    delivered_through: &mut Seq,
+) -> Result<(), axum::Error> {
+    let from = sub.from.unwrap_or(Seq::ZERO);
+    let (head, replay) = {
+        let inner = state.inner.lock().await;
+        let head = inner.log.latest();
+        let replay: Vec<Delta> = inner
+            .log
+            .since(from)
+            .map(|(seq, event)| Delta {
+                topic: sub.topic.clone(),
+                seq: *seq,
+                event: event.clone(),
+            })
+            .collect();
+        (head, replay)
+    };
+    send(
+        sink,
+        ServerMessage::Snapshot(Snapshot {
+            topic: sub.topic.clone(),
+            seq: head,
+        }),
+    )
+    .await?;
+    for delta in replay {
+        *delivered_through = delta.seq;
+        send(sink, ServerMessage::Delta(delta)).await?;
+    }
+    if head > *delivered_through {
+        *delivered_through = head;
+    }
+    Ok(())
+}
+
+async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) -> ServerMessage {
+    let mut inner = state.inner.lock().await;
+    if inner.idem.seen(&cmd.idempotency_key).is_some() {
+        // Already applied: replay as a duplicate; the effect does not run again.
+        return ServerMessage::CommandResult(CommandResult {
+            id: cmd.id,
+            outcome: CommandOutcome::Duplicate,
+        });
+    }
+
+    let (outcome, to_stream) = match &cmd.kind {
+        CommandKind::Ping { .. } => (CommandOutcome::Applied, None),
+        CommandKind::LaunchFakeAgent { label } => {
+            let run_id = RunId::new(format!("run-{}", ulid::Ulid::new()));
+            match state.host.launch(run_id.as_str(), label) {
+                Ok(pane) => {
+                    apply_engine(
+                        &mut inner,
+                        EngineEvent::AgentSpawned {
+                            run: run_id.clone(),
+                            role: AgentRole::Engineer,
+                            harness: Harness::Fake,
+                        },
+                    );
+                    (CommandOutcome::Applied, Some((run_id, pane)))
+                }
+                Err(e) => (
+                    CommandOutcome::Rejected {
+                        reason: e.to_string(),
+                    },
+                    None,
+                ),
+            }
+        }
+    };
+    inner.idem.record(&cmd.idempotency_key, outcome.clone());
+    drop(inner);
+
+    if let Some((run, pane)) = to_stream {
+        tokio::spawn(stream_pane(state.clone(), pane, run));
+    }
+    ServerMessage::CommandResult(CommandResult {
+        id: cmd.id,
+        outcome,
+    })
+}
+
+/// Append an event to the topic log (assigning the monotonic sequence), persist the cursor
+/// synchronously, and fan it out to subscribers.
+fn publish(inner: &mut Inner, event: EventKind) {
+    let seq = inner.log.append(event.clone());
+    let _ = inner.db.save_cursor(TOPIC, seq.value());
+    inner.hub.broadcast(Delta {
+        topic: Topic::Fleet,
+        seq,
+        event,
+    });
+}
+
+/// Run an engine event through the pure fold and publish whatever it emits.
+fn apply_engine(inner: &mut Inner, event: EngineEvent) {
+    let (next, commands) = fold(&inner.fleet, event);
+    inner.fleet = next;
+    for EngineCommand::Publish(event) in commands {
+        publish(inner, event);
+    }
+}
+
+/// Poll an agent's pane and stream its output as deltas until it dies.
+async fn stream_pane<H: AgentHost>(state: Arc<AppState<H>>, pane_id: String, run_id: RunId) {
+    let mut last = String::new();
+    let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    loop {
+        ticker.tick().await;
+        let alive = state.host.is_alive(&pane_id).unwrap_or(false);
+        let frame = state.host.capture(&pane_id).unwrap_or_default();
+        if frame != last && !frame.is_empty() {
+            last = frame.clone();
+            let mut inner = state.inner.lock().await;
+            publish(
+                &mut inner,
+                EventKind::AgentOutput {
+                    run: run_id.clone(),
+                    chunk: frame,
+                },
+            );
+        }
+        if !alive {
+            let mut inner = state.inner.lock().await;
+            apply_engine(
+                &mut inner,
+                EngineEvent::AgentExited {
+                    run: run_id.clone(),
+                },
+            );
+            break;
+        }
+    }
+}

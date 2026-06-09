@@ -53,6 +53,18 @@ impl IdempotencyRegistry {
         self.applied.insert(key.clone(), outcome.clone());
         Applied::First(outcome)
     }
+
+    /// The recorded outcome for a key, if it has already been applied. For commands whose effect has
+    /// side effects that cannot run inside [`Self::apply_once`]'s closure, pair this with
+    /// [`Self::record`].
+    pub fn seen(&self, key: &IdempotencyKey) -> Option<CommandOutcome> {
+        self.applied.get(key).cloned()
+    }
+
+    /// Record a key's outcome after running its effect.
+    pub fn record(&mut self, key: &IdempotencyKey, outcome: CommandOutcome) {
+        self.applied.insert(key.clone(), outcome);
+    }
 }
 
 #[cfg(test)]

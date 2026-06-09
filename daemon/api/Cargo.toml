@@ -21,6 +21,8 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+ulid = { workspace = true }
 
 [dev-dependencies]
 tokio-tungstenite = { workspace = true }
+tempfile = { workspace = true }
