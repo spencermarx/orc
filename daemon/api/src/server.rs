@@ -24,7 +24,7 @@ use tokio::task::JoinHandle;
 
 use orc_engine::{fold, EngineCommand, EngineEvent, FleetState};
 use orc_protocol::domain::{
-    AgentObservation, CommandKind, EventKind, PromptAnswer, RunId, RunState,
+    AgentObservation, CommandKind, EventKind, LivenessFact, PromptAnswer, RunId, RunState,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
@@ -58,6 +58,10 @@ pub trait AgentHost: Send + Sync + 'static {
     /// One-step typed observation of a pane (the supervisor resolves the harness from the pane's
     /// identity cache and yields the adapter's `AgentObservation`). `None` if nothing is observable.
     fn observe(&self, pane_id: &str) -> Result<Option<AgentObservation>>;
+    /// The raw [`LivenessFact`] for a pane — the supervisor's observation mapped to a fact, or a
+    /// `Heartbeat` when nothing decisive is observed. This is the **only** health signal the api
+    /// feeds the engine (the supervisor never names a domain-health state).
+    fn liveness(&self, pane_id: &str) -> Result<LivenessFact>;
     /// Capture a pane's current visible content.
     fn capture(&self, pane_id: &str) -> Result<String>;
     /// Whether the pane's process is still alive.
@@ -341,8 +345,9 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
             };
             match state.host.launch(&req) {
                 Ok(pane) => {
-                    inner.panes.insert(run_id.clone(), pane.clone());
+                    inner.panes.insert(run_id.clone(), pane);
                     apply_engine(
+                        &state.host,
                         &mut inner,
                         EngineEvent::AgentSpawned {
                             run: run_id.clone(),
@@ -350,7 +355,7 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
                             harness: *harness,
                         },
                     );
-                    (CommandOutcome::Applied, Some((run_id, pane)))
+                    (CommandOutcome::Applied, Some(run_id))
                 }
                 Err(e) => (rejected(e), None),
             }
@@ -384,24 +389,25 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
             },
             None => (unknown_run(run), None),
         },
-        CommandKind::Halt { run } => match inner.panes.get(run).cloned() {
-            Some(pane) => match state.host.reap(&pane) {
-                Ok(()) => {
-                    inner.panes.remove(run);
-                    apply_engine(&mut inner, EngineEvent::AgentExited { run: run.clone() });
-                    publish(&mut inner, EventKind::AgentReaped { run: run.clone() });
-                    (CommandOutcome::Applied, None)
-                }
-                Err(e) => (rejected(e), None),
-            },
-            None => (unknown_run(run), None),
-        },
+        CommandKind::Halt { run } => {
+            if inner.panes.contains_key(run) {
+                // Vocabulary triple: Halt (user) → engine `Reap` effect → `AgentReaped` fact.
+                apply_engine(
+                    &state.host,
+                    &mut inner,
+                    EngineEvent::HaltRequested { run: run.clone() },
+                );
+                (CommandOutcome::Applied, None)
+            } else {
+                (unknown_run(run), None)
+            }
+        }
     };
     inner.idem.record(&cmd.idempotency_key, outcome.clone());
     drop(inner);
 
-    if let Some((run, pane)) = to_stream {
-        tokio::spawn(stream_pane(state.clone(), pane, run));
+    if let Some(run) = to_stream {
+        tokio::spawn(supervise_pane(state.clone(), run));
     }
     ServerMessage::CommandResult(CommandResult {
         id: cmd.id,
@@ -433,23 +439,52 @@ fn publish(inner: &mut Inner, event: EventKind) {
     });
 }
 
-/// Run an engine event through the pure fold and publish whatever it emits.
-fn apply_engine(inner: &mut Inner, event: EngineEvent) {
+/// Run an engine event through the pure fold and perform the effects it emits — publishing wire
+/// events and executing the engine-internal `Respawn`/`Reap` effects through the port (the api owns
+/// no tmux/process effects; it only routes the engine's commands to the host).
+fn apply_engine<H: AgentHost>(host: &H, inner: &mut Inner, event: EngineEvent) {
     let (next, commands) = fold(&inner.fleet, event);
     inner.fleet = next;
-    for EngineCommand::Publish(event) in commands {
-        publish(inner, event);
+    for cmd in commands {
+        match cmd {
+            EngineCommand::Publish(event) => publish(inner, event),
+            EngineCommand::Respawn { run } => {
+                // Auto-respawn in the existing worktree; track the new pane for this run.
+                if let Some(pane) = inner.panes.get(&run).cloned() {
+                    if let Ok(new_pane) = host.respawn(&pane) {
+                        inner.panes.insert(run, new_pane);
+                    }
+                }
+            }
+            EngineCommand::Reap { run } => {
+                if let Some(pane) = inner.panes.get(&run).cloned() {
+                    let _ = host.reap(&pane);
+                }
+                inner.panes.remove(&run);
+            }
+            EngineCommand::Capacity { .. } => {
+                // An informational throttle; routing it into the Inbox is the orchestration/UI phase.
+            }
+        }
     }
 }
 
-/// Poll an agent's pane and stream its output as deltas until it dies.
-async fn stream_pane<H: AgentHost>(state: Arc<AppState<H>>, pane_id: String, run_id: RunId) {
+/// Supervise one agent: stream its output and fold its liveness facts through the `HealthPolicy`
+/// until it dies or is reaped. Re-reads the run's current pane each tick so a respawn (which gives the
+/// run a new pane) and a reap (which removes it) are both followed correctly.
+async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
     let mut last = String::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
+    let start = tokio::time::Instant::now();
     loop {
         ticker.tick().await;
-        let alive = state.host.is_alive(&pane_id).unwrap_or(false);
-        let frame = state.host.capture(&pane_id).unwrap_or_default();
+        let now_ms = start.elapsed().as_millis() as u64;
+        // The run's current pane (changes across a respawn; gone after a reap).
+        let pane = { state.inner.lock().await.panes.get(&run_id).cloned() };
+        let Some(pane) = pane else { break };
+
+        // Stream output deltas.
+        let frame = state.host.capture(&pane).unwrap_or_default();
         if frame != last && !frame.is_empty() {
             last = frame.clone();
             let mut inner = state.inner.lock().await;
@@ -461,14 +496,23 @@ async fn stream_pane<H: AgentHost>(state: Arc<AppState<H>>, pane_id: String, run
                 },
             );
         }
-        if !alive {
-            let mut inner = state.inner.lock().await;
-            apply_engine(
-                &mut inner,
-                EngineEvent::AgentExited {
-                    run: run_id.clone(),
-                },
-            );
+
+        // Fold the raw liveness fact through the engine's HealthPolicy.
+        let fact = state
+            .host
+            .liveness(&pane)
+            .unwrap_or(LivenessFact::Heartbeat);
+        let mut inner = state.inner.lock().await;
+        apply_engine(
+            &state.host,
+            &mut inner,
+            EngineEvent::Liveness {
+                run: run_id.clone(),
+                fact,
+                now_ms,
+            },
+        );
+        if matches!(inner.fleet.run_state(&run_id), Some(RunState::Dead)) {
             break;
         }
     }

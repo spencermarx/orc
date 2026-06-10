@@ -4,11 +4,12 @@
 //! [`AgentHost`] port, and boots from the environment. This is where effects meet the transport;
 //! the engine stays a pure fold and `api` stays free of process/tmux deps.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
-
-use std::time::Duration;
 
 use orc_api::{serve, AgentHost, LaunchRequest, RunningServer, ServeConfig};
 use orc_protocol::domain::{
@@ -36,6 +37,9 @@ pub struct TmuxAgentHost {
     transcripts_dir: Option<PathBuf>,
     /// The per-pane single-writer queue — the daemon and the human composer serialize on one PTY.
     writes: WriteQueue,
+    /// Per-pane last-seen activity epoch (the watchdog), so `liveness` can tell new generic output
+    /// (OutputDelta) from silence (Heartbeat) when no state signature matches.
+    activity: Mutex<HashMap<String, u64>>,
 }
 
 impl TmuxAgentHost {
@@ -46,6 +50,7 @@ impl TmuxAgentHost {
             workdir: None,
             transcripts_dir: None,
             writes: WriteQueue::new(),
+            activity: Mutex::new(HashMap::new()),
         }
     }
 
@@ -172,6 +177,27 @@ impl AgentHost for TmuxAgentHost {
         let frame = self.tmux.capture_pane(pane_id)?;
         let capture = adapter.classify_capture(&normalize(&frame));
         Ok(arbitrate(structured, capture))
+    }
+
+    fn liveness(&self, pane_id: &str) -> Result<orc_protocol::domain::LivenessFact> {
+        use orc_protocol::domain::LivenessFact;
+        // The supervisor's whole health vocabulary is raw facts — it never names a domain-health
+        // state. A recognized observation maps straight to its fact; otherwise the activity watchdog
+        // distinguishes new generic output (OutputDelta) from silence (Heartbeat).
+        if let Some(obs) = self.observe(pane_id)? {
+            return Ok(orc_supervisor::fact_for(&obs));
+        }
+        let act = self.tmux.window_activity(pane_id).unwrap_or(0);
+        let advanced = {
+            let mut seen = self.activity.lock().unwrap();
+            let prev = seen.insert(pane_id.to_string(), act);
+            prev.map(|p| act > p).unwrap_or(true)
+        };
+        Ok(if advanced {
+            LivenessFact::OutputDelta
+        } else {
+            LivenessFact::Heartbeat
+        })
     }
 
     fn capture(&self, pane_id: &str) -> Result<String> {

@@ -1,8 +1,11 @@
-//! §5.4 — the engine pure-fold scaffold driving the real fleet fold, table-driven, with zero I/O.
+//! §5.4 / §7 — the engine pure-fold scaffold driving the real fleet fold + `HealthPolicy`,
+//! table-driven, with zero I/O. The only supervisor input is a `LivenessFact` (no `RunStateObserved`).
 
-use orc_engine::{fold, EngineCommand, EngineEvent, FleetState};
+use orc_engine::{fold, EngineCommand, EngineEvent, FleetState, HealthPolicy};
 use orc_harness::apply_all;
-use orc_protocol::domain::{AgentRole, EventKind, Harness, RunId, RunState};
+use orc_protocol::domain::{
+    AgentRole, AwaitingKind, EventKind, Harness, LivenessFact, RunId, RunState,
+};
 
 fn spawned(run: &str) -> EngineEvent {
     EngineEvent::AgentSpawned {
@@ -12,10 +15,11 @@ fn spawned(run: &str) -> EngineEvent {
     }
 }
 
-fn observed(run: &str, run_state: RunState) -> EngineEvent {
-    EngineEvent::RunStateObserved {
+fn liveness(run: &str, fact: LivenessFact, now_ms: u64) -> EngineEvent {
+    EngineEvent::Liveness {
         run: RunId::new(run),
-        run_state,
+        fact,
+        now_ms,
     }
 }
 
@@ -36,28 +40,27 @@ fn table_driven_fleet_fold() {
             expect_commands: 1,
         },
         Case {
-            name: "spawn + redundant observe emits no churn",
-            events: vec![spawned("a"), observed("a", RunState::Working)],
+            name: "spawn + redundant output-delta emits no churn",
+            events: vec![spawned("a"), liveness("a", LivenessFact::OutputDelta, 1)],
             expect_agents: 1,
-            expect_commands: 1, // only the spawn published; the no-op observe is silent
+            expect_commands: 1, // only the spawn published; the no-op delta is silent
         },
         Case {
-            name: "spawn + real transition emits a delta",
-            events: vec![spawned("a"), observed("a", RunState::Stalled)],
+            name: "spawn + turn-done emits an Idle transition",
+            events: vec![spawned("a"), liveness("a", LivenessFact::TurnDone, 1)],
             expect_agents: 1,
             expect_commands: 2,
         },
         Case {
-            name: "two agents, one exits",
+            name: "two agents, one crashes-then-dead (max_respawns 0 path is bounded)",
             events: vec![
                 spawned("a"),
                 spawned("b"),
-                EngineEvent::AgentExited {
-                    run: RunId::new("b"),
-                },
+                liveness("b", LivenessFact::PaneDead { status: 1 }, 1),
             ],
             expect_agents: 2,
-            expect_commands: 3,
+            // spawn a, spawn b, then b crash → respawn (Respawn + AgentRespawned) = 2 cmds.
+            expect_commands: 4,
         },
     ];
 
@@ -66,33 +69,56 @@ fn table_driven_fleet_fold() {
             apply_all(fold, FleetState::default(), case.events);
         assert_eq!(state.len(), case.expect_agents, "{}: agents", case.name);
         assert_eq!(cmds.len(), case.expect_commands, "{}: commands", case.name);
-        // Every emitted command is a wire-event publication (the only effect the fold produces).
-        for c in &cmds {
-            let EngineCommand::Publish(_) = c;
-        }
     }
 }
 
 #[test]
-fn exit_marks_dead_and_publishes() {
-    let (state, cmds) = apply_all(
-        fold,
-        FleetState::default(),
-        vec![
-            spawned("a"),
-            EngineEvent::AgentExited {
-                run: RunId::new("a"),
-            },
-        ],
+fn no_input_variant_carries_a_domain_run_state() {
+    // The supervisor-names-health path is gone: every supervisor input is a LivenessFact. This test
+    // exists to *document* that — if anyone re-adds a RunState-carrying input, the match below (and
+    // the engine) would have to change. We exercise the only supervisor input shape.
+    let ev = liveness(
+        "a",
+        LivenessFact::AwaitingInput {
+            kind: AwaitingKind::Permission,
+        },
+        0,
     );
-    assert_eq!(state.run_state(&RunId::new("a")), Some(RunState::Dead));
-    let last = cmds.last().unwrap();
-    let EngineCommand::Publish(event) = last;
-    assert!(matches!(
-        event,
-        EventKind::AgentRunStateChanged {
+    match ev {
+        EngineEvent::Liveness { fact, .. } => {
+            assert!(matches!(fact, LivenessFact::AwaitingInput { .. }));
+        }
+        EngineEvent::AgentSpawned { .. } | EngineEvent::HaltRequested { .. } => {}
+    }
+}
+
+#[test]
+fn stall_to_respawn_to_dead_is_deterministic_under_virtual_time() {
+    let policy = HealthPolicy {
+        stall_ms: 100,
+        restart_ms: 200,
+        max_respawns: 1,
+        max_workers: 3,
+    };
+    let run = RunId::new("a");
+    let events = vec![
+        spawned("a"),
+        liveness("a", LivenessFact::OutputDelta, 0), // progress at t=0
+        liveness("a", LivenessFact::Heartbeat, 1000), // ≫ stall → Stalled
+        liveness("a", LivenessFact::Heartbeat, 2000), // ≫ restart → respawn #1
+        liveness("a", LivenessFact::Heartbeat, 3000), // stall again
+        liveness("a", LivenessFact::Heartbeat, 4000), // exhausted → Dead
+    ];
+    let (state, cmds) = apply_all(fold, FleetState::with_policy(policy), events);
+    assert_eq!(state.run_state(&run), Some(RunState::Dead));
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, EngineCommand::Respawn { .. })));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        EngineCommand::Publish(EventKind::AgentRunStateChanged {
             run_state: RunState::Dead,
             ..
-        }
-    ));
+        })
+    )));
 }

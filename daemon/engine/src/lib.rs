@@ -8,4 +8,4 @@
 
 pub mod fold;
 
-pub use fold::{fold, EngineCommand, EngineEvent, FleetState};
+pub use fold::{fold, EngineCommand, EngineEvent, FleetState, HealthPolicy};
