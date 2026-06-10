@@ -170,14 +170,14 @@ impl Cassette {
 /// from the real binary). The fidelity matrix and adapters read this so they never claim a fidelity a
 /// harness does not have.
 pub fn builtin(harness: Harness) -> Option<Cassette> {
+    // Each arm embeds a cassette recorded from the real CLI (or the real `fake-agent` binary). A
+    // future harness with no recording would return `None` here — not-yet-supported, never stubbed.
     let src = match harness {
         Harness::Fake => include_str!("../../cassettes/fake.json"),
         Harness::Claude => include_str!("../../cassettes/claude.json"),
         Harness::Codex => include_str!("../../cassettes/codex.json"),
+        Harness::Gemini => include_str!("../../cassettes/gemini.json"),
         Harness::OpenCode => include_str!("../../cassettes/opencode.json"),
-        // gemini launches blank in headless tmux (an onboarding/auth issue) → not yet recordable;
-        // it stays not-yet-supported until its CLI can be captured + verified, never hand-stubbed.
-        Harness::Gemini => return None,
     };
     // A committed cassette must parse; a malformed fixture is a build-breaking bug, not a runtime miss.
     Some(Cassette::parse(src).expect("committed cassette parses"))
@@ -278,40 +278,32 @@ mod tests {
     }
 
     #[test]
-    fn the_real_clis_are_recorded_from_real_and_self_consistent() {
-        // claude, codex, opencode are recorded from their real CLIs — genuine, never hand-stubbed.
-        for h in [Harness::Claude, Harness::Codex, Harness::OpenCode] {
-            let c = builtin(h).unwrap_or_else(|| panic!("{h:?}.json is committed"));
+    fn every_harness_is_recorded_from_real_and_self_consistent() {
+        // Every harness's cassette is a *genuine* recording (the real CLI, or the real fake-agent
+        // binary) — never a hand-authored stub. This is the honesty guarantee that keeps
+        // "recorded from real" non-negotiable; `builtin` returns `None` only for a future harness
+        // with no recording (not-yet-supported), never a fabricated cassette.
+        for h in Harness::ALL {
+            let c = builtin(h).unwrap_or_else(|| panic!("{h:?} cassette is committed"));
             assert!(
                 c.provenance.recorded_from_real_cli,
                 "{h:?} recorded from real"
             );
             assert_eq!(c.harness, h);
             assert!(!c.ready.signature.is_empty(), "{h:?} has a ready signature");
-            // Each prompt's grammar references a non-empty key sequence for Approve.
             for p in &c.prompts {
                 assert!(p.rule_for(&PromptAnswer::Approve).is_some());
             }
         }
-        // claude + codex recorded their startup menu grammar; opencode (no provider) recorded ready-only.
-        assert!(builtin(Harness::Claude)
-            .unwrap()
-            .prompt(AwaitingKind::Menu)
-            .is_some());
-        assert!(builtin(Harness::Codex)
-            .unwrap()
-            .prompt(AwaitingKind::Menu)
-            .is_some());
-    }
-
-    #[test]
-    fn an_unrecorded_harness_is_not_stubbed() {
-        // Honest exclusion: gemini launches blank in this environment and has no committed recording,
-        // so it returns None — never a fabricated cassette. It is added to the same bar once recorded.
-        assert!(
-            builtin(Harness::Gemini).is_none(),
-            "gemini must not be hand-stubbed"
-        );
-        assert!(!recorded_harnesses().contains(&Harness::Gemini));
+        assert_eq!(recorded_harnesses().len(), Harness::ALL.len());
+        // claude/codex/gemini recorded a startup trust-menu grammar; opencode (no provider) is
+        // ready-only, so it honestly records no menu grammar (answering fails safe to a human).
+        for h in [Harness::Claude, Harness::Codex, Harness::Gemini] {
+            assert!(
+                builtin(h).unwrap().prompt(AwaitingKind::Menu).is_some(),
+                "{h:?} recorded a menu grammar"
+            );
+        }
+        assert!(builtin(Harness::OpenCode).unwrap().prompts.is_empty());
     }
 }

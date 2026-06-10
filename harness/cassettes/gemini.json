@@ -1,0 +1,45 @@
+{
+  "harness": "Gemini",
+  "schema": 1,
+  "provenance": {
+    "recorded_from_real_cli": true,
+    "note": "recorded from the real Gemini CLI in tmux (startup → ready); working is detected at runtime via the activity watchdog"
+  },
+  "ready": {
+    "render": " >   Type your message or @path/to/file",
+    "signature": "Type your message"
+  },
+  "working": [],
+  "prompts": [
+    {
+      "kind": "Menu",
+      "frame": {
+        "render": " │ Do you trust the files in this folder?                                                                             │",
+        "signature": "Do you trust the files"
+      },
+      "grammar": [
+        {
+          "answer": {
+            "answer": "Approve"
+          },
+          "keys": [
+            "Enter"
+          ],
+          "resolved_signature": "Type your message"
+        },
+        {
+          "answer": {
+            "answer": "Deny"
+          },
+          "keys": [
+            "Down",
+            "Down",
+            "Enter"
+          ],
+          "resolved_signature": ""
+        }
+      ]
+    }
+  ],
+  "structured": null
+}

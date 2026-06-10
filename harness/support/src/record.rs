@@ -21,8 +21,9 @@ use tempfile::NamedTempFile;
 
 use crate::wait::wait_until;
 
-/// How long a recorder capture step waits for a signature to appear before failing loudly.
-const REC_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a recorder capture step waits for a signature to appear before failing loudly. Generous,
+/// because a real CLI's startup can be network-backed + slow (e.g. gemini fetches plan info ~8s).
+const REC_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// Capture the pane and return the first line containing `needle` (trailing spaces trimmed).
 pub fn line_containing(server: &TmuxServer, pane: &str, needle: &str) -> Result<Option<String>> {
@@ -206,8 +207,6 @@ fn on_path(name: &str) -> bool {
 }
 
 /// The Phase-1 recipes for recording the real CLIs (derived from observing each at the pane boundary).
-/// `gemini` is intentionally absent — it launches blank in headless tmux (an onboarding/auth issue),
-/// so it is not yet recordable and stays not-yet-supported.
 pub fn real_recipes() -> Vec<RealRecipe> {
     use orc_protocol::domain::ObservationSource;
     let mut recipes = Vec::new();
@@ -235,6 +234,20 @@ pub fn real_recipes() -> Vec<RealRecipe> {
             approve_keys: vec!["Enter"],
             deny_keys: vec!["Down", "Enter"],
             ready_sig: "OpenAI Codex",
+            observation_source: ObservationSource::Capture,
+        });
+    }
+    if let Some(program) = real_cli_program(Harness::Gemini) {
+        recipes.push(RealRecipe {
+            harness: Harness::Gemini,
+            program,
+            args: vec![],
+            trust_menu_sig: Some("Do you trust the files"),
+            trust_kind: AwaitingKind::Menu,
+            // Option 1 ("Trust folder") is pre-selected (●) → Enter.
+            approve_keys: vec!["Enter"],
+            deny_keys: vec!["Down", "Down", "Enter"],
+            ready_sig: "Type your message",
             observation_source: ObservationSource::Capture,
         });
     }

@@ -6,7 +6,7 @@
     "note": "recorded from the real OpenCode CLI in tmux (startup → ready); working is detected at runtime via the activity watchdog"
   },
   "ready": {
-    "render": "                       ┃  Ask anything... \"What is the tech stack of this project?\"",
+    "render": "                       ┃  Ask anything... \"Fix a TODO in the codebase\"",
     "signature": "Ask anything"
   },
   "working": [],

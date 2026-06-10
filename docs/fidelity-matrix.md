@@ -7,53 +7,50 @@ honestly where a harness's signals are weaker; it never claims a fidelity a harn
 A harness is **supported** only when its behavior is *recorded from the real CLI* (a committed
 cassette under `harness/cassettes/`) and *verifiable against the real CLI* (the gated
 `ORC_REAL_AGENT_SMOKE` lane). A harness without a committed recording is **not yet supported** —
-honestly excluded, never stubbed with hand-authored detection.
+honestly excluded, never stubbed with hand-authored detection. **All four real harnesses plus the
+`fake` binary are recorded and verified** in this environment.
 
 | Harness    | Observation source | Mints session id | Permission grammar | Bracketed paste | Supported |
 |------------|--------------------|------------------|--------------------|-----------------|-----------|
-| `claude`   | Structured (hooks + transcript JSONL) | yes (`--session-id`) | **recorded** ✓ (startup menu) | yes | **yes** ✓ |
-| `codex`    | Capture            | no               | **recorded** ✓ (startup menu) | yes             | **yes** ✓ |
-| `opencode` | Capture            | no               | not yet² | yes             | **yes** ✓ (ready-only) |
-| `gemini`   | Capture            | no               | not yet¹ | yes             | not yet¹  |
+| `claude`   | Structured (hooks + transcript JSONL) | yes (`--session-id`) | **recorded** ✓ (trust menu) | yes | **yes** ✓ |
+| `codex`    | Capture            | no               | **recorded** ✓ (trust menu) | yes             | **yes** ✓ |
+| `gemini`   | Capture            | no               | **recorded** ✓ (trust menu) | yes             | **yes** ✓ |
+| `opencode` | Capture            | no               | not yet¹ | yes             | **yes** ✓ (ready-only) |
 | `fake`     | Structured (transcript JSONL) | no    | **recorded** ✓     | yes             | **yes** ✓ |
 
 All cassettes are **recorded from the real CLI** in real tmux (`recorded_from_real_cli: true`),
-capturing each harness's stable startup signatures + answer grammar. *Working* is detected at runtime
-by the **activity watchdog** (`#{window_activity}` → OutputDelta vs Heartbeat), so a cassette needs
-only the ready frame + the menu grammar — both observable at startup with **no LLM API call**. The
-gated lane re-records and verifies the signatures still appear (robust to version-banner noise).
+capturing each harness's stable startup signatures + answer grammar, and verified by the gated lane.
+*Working* is detected at runtime by the **activity watchdog** (`#{window_activity}` → OutputDelta vs
+Heartbeat), so a cassette needs only the ready frame + the menu grammar — both observable at startup
+with **no LLM API call**. The gated lane re-records and verifies the **signatures** still appear
+(robust to version-banner noise).
 
 Each adapter's launch argv is grounded in the real CLI contract — interactive by default, **never the
 headless path**:
 
 - **`claude`** — interactive by default (never `-p`/`--print`); `--session-id <uuid>` mints the
   session, `--append-system-prompt <persona>` carries the persona. Trust-gate menu on first run
-  (recorded grammar: select option 1). Structured observation via the transcript JSONL.
+  (recorded grammar: option 1 pre-selected → Enter). Structured observation via the transcript JSONL.
 - **`codex`** — interactive by default (headless is the `exec` subcommand, never used); resumes via a
   picker (no minted session id), persona via `~/.codex/config.toml`/AGENTS.md. Trust-gate menu
   (recorded grammar). Capture observation + the activity watchdog.
+- **`gemini`** — interactive by default (never `-p`/`--prompt`); resumes by index (no minted session
+  id), persona via context files. Trust-gate menu (recorded grammar). Network-backed startup is slow
+  (~8 s) — the recorder waits on the signature, not a timer. Capture observation + the watchdog.
 - **`opencode`** — TUI by default (headless is the `run` subcommand, never used); continues via
   `--session` (no minted session id), persona via config/AGENTS.md. Capture observation.
-- **`gemini`** — interactive by default (never `-p`/`--prompt`); resumes by index (no minted session
-  id), persona via context files.
 
-¹ **gemini — not yet supported.** It launches **blank** in headless tmux in this environment (an
-onboarding/auth/render issue), so its startup is not reliably capturable. Its adapter exists and its
-argv is grounded in the real `--help`; it is promoted the moment its CLI can be recorded + verified.
+¹ **opencode — recorded ready-only.** opencode is supported for **observation** (its `Ask anything`
+TUI ready frame is recorded + verified), but no AI provider is configured in this environment
+(`0 credentials` — run `opencode auth login`), so it cannot run a turn and its tool-permission grammar
+is not yet recorded. Until then, permission answering for opencode **fails safe to a human** (no
+recorded grammar → no blind keystroke), which is the correct honest behavior. Connecting a provider
+and re-running the recorder upgrades its permission fidelity.
 
-² **opencode — recorded ready-only.** opencode is supported for **observation** (its `Ask anything`
-TUI ready frame is recorded), but no AI provider is configured in this environment (`0 credentials` —
-run `opencode auth login`), so it cannot run a turn and its tool-permission grammar is not yet
-recorded. Until then, permission answering for opencode **fails safe to a human** (no recorded
-grammar → no blind keystroke), which is the correct honest behavior.
+## Re-recording / extending fidelity
 
-## Promoting a harness to fuller support
-
-1. Install + authenticate the CLI (e.g. `opencode auth login`; resolve gemini's blank launch).
+1. (As needed) authenticate/configure the CLI (e.g. `opencode auth login`).
 2. Re-run the recorder: `ORC_RECORD_CASSETTES=1 cargo test -p orc-harness --test record_cassettes`
-   — `record_real` drives the real CLI in tmux and (re)writes `harness/cassettes/<h>.json`.
-3. For a harness with no committed cassette (gemini), add its `include_str!` arm in
-   `orc_cassette::builtin`. For one already present (opencode), enriching the recording with a
-   recorded tool-permission grammar (a live turn) upgrades its permission fidelity.
-4. The adapter, contract suite, and fidelity matrix pick the changes up automatically; the gated
-   `ORC_REAL_AGENT_SMOKE` lane then guards it against drift.
+   — `record_real` drives each real CLI in tmux and (re)writes `harness/cassettes/<h>.json`.
+3. Verify against reality: `ORC_REAL_AGENT_SMOKE=1 cargo test -p orc-harness --test real_cli_verification`.
+4. The adapter, contract suite, and fidelity matrix pick up the changes automatically.

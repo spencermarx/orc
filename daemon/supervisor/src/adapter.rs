@@ -355,7 +355,6 @@ pub fn fidelity_matrix(fake_bin: impl Into<String>) -> FidelityMatrix {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn launch() -> AdapterLaunch<'static> {
         AdapterLaunch {
@@ -442,14 +441,11 @@ mod tests {
     #[test]
     fn fidelity_matrix_is_honest_per_harness() {
         let m = fidelity_matrix("/bin/fake-agent");
-        // fake + the recorded real CLIs (claude/codex/opencode) are supported; gemini launches blank
-        // in this environment and is honestly not-yet-supported.
-        assert!(m.entry(Harness::Fake).unwrap().supported);
-        assert!(m.entry(Harness::Claude).unwrap().supported);
-        assert!(m.entry(Harness::Codex).unwrap().supported);
-        assert!(m.entry(Harness::OpenCode).unwrap().supported);
-        assert!(!m.entry(Harness::Gemini).unwrap().supported);
-        // claude is structured (hooks + transcript); the others are capture-only.
+        // Every harness is recorded from its real CLI → all supported.
+        for h in Harness::ALL {
+            assert!(m.entry(h).unwrap().supported, "{h:?} supported");
+        }
+        // claude is structured (hooks + transcript); the real-CLI capture harnesses are capture-only.
         assert_eq!(
             m.entry(Harness::Claude).unwrap().observation,
             ObservationSource::Structured
@@ -458,20 +454,36 @@ mod tests {
             m.entry(Harness::Codex).unwrap().observation,
             ObservationSource::Capture
         );
-        // claude/codex recorded a startup menu grammar; opencode (no provider) is ready-only.
+        // claude/codex/gemini recorded a startup trust-menu grammar; opencode (no provider) is
+        // ready-only and honestly records none (its answering fails safe to a human).
         assert!(m.entry(Harness::Claude).unwrap().permission_grammar);
         assert!(m.entry(Harness::Codex).unwrap().permission_grammar);
+        assert!(m.entry(Harness::Gemini).unwrap().permission_grammar);
         assert!(!m.entry(Harness::OpenCode).unwrap().permission_grammar);
         assert_eq!(m.entries.len(), 5);
     }
 
     #[test]
-    fn an_unrecorded_adapter_has_no_signatures_to_classify() {
-        // Without a recorded cassette, an adapter cannot fabricate detection — it classifies nothing
-        // and is honestly not-yet-supported. gemini is the not-yet-recorded harness in this env.
-        let _ = PathBuf::new();
-        assert_eq!(Adapter::gemini().classify_capture("anything"), None);
-        assert!(Adapter::gemini().cassette().is_none());
-        assert!(!Adapter::gemini().fidelity().supported);
+    fn an_unrecorded_adapter_fails_safe() {
+        // The not-yet-supported contract (for a future harness or a missing cassette): with no
+        // recorded cassette an adapter classifies nothing and reports unsupported — never fabricated.
+        let unrecorded = Adapter {
+            harness: Harness::Gemini,
+            program: "future".into(),
+            session_id_flag: None,
+            system_prompt_flag: None,
+            profile: None,
+            transcript_flag: None,
+            observation_source: ObservationSource::Capture,
+            cost_source: CostSource::Unavailable,
+            cassette: None,
+            supported: false,
+        };
+        assert_eq!(unrecorded.classify_capture("anything"), None);
+        assert!(unrecorded.cassette().is_none());
+        assert!(!unrecorded.fidelity().supported);
+        assert!(unrecorded
+            .answer_keys(AwaitingKind::Permission, &PromptAnswer::Approve)
+            .is_none());
     }
 }
