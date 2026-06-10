@@ -3,4 +3,4 @@
 /**
  * The unit discriminant of [`CommandKind`], for exhaustiveness checks.
  */
-export type CommandTag = "Ping" | "Launch" | "SendPrompt" | "AnswerPrompt" | "Halt";
+export type CommandTag = "Ping" | "Launch" | "SendPrompt" | "AnswerPrompt" | "Halt" | "CreateProject" | "CreateGoal" | "CreateBead" | "SetGoalPhase" | "AddBeadDependency" | "AssignBead" | "SetBeadStatus" | "EmitCondition" | "ResolveCondition";

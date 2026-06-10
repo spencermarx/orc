@@ -25,6 +25,9 @@ fn client_messages() -> Vec<ClientMessage> {
             kind: CommandKind::Launch {
                 harness: Harness::Claude,
                 role: AgentRole::Engineer,
+                inhabits: orc_protocol::domain::EntityRef::Bead(orc_protocol::domain::BeadId::new(
+                    "b1",
+                )),
                 label: "build".into(),
             },
         }),
@@ -54,6 +57,18 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::Query(Query {
             id: "q1".into(),
             kind: QueryKind::DaemonStatus,
+        }),
+        ClientMessage::Query(Query {
+            id: "q2".into(),
+            kind: QueryKind::Inbox {
+                project: orc_protocol::domain::ProjectId::new("p1"),
+            },
+        }),
+        ClientMessage::Query(Query {
+            id: "q3".into(),
+            kind: QueryKind::Beads {
+                goal: orc_protocol::domain::GoalId::new("g1"),
+            },
         }),
         ClientMessage::Subscribe(Subscribe {
             topic: Topic::AgentStream {
@@ -121,11 +136,37 @@ fn server_messages() -> Vec<ServerMessage> {
                 run: RunId::new("r1"),
             },
         }),
+        ServerMessage::QueryResult(CommandResultId::query_inbox()),
         ServerMessage::Error(WireError::Unauthorized),
         ServerMessage::Error(WireError::BadRequest {
             detail: "nope".into(),
         }),
     ]
+}
+
+/// A small builder for a representative `Inbox` query result (read ≠ resolved + the rollup).
+struct CommandResultId;
+impl CommandResultId {
+    fn query_inbox() -> orc_protocol::wire::QueryResult {
+        use orc_protocol::domain::{Condition, ConditionId, ConditionKind, EntityRef, InboxEntry};
+        let on = EntityRef::Bead(orc_protocol::domain::BeadId::new("b1"));
+        orc_protocol::wire::QueryResult {
+            id: "q2".into(),
+            kind: orc_protocol::wire::QueryResultKind::Inbox {
+                needs_you: 1,
+                items: vec![InboxEntry {
+                    condition: Condition {
+                        id: ConditionId::new("c1"),
+                        kind: ConditionKind::Question,
+                        on: on.clone(),
+                        detail: Some("which db?".into()),
+                    },
+                    needs_you: true,
+                    on,
+                }],
+            },
+        }
+    }
 }
 
 #[test]

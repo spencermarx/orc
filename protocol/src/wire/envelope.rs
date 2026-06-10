@@ -8,7 +8,10 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::domain::{CommandKind, EventKind, EventTag, IdempotencyKey};
+use crate::domain::{
+    BeadView, CommandKind, EventKind, EventTag, GoalId, GoalView, IdempotencyKey, InboxEntry,
+    ProjectId, ProjectView,
+};
 use crate::wire::topic::{Seq, Topic};
 
 /// A message from a client (browser / native shell / mobile) to the daemon.
@@ -77,12 +80,53 @@ pub struct Query {
     pub kind: QueryKind,
 }
 
-/// What to read. Internally tagged → a TS discriminated union. Skeleton-level.
+/// What to read. Internally tagged → a TS discriminated union.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "query")]
 pub enum QueryKind {
     /// The daemon's status (version + live agent count).
     DaemonStatus,
+    /// Every project (read-model snapshot).
+    Projects,
+    /// A project's live Inbox queue + "Needs you" rollup.
+    Inbox { project: ProjectId },
+    /// A project's goals (read-model snapshot).
+    Goals { project: ProjectId },
+    /// A goal's beads (read-model snapshot).
+    Beads { goal: GoalId },
+}
+
+/// The unit discriminant of [`QueryKind`] (its first `*Tag` companion — Phase 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+pub enum QueryTag {
+    DaemonStatus,
+    Projects,
+    Inbox,
+    Goals,
+    Beads,
+}
+
+impl QueryKind {
+    /// Exhaustive match (no catch-all).
+    pub const fn tag(&self) -> QueryTag {
+        match self {
+            QueryKind::DaemonStatus => QueryTag::DaemonStatus,
+            QueryKind::Projects => QueryTag::Projects,
+            QueryKind::Inbox { .. } => QueryTag::Inbox,
+            QueryKind::Goals { .. } => QueryTag::Goals,
+            QueryKind::Beads { .. } => QueryTag::Beads,
+        }
+    }
+}
+
+impl QueryTag {
+    pub const ALL: [QueryTag; 5] = [
+        QueryTag::DaemonStatus,
+        QueryTag::Projects,
+        QueryTag::Inbox,
+        QueryTag::Goals,
+        QueryTag::Beads,
+    ];
 }
 
 /// The result of a [`Query`]. Internally tagged → a TS discriminated union.
@@ -92,11 +136,61 @@ pub struct QueryResult {
     pub kind: QueryResultKind,
 }
 
-/// Query result payloads. Skeleton-level.
+/// Query result payloads. Internally tagged → a TS discriminated union.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "query")]
 pub enum QueryResultKind {
-    DaemonStatus { version: String, agents: u32 },
+    DaemonStatus {
+        version: String,
+        agents: u32,
+    },
+    Projects {
+        projects: Vec<ProjectView>,
+    },
+    /// The live Inbox queue (read ≠ resolved) + the "Needs you" rollup.
+    Inbox {
+        items: Vec<InboxEntry>,
+        needs_you: u32,
+    },
+    Goals {
+        goals: Vec<GoalView>,
+    },
+    Beads {
+        beads: Vec<BeadView>,
+    },
+}
+
+/// The unit discriminant of [`QueryResultKind`] (its first `*Tag` companion — Phase 2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+pub enum QueryResultTag {
+    DaemonStatus,
+    Projects,
+    Inbox,
+    Goals,
+    Beads,
+}
+
+impl QueryResultKind {
+    /// Exhaustive match (no catch-all).
+    pub const fn tag(&self) -> QueryResultTag {
+        match self {
+            QueryResultKind::DaemonStatus { .. } => QueryResultTag::DaemonStatus,
+            QueryResultKind::Projects { .. } => QueryResultTag::Projects,
+            QueryResultKind::Inbox { .. } => QueryResultTag::Inbox,
+            QueryResultKind::Goals { .. } => QueryResultTag::Goals,
+            QueryResultKind::Beads { .. } => QueryResultTag::Beads,
+        }
+    }
+}
+
+impl QueryResultTag {
+    pub const ALL: [QueryResultTag; 5] = [
+        QueryResultTag::DaemonStatus,
+        QueryResultTag::Projects,
+        QueryResultTag::Inbox,
+        QueryResultTag::Goals,
+        QueryResultTag::Beads,
+    ];
 }
 
 /// A subscription request. `from` is the resume cursor; absent means "from the start".

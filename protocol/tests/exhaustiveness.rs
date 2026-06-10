@@ -17,8 +17,8 @@ fn all_arrays_are_complete() {
     assert_eq!(CONDITION_KINDS.len(), 9);
     assert_eq!(LIFECYCLE_PHASES.len(), 8);
     assert_eq!(SupervisionTier::ALL.len(), 2);
-    assert_eq!(CommandTag::ALL.len(), 5);
-    assert_eq!(EventTag::ALL.len(), 7);
+    assert_eq!(CommandTag::ALL.len(), 14);
+    assert_eq!(EventTag::ALL.len(), 16);
     assert_eq!(AwaitingKind::ALL.len(), 4);
     assert_eq!(ObservationSource::ALL.len(), 2);
 }

@@ -18,6 +18,7 @@ mod run_state;
 mod state_matrix;
 mod status;
 mod supervised_worker;
+mod view;
 
 pub use agent::{Agent, AgentRole, EntityRef, Harness};
 pub use command::{CommandKind, CommandTag, PromptAnswer};
@@ -44,3 +45,4 @@ pub use status::{DomainStatus, DomainStatusKind};
 pub use supervised_worker::{
     supervised_worker_for, SupervisedWorker, SupervisionTier, SupervisorDirective, WorkerSignal,
 };
+pub use view::{BeadView, GoalView, InboxEntry, ProjectView};

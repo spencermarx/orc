@@ -14,7 +14,7 @@ use orc_protocol::domain::{
     DomainStatus, DomainStatusKind, Entity, EventTag, FidelityMatrix, LifecycleRail, LivenessFact,
     NeedsYou, NodeState, Routing, SupervisedWorker, SupervisorDirective, WorkerSignal,
 };
-use orc_protocol::wire::{ClientMessage, ServerMessage};
+use orc_protocol::wire::{ClientMessage, QueryResultTag, QueryTag, ServerMessage};
 
 #[test]
 fn export_bindings() {
@@ -37,6 +37,9 @@ fn export_bindings() {
     DomainStatusKind::export_all_to(&dir).unwrap();
     CommandTag::export_all_to(&dir).unwrap();
     EventTag::export_all_to(&dir).unwrap();
+    // Query discriminants gained their first `*Tag` companions in Phase 2 (mirroring Command/Event).
+    QueryTag::export_all_to(&dir).unwrap();
+    QueryResultTag::export_all_to(&dir).unwrap();
     // Supervision types (ADR-006): engine-internal, not reachable from the wire envelope, so they
     // are explicit export roots. Their transitive deps (AwaitingKind, ObservationSource,
     // FidelityEntry) land via `export_all_to`.

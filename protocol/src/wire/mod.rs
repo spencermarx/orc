@@ -11,6 +11,7 @@ mod topic;
 
 pub use envelope::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, Query, QueryKind, QueryResult,
-    QueryResultKind, ServerMessage, Snapshot, Subscribe, Unsubscribe, WireError,
+    QueryResultKind, QueryResultTag, QueryTag, ServerMessage, Snapshot, Subscribe, Unsubscribe,
+    WireError,
 };
 pub use topic::{Seq, Topic};

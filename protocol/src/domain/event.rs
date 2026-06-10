@@ -1,17 +1,22 @@
-//! Event kinds — what the daemon publishes to subscribers.
+//! Event kinds — what the daemon publishes to subscribers (and appends to the activity log).
 //!
 //! These are the *domain* event payloads; the wire wraps each in a topic delta carrying the
-//! per-topic monotonic sequence (see [`crate::wire`]). Phase 1 adds the supervision facts:
-//! an agent awaiting input, an auto-respawn, and a reap (the engine-effect side of the vocabulary
-//! triple `Halt` → `Reap` → `AgentReaped`).
+//! per-topic monotonic sequence (see [`crate::wire`]). Phase 1 added the supervision facts (spawn,
+//! awaiting, respawn, reap). **Phase 2 adds the entity-lifecycle activity events** that populate the
+//! write model — without them there is nothing to fold and conditions have no trigger. Every variant
+//! is exhaustively tagged with its companion [`EventTag`] (`tag()` arm + `ALL`).
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use super::agent::{AgentRole, Harness};
-use super::ids::RunId;
+use super::agent::{AgentRole, EntityRef, Harness};
+use super::condition::{AutoResolveTrigger, ConditionKind};
+use super::entity::AutonomyPosture;
+use super::ids::{BeadId, ConditionId, GoalId, ProjectId, RunId, WorkspaceId};
 use super::liveness::AwaitingKind;
+use super::phase::LifecyclePhase;
 use super::run_state::RunState;
+use super::status::DomainStatusKind;
 
 /// An event payload. Internally tagged on `event` → a TS discriminated union.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -36,6 +41,54 @@ pub enum EventKind {
     AgentRespawned { run: RunId },
     /// An agent was reaped (the terminal effect of a user `Halt`).
     AgentReaped { run: RunId },
+
+    // ── Phase 2: entity-lifecycle activity events (populate the write model) ───────────────────────
+    /// A project was created under a workspace.
+    ProjectCreated {
+        project: ProjectId,
+        workspace: WorkspaceId,
+        name: String,
+        autonomy: AutonomyPosture,
+    },
+    /// A goal was created on its own branch off the project's main branch.
+    GoalCreated {
+        goal: GoalId,
+        project: ProjectId,
+        name: String,
+        branch: String,
+        phase: LifecyclePhase,
+    },
+    /// A bead (work item) was created under a goal.
+    BeadCreated {
+        bead: BeadId,
+        goal: GoalId,
+        project: ProjectId,
+        title: String,
+    },
+    /// A goal advanced to a lifecycle phase.
+    GoalPhaseSet { goal: GoalId, phase: LifecyclePhase },
+    /// A dependency edge `bead → depends_on` was added to the (acyclic) work graph.
+    BeadDependencyAdded { bead: BeadId, depends_on: BeadId },
+    /// A bead's assignee (the run working it) was set or cleared.
+    BeadAssigned { bead: BeadId, run: Option<RunId> },
+    /// A bead's domain status was set.
+    BeadStatusSet {
+        bead: BeadId,
+        status: DomainStatusKind,
+    },
+    /// A condition was emitted onto an entity (persisted open with its resolution key).
+    ConditionEmitted {
+        condition: ConditionId,
+        kind: ConditionKind,
+        on: EntityRef,
+        detail: Option<String>,
+    },
+    /// A condition was resolved — the `RESOLVED` log entry, naming its resolution key
+    /// `(trigger, on)`. `RESOLVED` is never a condition row or a 10th kind, only this log entry.
+    ConditionResolved {
+        trigger: AutoResolveTrigger,
+        on: EntityRef,
+    },
 }
 
 /// The unit discriminant of [`EventKind`], for exhaustiveness checks.
@@ -48,6 +101,15 @@ pub enum EventTag {
     AgentAwaitingInput,
     AgentRespawned,
     AgentReaped,
+    ProjectCreated,
+    GoalCreated,
+    BeadCreated,
+    GoalPhaseSet,
+    BeadDependencyAdded,
+    BeadAssigned,
+    BeadStatusSet,
+    ConditionEmitted,
+    ConditionResolved,
 }
 
 impl EventKind {
@@ -61,12 +123,21 @@ impl EventKind {
             EventKind::AgentAwaitingInput { .. } => EventTag::AgentAwaitingInput,
             EventKind::AgentRespawned { .. } => EventTag::AgentRespawned,
             EventKind::AgentReaped { .. } => EventTag::AgentReaped,
+            EventKind::ProjectCreated { .. } => EventTag::ProjectCreated,
+            EventKind::GoalCreated { .. } => EventTag::GoalCreated,
+            EventKind::BeadCreated { .. } => EventTag::BeadCreated,
+            EventKind::GoalPhaseSet { .. } => EventTag::GoalPhaseSet,
+            EventKind::BeadDependencyAdded { .. } => EventTag::BeadDependencyAdded,
+            EventKind::BeadAssigned { .. } => EventTag::BeadAssigned,
+            EventKind::BeadStatusSet { .. } => EventTag::BeadStatusSet,
+            EventKind::ConditionEmitted { .. } => EventTag::ConditionEmitted,
+            EventKind::ConditionResolved { .. } => EventTag::ConditionResolved,
         }
     }
 }
 
 impl EventTag {
-    pub const ALL: [EventTag; 7] = [
+    pub const ALL: [EventTag; 16] = [
         EventTag::DaemonReady,
         EventTag::AgentSpawned,
         EventTag::AgentOutput,
@@ -74,6 +145,15 @@ impl EventTag {
         EventTag::AgentAwaitingInput,
         EventTag::AgentRespawned,
         EventTag::AgentReaped,
+        EventTag::ProjectCreated,
+        EventTag::GoalCreated,
+        EventTag::BeadCreated,
+        EventTag::GoalPhaseSet,
+        EventTag::BeadDependencyAdded,
+        EventTag::BeadAssigned,
+        EventTag::BeadStatusSet,
+        EventTag::ConditionEmitted,
+        EventTag::ConditionResolved,
     ];
 }
 
@@ -108,6 +188,51 @@ mod tests {
             },
             EventKind::AgentReaped {
                 run: RunId::new("r1"),
+            },
+            EventKind::ProjectCreated {
+                project: ProjectId::new("p1"),
+                workspace: WorkspaceId::new("w1"),
+                name: "orc".into(),
+                autonomy: AutonomyPosture::Interactive,
+            },
+            EventKind::GoalCreated {
+                goal: GoalId::new("g1"),
+                project: ProjectId::new("p1"),
+                name: "fix-auth".into(),
+                branch: "goal/fix-auth".into(),
+                phase: LifecyclePhase::Build,
+            },
+            EventKind::BeadCreated {
+                bead: BeadId::new("b1"),
+                goal: GoalId::new("g1"),
+                project: ProjectId::new("p1"),
+                title: "wire it up".into(),
+            },
+            EventKind::GoalPhaseSet {
+                goal: GoalId::new("g1"),
+                phase: LifecyclePhase::Review,
+            },
+            EventKind::BeadDependencyAdded {
+                bead: BeadId::new("b2"),
+                depends_on: BeadId::new("b1"),
+            },
+            EventKind::BeadAssigned {
+                bead: BeadId::new("b1"),
+                run: Some(RunId::new("r1")),
+            },
+            EventKind::BeadStatusSet {
+                bead: BeadId::new("b1"),
+                status: DomainStatusKind::Done,
+            },
+            EventKind::ConditionEmitted {
+                condition: ConditionId::new("c1"),
+                kind: ConditionKind::Question,
+                on: EntityRef::Bead(BeadId::new("b1")),
+                detail: Some("which db?".into()),
+            },
+            EventKind::ConditionResolved {
+                trigger: AutoResolveTrigger::AnswerProvided,
+                on: EntityRef::Bead(BeadId::new("b1")),
             },
         ]
     }
