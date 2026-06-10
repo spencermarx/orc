@@ -41,6 +41,7 @@ fn launch_replay(
             "--script".into(),
             f.path().to_string_lossy().into_owned(),
         ],
+        cwd: None,
     };
     let pane = launch(server, &spec).expect("launch fake-agent --cassette");
     (pane, f)

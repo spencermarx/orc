@@ -4,15 +4,18 @@
 //! [`AgentHost`] port, and boots from the environment. This is where effects meet the transport;
 //! the engine stays a pure fold and `api` stays free of process/tmux deps.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 
 use orc_api::{serve, AgentHost, LaunchRequest, RunningServer, ServeConfig};
-use orc_protocol::domain::{AgentObservation, AgentRole, PromptAnswer, RunId};
+use orc_protocol::domain::{
+    arbitrate, AgentObservation, AgentRole, ObservationSource, PromptAnswer, RunId,
+};
 use orc_store::Db;
 use orc_supervisor::{
-    adapter_for, harness_from_token, launch, AdapterLaunch, AgentLaunch, HarnessAdapter, TmuxServer,
+    adapter_for, harness_from_token, launch, normalize, observe_transcript_file, AdapterLaunch,
+    AgentLaunch, HarnessAdapter, TmuxServer,
 };
 
 /// A tmux-backed [`AgentHost`]: launches each harness's interactive CLI (or the `fake-agent`) into a
@@ -23,6 +26,9 @@ pub struct TmuxAgentHost {
     /// The default worktree for Phase-1 launches (orchestration assigns per-bead worktrees in later
     /// phases). `None` launches in the holder's cwd.
     workdir: Option<PathBuf>,
+    /// Where per-run durable signals live: the `pipe-pane` raw log (`<run>.log`) opened at pane birth
+    /// and the structured transcript (`<run>.jsonl`). `None` disables them (the holder-cwd case).
+    transcripts_dir: Option<PathBuf>,
 }
 
 impl TmuxAgentHost {
@@ -31,6 +37,7 @@ impl TmuxAgentHost {
             tmux,
             agent_bin,
             workdir: None,
+            transcripts_dir: None,
         }
     }
 
@@ -40,8 +47,36 @@ impl TmuxAgentHost {
         self
     }
 
+    /// Set the directory for per-run durable signals (pipe-pane log + transcript JSONL).
+    pub fn with_transcripts_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.transcripts_dir = dir;
+        self
+    }
+
     fn fake_bin(&self) -> String {
         self.agent_bin.to_string_lossy().into_owned()
+    }
+
+    fn transcript_path(&self, run: &str) -> Option<PathBuf> {
+        self.transcripts_dir
+            .as_ref()
+            .map(|d| d.join(format!("{run}.jsonl")))
+    }
+
+    fn log_path(&self, run: &str) -> Option<PathBuf> {
+        self.transcripts_dir
+            .as_ref()
+            .map(|d| d.join(format!("{run}.log")))
+    }
+
+    /// The structured transcript path for a pane (derived from its `@orc_run_id`), if configured.
+    fn transcript_for_pane(&self, pane_id: &str) -> Option<PathBuf> {
+        let run = self
+            .tmux
+            .get_pane_opt(pane_id, "@orc_run_id")
+            .ok()
+            .flatten()?;
+        self.transcript_path(&run)
     }
 
     /// Resolve a pane's adapter from its durable `@orc_harness` identity cache.
@@ -63,23 +98,50 @@ impl TmuxAgentHost {
         role: AgentRole,
         adapter: &dyn HarnessAdapter,
         label: &str,
+        transcript: Option<&Path>,
     ) -> AgentLaunch {
         let session_id = adapter.fidelity().mints_session_id.then(mint_session_id);
         let spec = AdapterLaunch {
             worktree: self.workdir.as_deref(),
             persona: None,
             session_id: session_id.as_deref(),
+            transcript,
             label,
         };
         AgentLaunch::interactive(adapter, run_id, role, &spec)
+    }
+
+    /// Open the durable `pipe-pane` log at pane birth, so output is never lost while the daemon is down.
+    fn open_durable_log(&self, run: &str, pane_id: &str) -> Result<()> {
+        if let Some(log) = self.log_path(run) {
+            if let Some(parent) = log.parent() {
+                std::fs::create_dir_all(parent).ok();
+            }
+            self.tmux.pipe_pane_to(pane_id, &log.to_string_lossy())?;
+        }
+        Ok(())
     }
 }
 
 impl AgentHost for TmuxAgentHost {
     fn launch(&self, req: &LaunchRequest) -> Result<String> {
         let adapter = adapter_for(req.harness, self.fake_bin());
-        let spec = self.interactive_launch(RunId::new(&req.run_id), req.role, &adapter, &req.label);
-        launch(&self.tmux, &spec)
+        let transcript = self.transcript_path(&req.run_id);
+        if let Some(t) = &transcript {
+            if let Some(parent) = t.parent() {
+                std::fs::create_dir_all(parent).ok();
+            }
+        }
+        let spec = self.interactive_launch(
+            RunId::new(&req.run_id),
+            req.role,
+            &adapter,
+            &req.label,
+            transcript.as_deref(),
+        );
+        let pane = launch(&self.tmux, &spec)?;
+        self.open_durable_log(&req.run_id, &pane)?;
+        Ok(pane)
     }
 
     fn observe(&self, pane_id: &str) -> Result<Option<AgentObservation>> {
@@ -88,11 +150,20 @@ impl AgentHost for TmuxAgentHost {
             let status = self.tmux.pane_dead_status(pane_id)?;
             return Ok(Some(AgentObservation::Exited { status }));
         }
-        // Otherwise resolve the harness from the pane cache and classify its current frame. (The
-        // structured substrate + control-mode stream + hysteresis are the agent-observation layer.)
         let adapter = self.adapter_for_pane(pane_id)?;
+        // Inverted observation: where the harness emits structured signals, the transcript is the
+        // substrate; capture is the fallback. Structured wins on conflict (`arbitrate`); the frame is
+        // normalized so spinner/counter churn never flaps the state.
+        let structured = if adapter.observation_source() == ObservationSource::Structured {
+            self.transcript_for_pane(pane_id)
+                .as_deref()
+                .and_then(observe_transcript_file)
+        } else {
+            None
+        };
         let frame = self.tmux.capture_pane(pane_id)?;
-        Ok(adapter.classify_capture(&frame))
+        let capture = adapter.classify_capture(&normalize(&frame));
+        Ok(arbitrate(structured, capture))
     }
 
     fn capture(&self, pane_id: &str) -> Result<String> {
@@ -145,14 +216,19 @@ impl AgentHost for TmuxAgentHost {
 
         self.tmux.kill_pane(pane_id)?;
         let session_id = adapter.fidelity().mints_session_id.then(mint_session_id);
+        let transcript = self.transcript_path(&run);
         let spec = AdapterLaunch {
             worktree: cwd.as_deref().or(self.workdir.as_deref()),
             persona: None,
             session_id: session_id.as_deref(),
+            transcript: transcript.as_deref(),
             label: "respawn",
         };
-        let relaunch = AgentLaunch::interactive(&adapter, RunId::new(run), role, &spec);
-        launch(&self.tmux, &relaunch)
+        let relaunch = AgentLaunch::interactive(&adapter, RunId::new(run.clone()), role, &spec);
+        let pane = launch(&self.tmux, &relaunch)?;
+        // Reopen the durable log so the respawned agent's output is captured too.
+        self.open_durable_log(&run, &pane)?;
+        Ok(pane)
     }
 
     fn reap(&self, pane_id: &str) -> Result<()> {

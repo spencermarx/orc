@@ -81,7 +81,9 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
                     let _ = out.flush();
                     std::thread::sleep(Duration::from_millis(80));
                 }
-                let _ = writeln!(out);
+                // Clear the spinner line when the spin ends, exactly as a real TUI does — so a stale
+                // spinner glyph never lingers on screen and gets misread as still-working.
+                let _ = write!(out, "\r\x1b[2K");
                 let _ = out.flush();
             }
             Step::Bell => {

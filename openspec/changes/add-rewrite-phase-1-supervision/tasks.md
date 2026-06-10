@@ -29,12 +29,12 @@
 - [x] 4.4 Implement the **orphan/zombie reaper**: teardown leaves no pane or child process; prior-run orphans are detected and reconciled. Real-tmux tests.
 
 ## 5. agent-observation (drive-up)
-- [ ] 5.1 Open a durable **`pipe-pane` log at pane birth** (nothing lost while the daemon is down).
-- [ ] 5.2 Implement the **structured substrate** for Claude (hooks + transcript JSONL → `AgentObservation`).
-- [ ] 5.3 Implement the **capture fallback**: `capture_pane` + **normalization regions** (strip spinner/counter churn) + content-hash diffing + ready/awaiting/hung **signatures** from the corpus.
-- [ ] 5.4 Each adapter yields the typed `AgentObservation` from its richest source; churn does not flap idle/working (fake-agent ticking-counter test).
-- [ ] 5.5 Consume output + pane-death/activity via the **control-mode `%output`/pane-dead async channel** (lossless), with flow-control **backpressure** (`pause`/`refresh-client`); `capture_pane` for signature matching, `pipe-pane` for gap recovery.
-- [ ] 5.6 **Signal precedence + hysteresis**: structured signal wins over capture (total exhaustive arbitration); require a configurable dwell window before a transition; a `fake-agent` flapping-input test proves no flap.
+- [x] 5.1 Open a durable **`pipe-pane` log at pane birth** (nothing lost while the daemon is down). *(`pipe_pane_to`; host opens it at birth; test recovers output beyond the viewport.)*
+- [x] 5.2 Implement the **structured substrate** for Claude (hooks + transcript JSONL → `AgentObservation`). *(`observe_transcript`; host prefers it for structured harnesses; test proves transcript-derived, not screen-scraping.)*
+- [x] 5.3 Implement the **capture fallback**: `capture_pane` + **normalization regions** (strip spinner/counter churn) + content-hash diffing + ready/awaiting/hung **signatures** from the corpus. *(`normalize`/`content_hash`; signatures from the recorded cassette via `classify_capture`.)*
+- [x] 5.4 Each adapter yields the typed `AgentObservation` from its richest source; churn does not flap idle/working (fake-agent ticking-counter test).
+- [x] 5.5 Consume output + pane-death/activity via the **control-mode `%output`/pane-dead async channel** (lossless), with flow-control **backpressure** (`pause`/`refresh-client`); `capture_pane` for signature matching, `pipe-pane` for gap recovery. *(`ControlClient`; handles `%output`/`%extended-output`/`%pause`/`%continue`; lossless-under-load test.)*
+- [x] 5.6 **Signal precedence + hysteresis**: structured signal wins over capture (total exhaustive arbitration); require a configurable dwell window before a transition; a `fake-agent` flapping-input test proves no flap. *(`arbitrate` + `Hysteresis`; unit + real-frame flap tests.)*
 
 ## 6. agent-write-path (drive-down)
 - [ ] 6.1 **Readiness-gated bracketed paste**: `load-buffer -` (stdin) into a **per-pane named buffer** → `paste-buffer -p` → separate **submit key** (per-harness; default Enter/`C-m`), only after a prompt-ready check; no sleeps. Bracketed-paste-disabled harnesses deliver safely (no premature line-by-line submit).

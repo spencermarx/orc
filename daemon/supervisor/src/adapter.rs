@@ -32,6 +32,10 @@ pub struct AdapterLaunch<'a> {
     pub worktree: Option<&'a Path>,
     pub persona: Option<&'a str>,
     pub session_id: Option<&'a str>,
+    /// Where this run's structured transcript JSONL should be written/located (the observation
+    /// substrate for structured harnesses). The `fake` harness writes here directly; a real `claude`
+    /// writes to its own session path and the supervisor locates it from the session id + cwd.
+    pub transcript: Option<&'a Path>,
     pub label: &'a str,
 }
 
@@ -102,6 +106,11 @@ pub struct Adapter {
     program: String,
     session_id_flag: Option<&'static str>,
     system_prompt_flag: Option<&'static str>,
+    /// `fake-agent`'s structured-profile selector (`--profile <p>`); `None` for real CLIs.
+    profile: Option<&'static str>,
+    /// The flag that points a harness at its transcript file (`fake-agent`'s `--transcript`); `None`
+    /// where the CLI writes its transcript to a path the supervisor locates instead.
+    transcript_flag: Option<&'static str>,
     observation_source: ObservationSource,
     cost_source: CostSource,
     cassette: Option<Cassette>,
@@ -117,6 +126,8 @@ impl Adapter {
             program: "claude".into(),
             session_id_flag: Some("--session-id"),
             system_prompt_flag: Some("--append-system-prompt"),
+            profile: None,
+            transcript_flag: None,
             observation_source: ObservationSource::Structured,
             cost_source: CostSource::Transcript,
             cassette: builtin(Harness::Claude),
@@ -132,6 +143,8 @@ impl Adapter {
             program: "gemini".into(),
             session_id_flag: None,
             system_prompt_flag: None,
+            profile: None,
+            transcript_flag: None,
             observation_source: ObservationSource::Capture,
             cost_source: CostSource::Unavailable,
             cassette: builtin(Harness::Gemini),
@@ -147,6 +160,8 @@ impl Adapter {
             program: "codex".into(),
             session_id_flag: None,
             system_prompt_flag: None,
+            profile: None,
+            transcript_flag: None,
             observation_source: ObservationSource::Capture,
             cost_source: CostSource::Unavailable,
             cassette: builtin(Harness::Codex),
@@ -162,6 +177,8 @@ impl Adapter {
             program: "opencode".into(),
             session_id_flag: None,
             system_prompt_flag: None,
+            profile: None,
+            transcript_flag: None,
             observation_source: ObservationSource::Capture,
             cost_source: CostSource::Unavailable,
             cassette: builtin(Harness::OpenCode),
@@ -177,6 +194,8 @@ impl Adapter {
             program: bin.into(),
             session_id_flag: None,
             system_prompt_flag: None,
+            profile: Some("claude"),
+            transcript_flag: Some("--transcript"),
             observation_source: ObservationSource::Structured,
             cost_source: CostSource::Transcript,
             cassette: builtin(Harness::Fake),
@@ -200,6 +219,10 @@ impl HarnessAdapter for Adapter {
 
     fn spawn_command(&self, launch: &AdapterLaunch) -> SpawnCommand {
         let mut args = Vec::new();
+        if let Some(profile) = self.profile {
+            args.push("--profile".to_string());
+            args.push(profile.to_string());
+        }
         if let (Some(flag), Some(id)) = (self.session_id_flag, launch.session_id) {
             args.push(flag.to_string());
             args.push(id.to_string());
@@ -207,6 +230,10 @@ impl HarnessAdapter for Adapter {
         if let (Some(flag), Some(persona)) = (self.system_prompt_flag, launch.persona) {
             args.push(flag.to_string());
             args.push(persona.to_string());
+        }
+        if let (Some(flag), Some(path)) = (self.transcript_flag, launch.transcript) {
+            args.push(flag.to_string());
+            args.push(path.display().to_string());
         }
         SpawnCommand {
             program: self.program.clone(),
@@ -330,6 +357,7 @@ mod tests {
             worktree: Some(Path::new("/tmp/wt")),
             persona: Some("you are an engineer"),
             session_id: Some("11111111-1111-1111-1111-111111111111"),
+            transcript: None,
             label: "build",
         }
     }

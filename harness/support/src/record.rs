@@ -65,6 +65,7 @@ fn launch_fake(
         harness: Harness::Fake,
         program: fake_bin.to_string_lossy().into_owned(),
         args: vec!["--script".into(), f.path().to_string_lossy().into_owned()],
+        cwd: None,
     };
     let pane = launch(server, &spec)?;
     Ok((pane, f))

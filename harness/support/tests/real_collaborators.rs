@@ -29,7 +29,7 @@ fn drives_real_tmux_git_and_sqlite() {
     let tmux = TmuxFixture::new();
     let pane = tmux
         .server()
-        .spawn_pane("r-rc", "engineer", "fake", "sleep", &["30"])
+        .spawn_pane("r-rc", "engineer", "fake", None, "sleep", &["30"])
         .unwrap();
     assert!(tmux.server().find_pane_by_run("r-rc").unwrap().is_some());
     assert!(!tmux.server().pane_is_dead(&pane).unwrap());

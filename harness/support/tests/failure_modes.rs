@@ -29,6 +29,7 @@ fn launch_scripted(
         harness: Harness::Fake,
         program: fake_agent_bin().to_string_lossy().into_owned(),
         args: vec!["--label".into(), label.into(), "--script".into(), path],
+        cwd: None,
     };
     let pane = launch(fx.server(), &spec).expect("launch fake-agent");
     (pane, f)

@@ -9,8 +9,10 @@
 //! launch → stream → reconcile needed to prove the walking skeleton.
 
 pub mod adapter;
+pub mod control;
 pub mod launch;
 pub mod lifecycle;
+pub mod observation;
 pub mod reaper;
 pub mod tmux;
 
@@ -18,7 +20,11 @@ pub use adapter::{
     adapter_for, adapters, fidelity_matrix, Adapter, AdapterLaunch, CostSource, HarnessAdapter,
     SpawnCommand,
 };
+pub use control::{ControlClient, ControlEvent};
 pub use launch::{harness_from_token, harness_token, launch, AgentLaunch};
 pub use lifecycle::{fact_for, PaneLifecycle, Watchdog};
+pub use observation::{
+    content_hash, normalize, observe_transcript, observe_transcript_file, Hysteresis,
+};
 pub use reaper::{orphans, pane_is_gone, reconcile_orphans, teardown, OrphanDisposition};
 pub use tmux::{PaneInfo, TmuxServer};

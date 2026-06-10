@@ -82,6 +82,11 @@ impl TmuxServer {
     /// The name of the holder session that keeps the server alive across agent deaths.
     const HOLDER: &'static str = "orc-holder";
 
+    /// The holder session name — the target a control-mode client attaches to.
+    pub fn holder_session() -> &'static str {
+        Self::HOLDER
+    }
+
     /// Whether this server currently has a running tmux process.
     pub fn is_running(&self) -> bool {
         self.cmd()
@@ -224,6 +229,21 @@ impl TmuxServer {
     /// Capture the pane's current visible content (wrapped lines joined).
     pub fn capture_pane(&self, pane_id: &str) -> Result<String> {
         self.run(&["capture-pane", "-p", "-J", "-t", pane_id])
+    }
+
+    /// Open a durable `pipe-pane` log at the pane: mirror the pane's raw output (`-O`) by appending to
+    /// `log_path`, so nothing is lost while the daemon is down (gap recovery on reconnect). Opened at
+    /// pane birth.
+    pub fn pipe_pane_to(&self, pane_id: &str, log_path: &str) -> Result<()> {
+        // The log path is interpolated into a shell command; single-quote it against spaces.
+        let cmd = format!("cat >> '{}'", log_path.replace('\'', r"'\''"));
+        self.run(&["pipe-pane", "-O", "-t", pane_id, &cmd])
+            .map(|_| ())
+    }
+
+    /// Close the pane's pipe (no shell-command argument toggles it off).
+    pub fn pipe_pane_off(&self, pane_id: &str) -> Result<()> {
+        self.run(&["pipe-pane", "-t", pane_id]).map(|_| ())
     }
 
     /// Send literal text (no Enter) — the keystroke route the human and daemon share.

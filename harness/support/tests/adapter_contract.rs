@@ -26,9 +26,10 @@ fn capture(server: &TmuxServer, pane: &str) -> String {
 
 fn launch_spec() -> AdapterLaunch<'static> {
     AdapterLaunch {
-        worktree: Path::new("/tmp/wt"),
+        worktree: Some(Path::new("/tmp/wt")),
         persona: Some("you are an engineer"),
         session_id: Some(SESSION),
+        transcript: None,
         label: "contract",
     }
 }
@@ -61,6 +62,7 @@ fn launch_replaying(
             "--script".into(),
             script_path.to_string_lossy().into_owned(),
         ],
+        cwd: None,
     };
     let pane = orc_supervisor::launch(server, &spec).expect("launch fake-agent replaying cassette");
     (pane, dir)
