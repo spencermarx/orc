@@ -1,0 +1,75 @@
+## ADDED Requirements
+
+### Requirement: CQRS-lite write model and activity log
+The store SHALL keep a normalized typed **write model** as the system of record and an **append-only
+activity/outbox log** of domain events (the War Log + the WS delta source). The activity log SHALL be
+append-only and, in Phase 2, **retained in full** (no compaction or deletion; a cap+archive policy is a
+deferred operational concern).
+
+#### Scenario: The write model is the system of record and the log is append-only
+- **WHEN** state changes via a command
+- **THEN** the write model holds the current state and the activity log gains one appended event
+- **AND** existing activity-log rows are never mutated or deleted
+
+### Requirement: Authoritative columns for correctness-critical state
+The review-round counter and condition state SHALL live in **authoritative columns** on a defined owning
+row — a per-bead/worker review row holding `(round, domain_status, run_state)` — never derived from a read
+projection. Escalation logic (the §25 safety net) SHALL read the round counter from its column.
+
+#### Scenario: The round counter is authoritative and survives a rebuild
+- **WHEN** the review-round counter reaches its max and an escalation fires
+- **THEN** the count was read from its column (not recomputed from a projection)
+- **AND** rebuilding projections does not change the stored count or re-fire the escalation
+
+### Requirement: Synchronous read-after-write for live promises
+Any read model that backs a live-UI promise SHALL be updated in the **same transaction** as the write that
+affects it — no eventual consistency on read-after-write.
+
+#### Scenario: Resolving clears the row with no lag
+- **WHEN** a condition is resolved
+- **THEN** its Inbox row is cleared within the same transaction, so a subsequent read never sees it open
+
+### Requirement: Terminal bytes excluded from the durable store
+The durable store SHALL hold typed domain events only; agent terminal/stream bytes SHALL NOT be persisted
+in it (they live in the Phase-1 `pipe-pane` logs).
+
+#### Scenario: Streamed output is not in the store
+- **WHEN** an agent streams output
+- **THEN** that output is absent from the SQLite store, while the activity log holds the typed domain events
+
+### Requirement: Activity-log ordering and the durable resume cursor
+The activity log SHALL have a **single total order** per project (a monotonic `log_seq` across all topics
+within a `project_id`). A **per-`(project_id, topic)` monotonic sequence** SHALL be derived from that total
+order, stored as a 64-bit integer with a unique `(project_id, topic, seq)`, and **durably persisted as the
+WS resume cursor** so it survives a daemon restart. A client SHALL resume from its last sequence — even
+across a restart — with no gap or duplicate.
+
+#### Scenario: Resume survives a restart with no gap or duplicate
+- **WHEN** events are appended, a client records its last sequence, the daemon restarts, and the client reconnects with that sequence
+- **THEN** it receives exactly the events after that sequence, in total order, with none lost or duplicated
+
+### Requirement: The data spine
+Ids SHALL be ULID or UUIDv7 (time-ordered). The store's own timestamps SHALL come from an **injected
+`Clock`** (virtualized in tests); the pure engine fold continues to receive time as `now_ms` **data** (it
+gains no `Clock`). Multi-project isolation SHALL be **one SQLite file with a `project_id` foreign key on
+every project-scoped table and query** (not one file per project), so no query can read across projects.
+
+#### Scenario: A query cannot leak across projects
+- **WHEN** a read or write is performed for a project
+- **THEN** it is scoped by `project_id` and cannot observe or mutate another project's rows
+
+### Requirement: SQLite operational envelope
+The store SHALL run WAL + `synchronous=NORMAL` (whose power-loss window — the last commit may be lost on an
+OS/host crash, but the DB is never corrupted — SHALL be documented in the migrations changelog). Schema
+evolution SHALL be an **ordered list of versioned migration steps** applied in order at boot (each in one
+transaction, able to alter/backfill, not only `CREATE IF NOT EXISTS`), advancing the schema version.
+Read-model/projection versions SHALL be tracked **separately** from the write-schema version. The boot
+sequence SHALL be: **migrate write schema → integrity-check → migrate/rebuild read projections → reconcile
+→ resume**. A corrupt database detected by the boot integrity-check SHALL **halt boot with a typed error**,
+not proceed. A **backup** entry point SHALL produce a consistent snapshot while the daemon runs (WAL-safe).
+
+#### Scenario: Boot migrates in order, checks integrity, and fails fast on corruption
+- **WHEN** the daemon boots on a v1 database
+- **THEN** it applies the pending versioned steps in order to reach v2, runs the integrity-check, then
+  migrates/rebuilds read projections before reconcile and resume
+- **AND** if the integrity-check finds corruption, boot halts with a typed error rather than serving
