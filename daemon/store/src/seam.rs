@@ -1,0 +1,586 @@
+//! The **transactional command seam** — the heart of Phase 2.
+//!
+//! Each command runs in **one SQLite transaction**: durable idempotency check/write → write-model
+//! mutation → `activity_log` append (assigning the per-topic seq from the total order) → live-promise
+//! projection update → commit. The caller broadcasts **only after commit**. The walking-skeleton
+//! in-memory `TopicLog`/`IdempotencyRegistry` are gone (direct cutover): the durable `activity_log` is
+//! the source of sequence + history, and idempotency is a committed table.
+//!
+//! Two entry points reach this module: entity-lifecycle wire commands ([`Db::apply_command`]) and the
+//! engine/liveness path ([`Db::apply_spawn`], [`Db::record_engine_event`], [`Db::emit_condition`]),
+//! whose **mechanical mappings** (liveness `AwaitingInput{Question|Unknown}` → emit-once `QUESTION`,
+//! resume → resolve; `Capacity` effect → `Capacity` condition) live here, not in the pure engine.
+
+use rusqlite::{params, Connection};
+
+use orc_protocol::domain::{
+    AgentRole, AutoResolveTrigger, AwaitingKind, CommandKind, ConditionKind, EntityRef, EventKind,
+    Harness, IdempotencyKey, ProjectId, RunId, RunState,
+};
+use orc_protocol::wire::{CommandOutcome, Topic};
+
+use crate::activity;
+use crate::clock::Clock;
+use crate::enc::{entity_from_parts, entity_parts};
+use crate::{condition, ids, model, projection, work, Db, Result, StoreError, SYSTEM_PROJECT_ID};
+
+/// One appended event, with the wire topic + the per-topic 64-bit seq — a delta to broadcast **after**
+/// commit. The wire `Seq` is `u32`; the boundary cast lives in `orc-api`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendedEvent {
+    pub topic: Topic,
+    pub seq: i64,
+    pub event: EventKind,
+}
+
+/// The result of applying a command: its outcome + the deltas committed (to broadcast after commit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub outcome: CommandOutcome,
+    pub deltas: Vec<AppendedEvent>,
+}
+
+/// Map a stored outcome to what a re-delivery returns: an already-applied command replays as
+/// `Duplicate` (the deployed contract); a recorded rejection replays as itself.
+pub fn replay(stored: CommandOutcome) -> CommandOutcome {
+    match stored {
+        CommandOutcome::Applied => CommandOutcome::Duplicate,
+        other => other,
+    }
+}
+
+// ── Durable idempotency (a committed table; survives restart) ──────────────────────────────────────
+
+fn idem_get(conn: &Connection, key: &IdempotencyKey) -> Result<Option<CommandOutcome>> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT command_outcome FROM idempotency WHERE idempotency_key = ?1",
+            [key.as_str()],
+            |r| r.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    match json {
+        None => Ok(None),
+        Some(j) => Ok(Some(serde_json::from_str(&j)?)),
+    }
+}
+
+fn idem_put(
+    conn: &Connection,
+    clock: &dyn Clock,
+    key: &IdempotencyKey,
+    outcome: &CommandOutcome,
+) -> Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO idempotency (idempotency_key, command_outcome, applied_at)
+         VALUES (?1, ?2, ?3)",
+        params![
+            key.as_str(),
+            serde_json::to_string(outcome)?,
+            clock.now_ms()
+        ],
+    )?;
+    Ok(())
+}
+
+// ── Append + materialize helpers (always on the project's `fleet` topic) ────────────────────────────
+
+const FLEET: &str = "fleet";
+
+fn emit_plain(
+    tx: &Connection,
+    clock: &dyn Clock,
+    project: &str,
+    event: EventKind,
+) -> Result<AppendedEvent> {
+    // Materialize the write-model row first: `ProjectCreated` creates the very project the
+    // `activity_log` row's `project_id` foreign-keys to, so the row must exist before the append.
+    model::apply_event(tx, &ProjectId::new(project), &event)?;
+    let a = activity::append(tx, clock, project, FLEET, &event)?;
+    projection::apply_event(tx, project, a.log_seq, &event)?;
+    Ok(AppendedEvent {
+        topic: Topic::Fleet,
+        seq: a.seq,
+        event,
+    })
+}
+
+fn do_emit_condition(
+    tx: &Connection,
+    clock: &dyn Clock,
+    project: &str,
+    kind: ConditionKind,
+    on: &EntityRef,
+    detail: Option<&str>,
+) -> Result<AppendedEvent> {
+    let cid = ids::mint_condition_id();
+    let event = EventKind::ConditionEmitted {
+        condition: cid.clone(),
+        kind,
+        on: on.clone(),
+        detail: detail.map(str::to_owned),
+    };
+    let a = activity::append(tx, clock, project, FLEET, &event)?;
+    condition::emit(tx, project, &cid, kind, on, detail, a.log_seq)?;
+    projection::apply_event(tx, project, a.log_seq, &event)?;
+    Ok(AppendedEvent {
+        topic: Topic::Fleet,
+        seq: a.seq,
+        event,
+    })
+}
+
+fn do_resolve_condition(
+    tx: &Connection,
+    clock: &dyn Clock,
+    project: &str,
+    trigger: AutoResolveTrigger,
+    on: &EntityRef,
+) -> Result<Option<AppendedEvent>> {
+    // Peek first: a no-op resolve appends no `RESOLVED` log entry ("re-delivering a trigger is a no-op").
+    if condition::open_ids_for_key(tx, project, trigger, on)?.is_empty() {
+        return Ok(None);
+    }
+    let event = EventKind::ConditionResolved {
+        trigger,
+        on: on.clone(),
+    };
+    let a = activity::append(tx, clock, project, FLEET, &event)?;
+    condition::resolve_keyed(tx, project, trigger, on, a.log_seq)?;
+    projection::apply_event(tx, project, a.log_seq, &event)?;
+    Ok(Some(AppendedEvent {
+        topic: Topic::Fleet,
+        seq: a.seq,
+        event,
+    }))
+}
+
+// ── Run → entity binding (persisted atomically at spawn) ────────────────────────────────────────────
+
+fn bind_run_tx(tx: &Connection, run: &RunId, inhabits: &EntityRef, project: &str) -> Result<()> {
+    let (kind, id) = entity_parts(inhabits);
+    tx.execute(
+        "INSERT INTO run_binding (run, project_id, entity_kind, entity_id) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(run) DO UPDATE SET project_id = excluded.project_id,
+                                        entity_kind = excluded.entity_kind,
+                                        entity_id = excluded.entity_id",
+        params![run.as_str(), project, kind, id],
+    )?;
+    Ok(())
+}
+
+fn run_entity_tx(conn: &Connection, run: &RunId) -> Result<Option<EntityRef>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT entity_kind, entity_id FROM run_binding WHERE run = ?1",
+            [run.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    match row {
+        None => Ok(None),
+        Some((k, id)) => Ok(Some(entity_from_parts(&k, &id)?)),
+    }
+}
+
+// ── The lifecycle command builder (validate → mint → derive event → materialize) ────────────────────
+
+/// Build + materialize the events for one entity-lifecycle command, within the transaction. Returns
+/// the deltas, or `Err(StoreError::Rejected)` for a domain rejection (e.g. a dependency cycle) that
+/// leaves the write model untouched.
+fn build(tx: &Connection, clock: &dyn Clock, kind: &CommandKind) -> Result<Vec<AppendedEvent>> {
+    match kind {
+        CommandKind::CreateProject {
+            workspace,
+            name,
+            autonomy,
+        } => {
+            let project = ids::mint_project_id();
+            let ev = EventKind::ProjectCreated {
+                project: project.clone(),
+                workspace: workspace.clone(),
+                name: name.clone(),
+                autonomy: *autonomy,
+            };
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+        }
+        CommandKind::CreateGoal {
+            project,
+            name,
+            branch,
+            phase,
+        } => {
+            let goal = ids::mint_goal_id();
+            let ev = EventKind::GoalCreated {
+                goal,
+                project: project.clone(),
+                name: name.clone(),
+                branch: branch.clone(),
+                phase: *phase,
+            };
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+        }
+        CommandKind::CreateBead {
+            project,
+            goal,
+            title,
+        } => {
+            let bead = ids::mint_bead_id();
+            let ev = EventKind::BeadCreated {
+                bead,
+                goal: goal.clone(),
+                project: project.clone(),
+                title: title.clone(),
+            };
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+        }
+        CommandKind::SetGoalPhase {
+            project,
+            goal,
+            phase,
+        } => {
+            let ev = EventKind::GoalPhaseSet {
+                goal: goal.clone(),
+                phase: *phase,
+            };
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+        }
+        CommandKind::AddBeadDependency {
+            project,
+            bead,
+            depends_on,
+        } => {
+            if work::would_cycle(tx, project.as_str(), bead.as_str(), depends_on.as_str())? {
+                return Err(StoreError::Rejected(format!(
+                    "dependency {bead} → {depends_on} would introduce a cycle"
+                )));
+            }
+            let ev = EventKind::BeadDependencyAdded {
+                bead: bead.clone(),
+                depends_on: depends_on.clone(),
+            };
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+        }
+        CommandKind::AssignBead { project, bead, run } => {
+            let ev = EventKind::BeadAssigned {
+                bead: bead.clone(),
+                run: run.clone(),
+            };
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+        }
+        CommandKind::SetBeadStatus {
+            project,
+            bead,
+            status,
+        } => {
+            let ev = EventKind::BeadStatusSet {
+                bead: bead.clone(),
+                status: *status,
+            };
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+        }
+        CommandKind::EmitCondition {
+            project,
+            kind,
+            on,
+            detail,
+        } => Ok(vec![do_emit_condition(
+            tx,
+            clock,
+            project.as_str(),
+            *kind,
+            on,
+            detail.as_deref(),
+        )?]),
+        CommandKind::ResolveCondition {
+            project,
+            trigger,
+            on,
+        } => Ok(
+            do_resolve_condition(tx, clock, project.as_str(), *trigger, on)?
+                .into_iter()
+                .collect(),
+        ),
+        // Agent-control kinds are driven via the engine path, never this lifecycle seam.
+        CommandKind::Ping { .. }
+        | CommandKind::Launch { .. }
+        | CommandKind::SendPrompt { .. }
+        | CommandKind::AnswerPrompt { .. }
+        | CommandKind::Halt { .. } => Err(StoreError::Rejected(
+            "agent-control command routed to the lifecycle seam".into(),
+        )),
+    }
+}
+
+impl Db {
+    /// The recorded outcome for an idempotency key, if already applied (the durable pre-check).
+    pub fn idempotency_outcome(&self, key: &IdempotencyKey) -> Result<Option<CommandOutcome>> {
+        idem_get(&self.conn, key)
+    }
+
+    /// Record a command's outcome under its idempotency key (for agent-control commands whose effects
+    /// ran via the host outside a single store transaction). Idempotent.
+    pub fn record_idempotency(
+        &mut self,
+        key: &IdempotencyKey,
+        outcome: &CommandOutcome,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        idem_put(&tx, self.clock.as_ref(), key, outcome)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Apply an **entity-lifecycle** command in one transaction (idempotency → write-model → activity
+    /// append → live projection → commit). Returns the outcome + deltas to broadcast after commit.
+    pub fn apply_command(&mut self, key: &IdempotencyKey, kind: &CommandKind) -> Result<Applied> {
+        let tx = self.conn.transaction()?;
+        if let Some(prev) = idem_get(&tx, key)? {
+            // A duplicate: nothing changes; replay the original disposition.
+            return Ok(Applied {
+                outcome: replay(prev),
+                deltas: vec![],
+            });
+        }
+        let (outcome, deltas) = match build(&tx, self.clock.as_ref(), kind) {
+            Ok(deltas) => (CommandOutcome::Applied, deltas),
+            Err(StoreError::Rejected(reason)) => (CommandOutcome::Rejected { reason }, vec![]),
+            Err(e) => return Err(e), // real error → tx drops → rollback
+        };
+        idem_put(&tx, self.clock.as_ref(), key, &outcome)?;
+        tx.commit()?;
+        Ok(Applied { outcome, deltas })
+    }
+
+    /// Persist the run→entity binding **and** append `AgentSpawned` in one transaction (decision (c):
+    /// the binding lands atomically at spawn — no unbound window). An over-cap dispatch additionally
+    /// emits a `Capacity` condition (the mechanical Capacity mapping). Records idempotency.
+    pub fn apply_spawn(
+        &mut self,
+        key: &IdempotencyKey,
+        run: &RunId,
+        inhabits: &EntityRef,
+        role: AgentRole,
+        harness: Harness,
+        over_cap: bool,
+    ) -> Result<Applied> {
+        let tx = self.conn.transaction()?;
+        if let Some(prev) = idem_get(&tx, key)? {
+            return Ok(Applied {
+                outcome: replay(prev),
+                deltas: vec![],
+            });
+        }
+        let project =
+            model::project_of(&tx, inhabits)?.unwrap_or_else(|| SYSTEM_PROJECT_ID.to_owned());
+        bind_run_tx(&tx, run, inhabits, &project)?;
+        let mut deltas = vec![emit_plain(
+            &tx,
+            self.clock.as_ref(),
+            &project,
+            EventKind::AgentSpawned {
+                run: run.clone(),
+                role,
+                harness,
+            },
+        )?];
+        if over_cap {
+            deltas.push(do_emit_condition(
+                &tx,
+                self.clock.as_ref(),
+                &project,
+                ConditionKind::Capacity,
+                inhabits,
+                None,
+            )?);
+        }
+        idem_put(&tx, self.clock.as_ref(), key, &CommandOutcome::Applied)?;
+        tx.commit()?;
+        Ok(Applied {
+            outcome: CommandOutcome::Applied,
+            deltas,
+        })
+    }
+
+    /// Durably append an engine-emitted event for a project (on `topic`) **and apply the mechanical
+    /// mappings** in one transaction: `AgentAwaitingInput{Question|Unknown}` → emit-once `QUESTION` on
+    /// the run's bound entity; a run-state change **out of** Awaiting → resolve that `QUESTION` and
+    /// update the bead's authoritative liveness. Returns every delta to broadcast after commit.
+    pub fn record_engine_event(
+        &mut self,
+        project: &ProjectId,
+        topic: &Topic,
+        event: &EventKind,
+    ) -> Result<Vec<AppendedEvent>> {
+        let tx = self.conn.transaction()?;
+        let topic_key = activity::topic_key(topic);
+        let a = activity::append(
+            &tx,
+            self.clock.as_ref(),
+            project.as_str(),
+            &topic_key,
+            event,
+        )?;
+        model::apply_event(&tx, project, event)?;
+        projection::apply_event(&tx, project.as_str(), a.log_seq, event)?;
+        let mut out = vec![AppendedEvent {
+            topic: topic.clone(),
+            seq: a.seq,
+            event: event.clone(),
+        }];
+        match event {
+            // Emit-once QUESTION on entering Awaiting for a question (Unknown fails safe to a human).
+            // Permission/Menu are answered by the write path and emit no condition.
+            EventKind::AgentAwaitingInput {
+                run,
+                kind: AwaitingKind::Question | AwaitingKind::Unknown,
+            } => {
+                if let Some(entity) = run_entity_tx(&tx, run)? {
+                    if !condition::open_exists(
+                        &tx,
+                        project.as_str(),
+                        ConditionKind::Question,
+                        &entity,
+                    )? {
+                        out.push(do_emit_condition(
+                            &tx,
+                            self.clock.as_ref(),
+                            project.as_str(),
+                            ConditionKind::Question,
+                            &entity,
+                            None,
+                        )?);
+                    }
+                }
+            }
+            // Resuming work (any run-state other than Awaiting) clears the open QUESTION and refreshes
+            // the bead's authoritative liveness column.
+            EventKind::AgentRunStateChanged { run, run_state }
+                if *run_state != RunState::Awaiting =>
+            {
+                if let Some(entity) = run_entity_tx(&tx, run)? {
+                    if let EntityRef::Bead(b) = &entity {
+                        model::set_bead_run_state(&tx, b.as_str(), *run_state)?;
+                    }
+                    if let Some(delta) = do_resolve_condition(
+                        &tx,
+                        self.clock.as_ref(),
+                        project.as_str(),
+                        AutoResolveTrigger::AnswerProvided,
+                        &entity,
+                    )? {
+                        out.push(delta);
+                    }
+                }
+            }
+            _ => {}
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Emit a condition onto an entity (the general emission API + the `Capacity` mechanical mapping),
+    /// in one transaction. Returns the delta(s) to broadcast after commit.
+    pub fn emit_condition(
+        &mut self,
+        project: &ProjectId,
+        kind: ConditionKind,
+        on: &EntityRef,
+        detail: Option<&str>,
+    ) -> Result<Vec<AppendedEvent>> {
+        let tx = self.conn.transaction()?;
+        let d = do_emit_condition(&tx, self.clock.as_ref(), project.as_str(), kind, on, detail)?;
+        tx.commit()?;
+        Ok(vec![d])
+    }
+
+    /// The project a run is bound to (for scoping its activity), or the system project if unbound.
+    pub fn run_project(&self, run: &RunId) -> Result<ProjectId> {
+        let p: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT project_id FROM run_binding WHERE run = ?1",
+                [run.as_str()],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?;
+        Ok(ProjectId::new(
+            p.unwrap_or_else(|| SYSTEM_PROJECT_ID.to_owned()),
+        ))
+    }
+
+    /// The entity a run inhabits (resolving a run-scoped liveness fact to its bead/goal).
+    pub fn run_entity(&self, run: &RunId) -> Result<Option<EntityRef>> {
+        run_entity_tx(&self.conn, run)
+    }
+
+    /// The "Needs you" rollup (open needs-you conditions; read ≠ resolved).
+    pub fn needs_you(&self, project: &ProjectId) -> Result<u32> {
+        condition::needs_you_count(&self.conn, project.as_str())
+    }
+
+    /// The live Inbox queue for a project (the served read model; rendering is Phase 4).
+    pub fn inbox(&self, project: &ProjectId) -> Result<Vec<projection::InboxItem>> {
+        projection::inbox(&self.conn, project.as_str())
+    }
+
+    /// The live Inbox as wire entries (the `Query` result; read ≠ resolved).
+    pub fn inbox_entries(
+        &self,
+        project: &ProjectId,
+    ) -> Result<Vec<orc_protocol::domain::InboxEntry>> {
+        Ok(self
+            .inbox(project)?
+            .into_iter()
+            .map(|i| orc_protocol::domain::InboxEntry {
+                on: i.condition.on.clone(),
+                needs_you: i.needs_you,
+                condition: i.condition,
+            })
+            .collect())
+    }
+
+    /// Every project (read-model snapshot).
+    pub fn projects(&self) -> Result<Vec<orc_protocol::domain::ProjectView>> {
+        model::projects(&self.conn)
+    }
+
+    /// A project's goals (read-model snapshot).
+    pub fn goals(&self, project: &ProjectId) -> Result<Vec<orc_protocol::domain::GoalView>> {
+        model::goals(&self.conn, project.as_str())
+    }
+
+    /// A goal's beads (read-model snapshot).
+    pub fn beads(
+        &self,
+        goal: &orc_protocol::domain::GoalId,
+    ) -> Result<Vec<orc_protocol::domain::BeadView>> {
+        model::beads(&self.conn, goal.as_str())
+    }
+
+    /// The authoritative review-round counter for a bead (read from its column).
+    pub fn review_round(&self, bead: &orc_protocol::domain::BeadId) -> Result<Option<u32>> {
+        model::review_round(&self.conn, bead.as_str())
+    }
+
+    /// Record a bead's branch ff-merge (the second half of the "done" definition; called by git topology).
+    pub fn record_bead_merged(
+        &mut self,
+        bead: &orc_protocol::domain::BeadId,
+        sha: &str,
+    ) -> Result<()> {
+        work::record_bead_merged(&self.conn, bead.as_str(), sha)
+    }
+}
