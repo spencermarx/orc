@@ -233,6 +233,7 @@ name = "fake-agent"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "orc-cassette",
  "serde",
  "serde_json",
 ]
@@ -697,6 +698,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "orc-cassette"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "orc-protocol",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "orc-cost"
 version = "0.0.0"
 dependencies = [
@@ -719,6 +730,7 @@ dependencies = [
  "anyhow",
  "futures-util",
  "orc-api",
+ "orc-cassette",
  "orc-engine",
  "orc-protocol",
  "orc-store",
@@ -759,6 +771,7 @@ name = "orc-supervisor"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "orc-cassette",
  "orc-engine",
  "orc-protocol",
  "portable-pty",
@@ -784,6 +797,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "ulid",
 ]
 
 [[package]]
