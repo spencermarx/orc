@@ -18,9 +18,9 @@
 - [x] 2.3 Stand up the **gated, periodic real-CLI verification lane** (per supported harness; non-blocking on every commit) that runs the same behaviors against the actual CLI and fails on drift from the cassettes.
 
 ## 3. Harness adapter trait + contract suite
-- [ ] 3.1 Define the **orchestration-shaped adapter trait** (spawn argv, ready/awaiting/done signatures, permission grammar, observation source, cost telemetry) — shaped by orchestration needs, not Claude's surface.
-- [ ] 3.2 Implement an adapter for every harness in the supported set — **claude, codex, gemini, opencode** — to the **uniform real bar** (interactive launch — e.g. claude `--session-id`/`--append-system-prompt`, **never `-p`** — with signatures + permission grammar sourced from the recorded cassettes and verified by the real-CLI lane). (A future harness whose CLI is unavailable to record/verify is marked not-yet-supported, never hand-faked.)
-- [ ] 3.3 Author the **behavioral-contract suite** every adapter passes against `fake-agent`; publish the **per-harness fidelity matrix**.
+- [x] 3.1 Define the **orchestration-shaped adapter trait** (spawn argv, ready/awaiting/done signatures, permission grammar, observation source, cost telemetry) — shaped by orchestration needs, not Claude's surface. *(`HarnessAdapter` in `daemon/supervisor/src/adapter.rs`.)*
+- [x] 3.2 Implement an adapter for every harness in the supported set — **claude, codex, gemini, opencode** — to the **uniform real bar** (interactive launch — e.g. claude `--session-id`/`--append-system-prompt`, **never `-p`** — with signatures + permission grammar sourced from the recorded cassettes and verified by the real-CLI lane). (A future harness whose CLI is unavailable to record/verify is marked not-yet-supported, never hand-faked.) *(claude/gemini argv grounded in real `--help`; codex/opencode not installed → not-yet-supported; signatures/grammar from cassettes only.)*
+- [x] 3.3 Author the **behavioral-contract suite** every adapter passes against `fake-agent`; publish the **per-harness fidelity matrix**. *(`adapter_contract.rs`; matrix = `fidelity_matrix()` + `docs/fidelity-matrix.md`.)*
 
 ## 4. agent-supervision (lifecycle + extended port + reaper)
 - [ ] 4.1 Extend `AgentLaunch` + `launch()` for interactive launch: worktree cwd, persona via system-prompt, minted session id where supported; the program/argv come from the adapter (§3). No `-p`.

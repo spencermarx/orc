@@ -1,0 +1,421 @@
+//! Harness adapters — **one orchestration-shaped trait, one adapter per harness**.
+//!
+//! Orc drives an underlying agent CLI; it never becomes one. The [`HarnessAdapter`] trait is shaped
+//! by what *orchestration* needs — the interactive spawn argv (never `-p`), the observation source,
+//! the ready/awaiting/working signatures, the permission grammar, and where cost telemetry comes
+//! from — **not** by any one harness's surface. Adding a harness is a new adapter, no caller change.
+//!
+//! Signatures and permission grammar are sourced from the harness's **recorded cassette**
+//! ([`orc_cassette::builtin`]), never hand-authored. A harness with no committed recording is
+//! **not yet supported** (its adapter reports `supported = false`); the gated real-CLI lane is what
+//! promotes it. The launch argv is a CLI invocation contract (verified by actually launching in the
+//! gated lane), so the per-harness flags are sourced from the real `--help`, with the **interactive,
+//! never-`-p`** invariant enforced structurally.
+
+use std::path::Path;
+
+use orc_cassette::{builtin, Cassette, GrammarRule, PromptCassette};
+use orc_protocol::domain::{
+    AgentObservation, AwaitingKind, FidelityEntry, FidelityMatrix, Harness, ObservationSource,
+    PromptAnswer,
+};
+
+/// The flags that must never appear in an interactive launch — a headless/one-shot mode would defeat
+/// multiplexing, persistence, and harness-agnostic supervision.
+const HEADLESS_FLAGS: &[&str] = &["-p", "--print", "--prompt", "--headless"];
+
+/// What the supervisor needs to launch one agent interactively. The worktree is the spawn **cwd**
+/// (not an argv element); persona/session-id flow into the argv where the harness supports them.
+pub struct AdapterLaunch<'a> {
+    pub worktree: &'a Path,
+    pub persona: Option<&'a str>,
+    pub session_id: Option<&'a str>,
+    pub label: &'a str,
+}
+
+/// An interactive spawn command — a program plus argv guaranteed free of any headless flag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl SpawnCommand {
+    /// Whether this command is interactive (no `-p`/headless flag) — the load-bearing invariant.
+    pub fn is_interactive(&self) -> bool {
+        !self
+            .args
+            .iter()
+            .any(|a| HEADLESS_FLAGS.contains(&a.as_str()))
+    }
+}
+
+/// Where a harness's per-session cost telemetry is sourced from. Ingestion/rollup is the Phase-3 cost
+/// bounded context; Phase 1 only records the source honestly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CostSource {
+    /// Token usage is reported in the transcript JSONL (Claude).
+    Transcript,
+    /// No machine-readable cost is exposed at the pane boundary.
+    Unavailable,
+}
+
+/// The orchestration-shaped harness adapter. Every harness implements this one trait; the supervisor
+/// drives them all through it.
+pub trait HarnessAdapter: Send + Sync {
+    fn harness(&self) -> Harness;
+
+    /// The richest observation source this harness provides.
+    fn observation_source(&self) -> ObservationSource;
+
+    /// Where this harness's cost telemetry comes from.
+    fn cost_source(&self) -> CostSource;
+
+    /// Build the interactive spawn command (never `-p`), carrying the persona as a system prompt and
+    /// a minted session id **where the harness supports them**.
+    fn spawn_command(&self, launch: &AdapterLaunch) -> SpawnCommand;
+
+    /// Classify a (normalized) capture frame into an observation, by matching the recorded
+    /// signatures. `None` when no signature matches. Precedence: awaiting › working › ready.
+    fn classify_capture(&self, frame: &str) -> Option<AgentObservation>;
+
+    /// The recorded grammar for a prompt kind, if any.
+    fn grammar(&self, kind: AwaitingKind) -> Option<&PromptCassette>;
+
+    /// The keystrokes that express a typed answer, from the recorded grammar — or `None` to fail safe
+    /// to a human (an answer/kind outside the recorded grammar is never blindly keyed).
+    fn answer_keys(&self, kind: AwaitingKind, answer: &PromptAnswer) -> Option<Vec<String>>;
+
+    /// The committed cassette backing this adapter, if recorded.
+    fn cassette(&self) -> Option<&Cassette>;
+
+    /// This harness's honest fidelity-matrix entry.
+    fn fidelity(&self) -> FidelityEntry;
+}
+
+/// A data-driven adapter (DRY): one struct instantiated per harness from its launch flags + recorded
+/// cassette, rather than five bespoke implementations.
+pub struct Adapter {
+    harness: Harness,
+    program: String,
+    session_id_flag: Option<&'static str>,
+    system_prompt_flag: Option<&'static str>,
+    observation_source: ObservationSource,
+    cost_source: CostSource,
+    cassette: Option<Cassette>,
+    supported: bool,
+}
+
+impl Adapter {
+    /// The `claude` adapter — interactive by default (never `-p`); mints `--session-id`, carries the
+    /// persona via `--append-system-prompt`; structured observation (hooks + transcript JSONL).
+    pub fn claude() -> Adapter {
+        Adapter {
+            harness: Harness::Claude,
+            program: "claude".into(),
+            session_id_flag: Some("--session-id"),
+            system_prompt_flag: Some("--append-system-prompt"),
+            observation_source: ObservationSource::Structured,
+            cost_source: CostSource::Transcript,
+            cassette: builtin(Harness::Claude),
+            supported: builtin(Harness::Claude).is_some(),
+        }
+    }
+
+    /// The `gemini` adapter — interactive by default (never `-p`); no minted session id (resume is
+    /// by index) and persona via context files, so no launch flag for either; capture observation.
+    pub fn gemini() -> Adapter {
+        Adapter {
+            harness: Harness::Gemini,
+            program: "gemini".into(),
+            session_id_flag: None,
+            system_prompt_flag: None,
+            observation_source: ObservationSource::Capture,
+            cost_source: CostSource::Unavailable,
+            cassette: builtin(Harness::Gemini),
+            supported: builtin(Harness::Gemini).is_some(),
+        }
+    }
+
+    /// The `codex` adapter — interactive launch; flags to be confirmed against the real CLI by the
+    /// gated lane (the CLI is not present in this environment → not yet supported).
+    pub fn codex() -> Adapter {
+        Adapter {
+            harness: Harness::Codex,
+            program: "codex".into(),
+            session_id_flag: None,
+            system_prompt_flag: None,
+            observation_source: ObservationSource::Capture,
+            cost_source: CostSource::Unavailable,
+            cassette: builtin(Harness::Codex),
+            supported: builtin(Harness::Codex).is_some(),
+        }
+    }
+
+    /// The `opencode` adapter — interactive launch; flags to be confirmed against the real CLI by the
+    /// gated lane (the CLI is not present in this environment → not yet supported).
+    pub fn opencode() -> Adapter {
+        Adapter {
+            harness: Harness::OpenCode,
+            program: "opencode".into(),
+            session_id_flag: None,
+            system_prompt_flag: None,
+            observation_source: ObservationSource::Capture,
+            cost_source: CostSource::Unavailable,
+            cassette: builtin(Harness::OpenCode),
+            supported: builtin(Harness::OpenCode).is_some(),
+        }
+    }
+
+    /// The `fake` adapter over the deterministic `fake-agent` binary at `bin`. Structured (it can emit
+    /// a transcript), always supported (its cassette is recorded from the real binary).
+    pub fn fake(bin: impl Into<String>) -> Adapter {
+        Adapter {
+            harness: Harness::Fake,
+            program: bin.into(),
+            session_id_flag: None,
+            system_prompt_flag: None,
+            observation_source: ObservationSource::Structured,
+            cost_source: CostSource::Transcript,
+            cassette: builtin(Harness::Fake),
+            supported: builtin(Harness::Fake).is_some(),
+        }
+    }
+}
+
+impl HarnessAdapter for Adapter {
+    fn harness(&self) -> Harness {
+        self.harness
+    }
+
+    fn observation_source(&self) -> ObservationSource {
+        self.observation_source
+    }
+
+    fn cost_source(&self) -> CostSource {
+        self.cost_source
+    }
+
+    fn spawn_command(&self, launch: &AdapterLaunch) -> SpawnCommand {
+        let mut args = Vec::new();
+        if let (Some(flag), Some(id)) = (self.session_id_flag, launch.session_id) {
+            args.push(flag.to_string());
+            args.push(id.to_string());
+        }
+        if let (Some(flag), Some(persona)) = (self.system_prompt_flag, launch.persona) {
+            args.push(flag.to_string());
+            args.push(persona.to_string());
+        }
+        SpawnCommand {
+            program: self.program.clone(),
+            args,
+        }
+    }
+
+    fn classify_capture(&self, frame: &str) -> Option<AgentObservation> {
+        let cassette = self.cassette.as_ref()?;
+        // Awaiting is the most specific (a live prompt), then working, then a settled ready frame.
+        for prompt in &cassette.prompts {
+            if frame.contains(&prompt.frame.signature) {
+                return Some(AgentObservation::AwaitingInput { kind: prompt.kind });
+            }
+        }
+        if cassette
+            .working
+            .iter()
+            .any(|f| frame.contains(&f.signature))
+        {
+            return Some(AgentObservation::Producing);
+        }
+        if frame.contains(&cassette.ready.signature) {
+            return Some(AgentObservation::TurnComplete);
+        }
+        None
+    }
+
+    fn grammar(&self, kind: AwaitingKind) -> Option<&PromptCassette> {
+        self.cassette.as_ref()?.prompt(kind)
+    }
+
+    fn answer_keys(&self, kind: AwaitingKind, answer: &PromptAnswer) -> Option<Vec<String>> {
+        let prompt = self.grammar(kind)?;
+        let rule: &GrammarRule = prompt.rule_for(answer)?;
+        // Concrete index/text comes from the caller's answer; the recorded keys give the shape.
+        Some(specialize_keys(rule, answer))
+    }
+
+    fn cassette(&self) -> Option<&Cassette> {
+        self.cassette.as_ref()
+    }
+
+    fn fidelity(&self) -> FidelityEntry {
+        FidelityEntry {
+            harness: self.harness,
+            observation: self.observation_source,
+            mints_session_id: self.session_id_flag.is_some(),
+            permission_grammar: self
+                .cassette
+                .as_ref()
+                .map(|c| !c.prompts.is_empty())
+                .unwrap_or(false),
+            bracketed_paste: true,
+            supported: self.supported,
+        }
+    }
+}
+
+/// Specialize a recorded grammar rule for the concrete answer (a `Choice` index / `Text` body
+/// supplied by the caller replaces the recorded exemplar's value; `Approve`/`Deny` use the recorded
+/// keys verbatim).
+fn specialize_keys(rule: &GrammarRule, answer: &PromptAnswer) -> Vec<String> {
+    match answer {
+        PromptAnswer::Approve | PromptAnswer::Deny => rule.keys.clone(),
+        PromptAnswer::Choice { index } => {
+            // The recorded keys are e.g. ["<n>", "Enter"]; substitute the chosen 1-based index.
+            let mut keys = rule.keys.clone();
+            if let Some(first) = keys.first_mut() {
+                *first = (index + 1).to_string();
+            }
+            keys
+        }
+        PromptAnswer::Text { text } => {
+            let mut keys = vec![text.clone()];
+            keys.extend(rule.keys.iter().filter(|k| is_submit_key(k)).cloned());
+            keys
+        }
+    }
+}
+
+fn is_submit_key(key: &str) -> bool {
+    matches!(key, "Enter" | "C-m" | "\r" | "\n")
+}
+
+/// The Phase-1 supported set — one adapter per harness. `fake` carries the `fake-agent` bin path.
+pub fn adapters(fake_bin: impl Into<String>) -> Vec<Adapter> {
+    vec![
+        Adapter::claude(),
+        Adapter::codex(),
+        Adapter::gemini(),
+        Adapter::opencode(),
+        Adapter::fake(fake_bin),
+    ]
+}
+
+/// The published per-harness fidelity matrix, assembled from each adapter's honest entry.
+pub fn fidelity_matrix(fake_bin: impl Into<String>) -> FidelityMatrix {
+    FidelityMatrix::new(adapters(fake_bin).iter().map(|a| a.fidelity()).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn launch() -> AdapterLaunch<'static> {
+        AdapterLaunch {
+            worktree: Path::new("/tmp/wt"),
+            persona: Some("you are an engineer"),
+            session_id: Some("11111111-1111-1111-1111-111111111111"),
+            label: "build",
+        }
+    }
+
+    #[test]
+    fn claude_launches_interactively_with_session_and_persona() {
+        let cmd = Adapter::claude().spawn_command(&launch());
+        assert_eq!(cmd.program, "claude");
+        assert!(cmd.is_interactive(), "never -p/headless");
+        assert!(cmd.args.iter().any(|a| a == "--session-id"));
+        assert!(cmd.args.iter().any(|a| a == "--append-system-prompt"));
+        assert!(cmd
+            .args
+            .iter()
+            .any(|a| a == "11111111-1111-1111-1111-111111111111"));
+    }
+
+    #[test]
+    fn no_adapter_ever_emits_a_headless_flag() {
+        for adapter in adapters("/bin/fake-agent") {
+            let cmd = adapter.spawn_command(&launch());
+            assert!(
+                cmd.is_interactive(),
+                "{:?} must launch interactively",
+                adapter.harness()
+            );
+        }
+    }
+
+    #[test]
+    fn gemini_mints_no_session_id_and_is_honest_about_it() {
+        let g = Adapter::gemini();
+        let cmd = g.spawn_command(&launch());
+        assert!(!cmd.args.iter().any(|a| a == "--session-id"));
+        assert!(!g.fidelity().mints_session_id);
+    }
+
+    #[test]
+    fn fake_classifies_capture_frames_from_its_cassette() {
+        let a = Adapter::fake("/bin/fake-agent");
+        let c = a.cassette().expect("fake cassette");
+        assert_eq!(
+            a.classify_capture(&c.working[0].render),
+            Some(AgentObservation::Producing)
+        );
+        assert_eq!(
+            a.classify_capture(&c.prompts[0].frame.render),
+            Some(AgentObservation::AwaitingInput {
+                kind: AwaitingKind::Permission
+            })
+        );
+        assert_eq!(
+            a.classify_capture(&c.ready.render),
+            Some(AgentObservation::TurnComplete)
+        );
+        assert_eq!(a.classify_capture("totally unrelated output"), None);
+    }
+
+    #[test]
+    fn fake_answer_keys_come_from_the_recorded_grammar() {
+        let a = Adapter::fake("/bin/fake-agent");
+        assert_eq!(
+            a.answer_keys(AwaitingKind::Permission, &PromptAnswer::Approve),
+            Some(vec!["y".into(), "Enter".into()])
+        );
+        assert_eq!(
+            a.answer_keys(AwaitingKind::Permission, &PromptAnswer::Deny),
+            Some(vec!["n".into(), "Enter".into()])
+        );
+        // A kind with no recorded grammar → fail safe (None), never a blind key.
+        assert_eq!(
+            a.answer_keys(AwaitingKind::Menu, &PromptAnswer::Approve),
+            None
+        );
+    }
+
+    #[test]
+    fn fidelity_matrix_is_honest_per_harness() {
+        let m = fidelity_matrix("/bin/fake-agent");
+        // fake is recorded + supported; codex/opencode are not-yet-supported (no committed cassette).
+        assert!(m.entry(Harness::Fake).unwrap().supported);
+        assert!(!m.entry(Harness::Codex).unwrap().supported);
+        assert!(!m.entry(Harness::OpenCode).unwrap().supported);
+        // claude is structured; gemini is capture-only.
+        assert_eq!(
+            m.entry(Harness::Claude).unwrap().observation,
+            ObservationSource::Structured
+        );
+        assert_eq!(
+            m.entry(Harness::Gemini).unwrap().observation,
+            ObservationSource::Capture
+        );
+        assert_eq!(m.entries.len(), 5);
+    }
+
+    #[test]
+    fn unsupported_adapter_has_no_signatures_to_classify() {
+        // Without a recorded cassette, an adapter cannot fabricate detection — it classifies nothing.
+        let _ = PathBuf::new();
+        assert_eq!(Adapter::codex().classify_capture("anything"), None);
+        assert!(Adapter::codex().cassette().is_none());
+    }
+}
