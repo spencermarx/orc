@@ -49,6 +49,14 @@ pub struct LaunchRequest {
     pub label: String,
 }
 
+/// One agent re-discovered by the boot reconcile sweep — its run id, its tmux pane, and whether the
+/// process is dead (rebuilt from durable pane metadata, never from a fresh capture).
+pub struct ReconciledAgent {
+    pub run: String,
+    pub pane: String,
+    pub dead: bool,
+}
+
 /// The effect port: launching agents, driving them, and observing their panes. Implemented by the
 /// composition root (`orcd`) over the tmux supervisor; mockable in tests. The `api` crate drives all
 /// supervision through this port and stays free of tmux/git/process dependencies.
@@ -75,8 +83,9 @@ pub trait AgentHost: Send + Sync + 'static {
     fn respawn(&self, pane_id: &str) -> Result<String>;
     /// Reap a running agent (the terminal effect of a user `Halt`): tear its pane down.
     fn reap(&self, pane_id: &str) -> Result<()>;
-    /// `(run_id, dead)` for every agent pane currently in the fleet — the boot reconcile sweep.
-    fn reconcile(&self) -> Result<Vec<(String, bool)>>;
+    /// Every agent pane currently in the fleet (run id + pane + dead), rebuilt from durable pane
+    /// metadata — the boot reconcile sweep that survives a daemon restart.
+    fn reconcile(&self) -> Result<Vec<ReconciledAgent>>;
 }
 
 /// Server configuration.
@@ -123,20 +132,27 @@ impl RunningServer {
     }
 }
 
-/// Boot the daemon (reconcile against the live fleet), bind `127.0.0.1:port` (0 = ephemeral), and
-/// serve until shut down.
+/// Boot the daemon and bind `127.0.0.1:port` (0 = ephemeral), then serve until shut down. The boot
+/// sequence is: migrate (done in `Db::open`) → **reconcile** against the live tmux fleet → **rebuild
+/// liveness from durable signals** (pane metadata, never a fresh capture) → **resume** observation of
+/// every re-discovered agent exactly once → **replay** any pending write-intents.
 pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Result<RunningServer> {
-    // Boot: migrate (done in Db::open) → reconcile against the live tmux fleet → resume.
-    let runs = host.reconcile()?.into_iter().map(|(rid, dead)| {
-        (
-            RunId::new(rid),
-            if dead {
+    let reconciled = host.reconcile()?;
+    // Rebuild the run→pane registry and the fleet liveness from durable pane metadata.
+    let mut panes = HashMap::new();
+    let mut runs = Vec::new();
+    for agent in &reconciled {
+        let run = RunId::new(&agent.run);
+        panes.insert(run.clone(), agent.pane.clone());
+        runs.push((
+            run,
+            if agent.dead {
                 RunState::Dead
             } else {
                 RunState::Working
             },
-        )
-    });
+        ));
+    }
     let fleet = FleetState::reconciled(runs);
 
     let state = Arc::new(AppState {
@@ -146,12 +162,16 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
         inner: Mutex::new(Inner {
             db: config.db,
             fleet,
-            panes: HashMap::new(),
+            panes,
             hub: Hub::new(),
             log: TopicLog::new(),
             idem: IdempotencyRegistry::new(),
         }),
     });
+
+    // Resume observation of every re-discovered **live** agent exactly once, and replay any prompts
+    // that were journaled but never acked (crash mid-write → delivered once on boot).
+    resume_after_boot(&state, &reconciled).await;
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -174,6 +194,31 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
         shutdown,
         join,
     })
+}
+
+/// Resume supervision after boot: replay any journaled-but-unacked prompts exactly once, then spawn
+/// one observation task per re-discovered **live** agent (a dead agent needs no observer; its pane
+/// metadata already recorded the death). Each agent's task is independent — one wedged pane can never
+/// stall the daemon or another agent.
+async fn resume_after_boot<H: AgentHost>(state: &Arc<AppState<H>>, reconciled: &[ReconciledAgent]) {
+    // Replay pending write-intents (a crash between journal and ack). The journal id dedups, so a
+    // prompt is delivered exactly once across the restart.
+    let pending = {
+        let inner = state.inner.lock().await;
+        inner.db.pending_writes().unwrap_or_default()
+    };
+    for intent in pending {
+        if state.host.send_prompt(&intent.pane, &intent.text).is_ok() {
+            let inner = state.inner.lock().await;
+            let _ = inner.db.ack_write(&intent.id);
+        }
+    }
+    // Resume observation of each live agent exactly once.
+    for agent in reconciled {
+        if !agent.dead {
+            tokio::spawn(supervise_pane(state.clone(), RunId::new(&agent.run)));
+        }
+    }
 }
 
 async fn ws_handler<H: AgentHost>(

@@ -292,15 +292,22 @@ impl AgentHost for TmuxAgentHost {
         orc_supervisor::teardown(&self.tmux, pane_id)
     }
 
-    fn reconcile(&self) -> Result<Vec<(String, bool)>> {
+    fn reconcile(&self) -> Result<Vec<orc_api::ReconciledAgent>> {
         // The daemon owns its private tmux server: ensure it is up (idempotent — a no-op on restart,
-        // where the holder + live agent panes already exist) before sweeping the fleet.
+        // where the holder + live agent panes already exist) before sweeping the fleet. Liveness is
+        // rebuilt from durable pane metadata (the `@orc_*` cache + dead flag), never a fresh capture.
         self.tmux.ensure_started()?;
         Ok(self
             .tmux
             .agent_panes()?
             .into_iter()
-            .filter_map(|p| p.run_id.map(|r| (r, p.dead)))
+            .filter_map(|p| {
+                p.run_id.map(|run| orc_api::ReconciledAgent {
+                    run,
+                    pane: p.pane_id,
+                    dead: p.dead,
+                })
+            })
             .collect())
     }
 }

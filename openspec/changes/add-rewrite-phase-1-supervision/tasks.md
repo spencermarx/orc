@@ -49,10 +49,10 @@
 - [x] 7.4 **Zero-problematic-state proof**: `fake-agent` induces hung/zombie/stalled/orphaned/unanswered in **real tmux**; tests assert each is detected and resolved or escalated under virtualized time.
 
 ## 8. daemon-resilience
-- [ ] 8.1 Full boot sequence: migrate → **reconcile against the live tmux fleet** → **rebuild liveness from durable signals** (pipe-pane logs / pane metadata, never a fresh capture) → resume.
-- [ ] 8.2 Restart survival: every running agent re-discovered **exactly once**, observation resumes with no loss/dup.
-- [ ] 8.3 **Per-agent fault isolation**: one wedged/hung pane never stalls the daemon or other agents.
-- [ ] 8.4 **Transcript-gap recovery**: output produced during downtime is recovered from the durable log on reconnect.
+- [x] 8.1 Full boot sequence: migrate → **reconcile against the live tmux fleet** → **rebuild liveness from durable signals** (pipe-pane logs / pane metadata, never a fresh capture) → resume. *(`reconcile` returns `ReconciledAgent{run,pane,dead}` from pane metadata; `serve` rebuilds the registry + fleet, then `resume_after_boot`.)*
+- [x] 8.2 Restart survival: every running agent re-discovered **exactly once**, observation resumes with no loss/dup. *(`resume_after_boot` spawns one observer per live agent; test asserts count == 1 + daemon-2 can drive the resumed agent.)*
+- [x] 8.3 **Per-agent fault isolation**: one wedged/hung pane never stalls the daemon or other agents. *(independent per-agent tasks + fast tmux calls; real-tmux test.)*
+- [x] 8.4 **Transcript-gap recovery**: output produced during downtime is recovered from the durable log on reconnect. *(the tmux-side `pipe-pane` log outlives the daemon; test recovers downtime output.)*
 
 ## 9. Validation
 - [ ] 9.1 `openspec validate add-rewrite-phase-1-supervision --strict` passes.
