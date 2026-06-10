@@ -19,6 +19,7 @@ pub mod activity;
 pub mod clock;
 pub mod condition;
 mod enc;
+pub mod git;
 pub mod ids;
 pub mod migrate;
 pub mod model;
@@ -28,6 +29,9 @@ pub mod work;
 
 pub use activity::{topic_key, Appended};
 pub use clock::{Clock, FixedClock, SystemClock};
+pub use git::{
+    reconcilable_ff_merge, reconcile_merges, GitError, GitTopology, MergeIntent, MergeOutcome,
+};
 pub use migrate::{SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID};
 pub use projection::InboxItem;
 pub use seam::{AppendedEvent, Applied};
@@ -58,6 +62,9 @@ pub enum StoreError {
     /// A write was rejected because it would violate a domain invariant (e.g. a dependency cycle).
     #[error("rejected: {0}")]
     Rejected(String),
+    /// A git-topology operation failed (the cross-system merge side).
+    #[error("git: {0}")]
+    Git(#[from] git::GitError),
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;

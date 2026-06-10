@@ -163,3 +163,55 @@ pub fn rebuild_inbox(conn: &mut Connection) -> Result<()> {
     tx.commit()?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::FixedClock;
+    use crate::{activity, migrate};
+    use orc_protocol::domain::{BeadId, ConditionId, EntityRef};
+    use rusqlite::Connection;
+
+    #[test]
+    fn a_stale_projection_version_rebuilds_on_boot() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate::run(&mut conn).unwrap();
+        conn.execute(
+            "INSERT INTO project (id, workspace, name, autonomy) VALUES ('p1', ?1, 'p', 'Yolo')",
+            [migrate::SYSTEM_WORKSPACE_ID],
+        )
+        .unwrap();
+        let clock = FixedClock::at(1);
+        let ev = EventKind::ConditionEmitted {
+            condition: ConditionId::new("c1"),
+            kind: ConditionKind::Question,
+            on: EntityRef::Bead(BeadId::new("b1")),
+            detail: None,
+        };
+        let a = activity::append(&conn, &clock, "p1", "fleet", &ev).unwrap();
+        apply_event(&conn, "p1", a.log_seq, &ev).unwrap();
+        assert_eq!(inbox(&conn, "p1").unwrap().len(), 1);
+
+        // Simulate a stale projection + a wiped materialization (a version bump).
+        conn.execute(
+            "INSERT INTO projection_version (name, version) VALUES (?1, 0)
+             ON CONFLICT(name) DO UPDATE SET version = 0",
+            [INBOX_NAME],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM inbox", []).unwrap();
+        assert_eq!(inbox(&conn, "p1").unwrap().len(), 0);
+
+        // Boot rebuild: the stale version forces a fold over the log, restoring the Inbox.
+        rebuild_if_stale(&mut conn).unwrap();
+        assert_eq!(inbox(&conn, "p1").unwrap().len(), 1);
+        let v: i64 = conn
+            .query_row(
+                "SELECT version FROM projection_version WHERE name = ?1",
+                [INBOX_NAME],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v, INBOX_VERSION);
+    }
+}

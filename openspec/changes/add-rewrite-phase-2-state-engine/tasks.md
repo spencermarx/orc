@@ -30,11 +30,11 @@
 - [x] 3.6 **Capacity map** (decision (d)): the deployed `EngineCommand::Capacity` effect maps mechanically to a `Capacity` (FYI/ambient) condition, analogous to §3.5.
 
 ## 4. Git topology (real git)
-- [ ] 4.1 **Branch topology**: goal branch off main; per-bead branches off the goal branch with per-bead worktrees.
-- [ ] 4.2 **Serialized fast-forward merge**: a per-goal-branch merge queue; tested with concurrent approved beads.
-- [ ] 4.3 **Rebase + conflict-detection primitives**; ff-merge **fails fast** (never force) on non-fast-forward/conflict.
-- [ ] 4.4 **Reconcilable cross-system merge**: record `merging` intent (command txn) → git op → record `merged` keyed on the resulting **commit sha**; **boot reconcile** by sha completes/rolls-forward an interrupted merge.
-- [ ] 4.5 **Never merge to main** unasked.
+- [x] 4.1 **Branch topology**: goal branch off main; per-bead branches off the goal branch with per-bead worktrees.
+- [x] 4.2 **Serialized fast-forward merge**: a per-goal-branch merge queue; tested with concurrent approved beads.
+- [x] 4.3 **Rebase + conflict-detection primitives**; ff-merge **fails fast** (never force) on non-fast-forward/conflict.
+- [x] 4.4 **Reconcilable cross-system merge**: record `merging` intent (command txn) → git op → record `merged` keyed on the resulting **commit sha**; **boot reconcile** by sha completes/rolls-forward an interrupted merge.
+- [x] 4.5 **Never merge to main** unasked.
 
 ## 5. Work-tracking (SQLite, behind a trait)
 - [x] 5.1 A `WorkTracking` trait with a **SQLite** impl (beads + `status` + `assignee`); Dolt/Beads dropped, no mirror.

@@ -201,6 +201,7 @@ fn step_2_state_engine(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE merge_intent (
              id           TEXT PRIMARY KEY,
              project_id   TEXT NOT NULL REFERENCES project(id),
+             bead_id      TEXT NOT NULL REFERENCES bead(id),
              goal_branch  TEXT NOT NULL,
              bead_branch  TEXT NOT NULL,
              expected_sha TEXT NOT NULL,           -- the goal-branch tip the ff-merge will produce
