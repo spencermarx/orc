@@ -9,6 +9,7 @@
 pub mod config;
 pub mod fold;
 pub mod orchestration;
+pub mod personas;
 pub mod phase_action;
 
 pub use config::{ApprovalGates, Gate, Hook, InvolveGate, OrchestrationConfig};

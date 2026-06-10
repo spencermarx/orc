@@ -819,3 +819,34 @@ fn an_answer_resumes_a_questioning_worker() {
     )));
     assert!(emits_set_status(&cmds, DomainStatusKind::Building));
 }
+
+// ── §8 — control plane: NL hooks are ROUTED to the agent verbatim (never parsed) ──────────────────────
+
+#[test]
+fn nl_hooks_reach_the_engineer_verbatim_in_the_brief() {
+    // The worktree-setup + assignment hooks are opaque NL strings; the engine composes them into the
+    // brief delivered on dispatch and never interprets their semantics.
+    let config = OrchestrationConfig {
+        worktree_setup: Hook::new("pnpm install && cp .env.example .env"),
+        assignment_brief: Hook::new("follow the repo's commit conventions"),
+        ..cfg()
+    };
+    let s = seeded(config, LifecyclePhase::Build, &["b1"]);
+    let (_, cmds) = fold(
+        &s,
+        act(EventKind::BeadAssigned {
+            bead: bead("b1"),
+            run: Some(RunId::new("eng-1")),
+        }),
+    );
+    let brief = cmds.iter().find_map(|c| match c {
+        EngineCommand::Domain(CommandKind::SendPrompt { run, text }) if run.as_str() == "eng-1" => {
+            Some(text.clone())
+        }
+        _ => None,
+    });
+    let brief = brief.expect("a brief is delivered to the assigned engineer");
+    // Both hooks appear verbatim — the engine only chose the moment + recipient, it did not parse them.
+    assert!(brief.contains("pnpm install && cp .env.example .env"));
+    assert!(brief.contains("follow the repo's commit conventions"));
+}
