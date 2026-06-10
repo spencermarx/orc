@@ -1,0 +1,15 @@
+{
+  "harness": "OpenCode",
+  "schema": 1,
+  "provenance": {
+    "recorded_from_real_cli": true,
+    "note": "recorded from the real OpenCode CLI in tmux (startup → ready); working is detected at runtime via the activity watchdog"
+  },
+  "ready": {
+    "render": "                       ┃  Ask anything... \"What is the tech stack of this project?\"",
+    "signature": "Ask anything"
+  },
+  "working": [],
+  "prompts": [],
+  "structured": null
+}

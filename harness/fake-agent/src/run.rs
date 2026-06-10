@@ -93,6 +93,9 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
             Step::Permission { prompt } => {
                 run_prompt(opts, &mut out, AwaitingKind::Permission, prompt);
             }
+            Step::Menu { prompt } => {
+                run_prompt(opts, &mut out, AwaitingKind::Menu, prompt);
+            }
             Step::Question { text } => {
                 run_prompt(
                     opts,

@@ -7,7 +7,9 @@
 //! `claude`/`codex`/`gemini`/`opencode` CLIs additionally requires those CLIs installed and
 //! authenticated, and a harness whose CLI is unavailable stays **not yet supported** (never stubbed).
 
-use orc_harness::{cassette_dir, fake_agent_bin, record_fake, TmuxFixture};
+use orc_harness::{
+    cassette_dir, fake_agent_bin, real_recipes, record_fake, record_real, TmuxFixture,
+};
 
 fn gated() -> bool {
     std::env::var("ORC_RECORD_CASSETTES").is_ok()
@@ -24,4 +26,30 @@ fn generate_fake_cassette() {
     let path = cassette_dir().join("fake.json");
     cassette.save(&path).expect("write fake.json");
     eprintln!("record_cassettes: wrote {}", path.display());
+}
+
+/// Record the real CLIs that are installed + launchable in this environment, one cassette per harness.
+/// Each recipe is recorded independently so one failing harness does not block the others.
+#[test]
+fn generate_real_cassettes() {
+    if !gated() {
+        eprintln!("record_cassettes: skipped (set ORC_RECORD_CASSETTES=1 to (re)record real CLIs)");
+        return;
+    }
+    for recipe in real_recipes() {
+        let fx = TmuxFixture::new();
+        let harness = recipe.harness;
+        match record_real(fx.server(), &recipe) {
+            Ok(cassette) => {
+                let name = format!("{}.json", orc_harness::cassette_basename(harness));
+                let path = cassette_dir().join(&name);
+                cassette.save(&path).expect("write real cassette");
+                eprintln!(
+                    "record_cassettes: wrote {} (real {harness:?})",
+                    path.display()
+                );
+            }
+            Err(e) => eprintln!("record_cassettes: SKIP {harness:?} — {e}"),
+        }
+    }
 }

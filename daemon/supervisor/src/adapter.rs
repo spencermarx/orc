@@ -442,27 +442,36 @@ mod tests {
     #[test]
     fn fidelity_matrix_is_honest_per_harness() {
         let m = fidelity_matrix("/bin/fake-agent");
-        // fake is recorded + supported; codex/opencode are not-yet-supported (no committed cassette).
+        // fake + the recorded real CLIs (claude/codex/opencode) are supported; gemini launches blank
+        // in this environment and is honestly not-yet-supported.
         assert!(m.entry(Harness::Fake).unwrap().supported);
-        assert!(!m.entry(Harness::Codex).unwrap().supported);
-        assert!(!m.entry(Harness::OpenCode).unwrap().supported);
-        // claude is structured; gemini is capture-only.
+        assert!(m.entry(Harness::Claude).unwrap().supported);
+        assert!(m.entry(Harness::Codex).unwrap().supported);
+        assert!(m.entry(Harness::OpenCode).unwrap().supported);
+        assert!(!m.entry(Harness::Gemini).unwrap().supported);
+        // claude is structured (hooks + transcript); the others are capture-only.
         assert_eq!(
             m.entry(Harness::Claude).unwrap().observation,
             ObservationSource::Structured
         );
         assert_eq!(
-            m.entry(Harness::Gemini).unwrap().observation,
+            m.entry(Harness::Codex).unwrap().observation,
             ObservationSource::Capture
         );
+        // claude/codex recorded a startup menu grammar; opencode (no provider) is ready-only.
+        assert!(m.entry(Harness::Claude).unwrap().permission_grammar);
+        assert!(m.entry(Harness::Codex).unwrap().permission_grammar);
+        assert!(!m.entry(Harness::OpenCode).unwrap().permission_grammar);
         assert_eq!(m.entries.len(), 5);
     }
 
     #[test]
-    fn unsupported_adapter_has_no_signatures_to_classify() {
-        // Without a recorded cassette, an adapter cannot fabricate detection — it classifies nothing.
+    fn an_unrecorded_adapter_has_no_signatures_to_classify() {
+        // Without a recorded cassette, an adapter cannot fabricate detection — it classifies nothing
+        // and is honestly not-yet-supported. gemini is the not-yet-recorded harness in this env.
         let _ = PathBuf::new();
-        assert_eq!(Adapter::codex().classify_capture("anything"), None);
-        assert!(Adapter::codex().cassette().is_none());
+        assert_eq!(Adapter::gemini().classify_capture("anything"), None);
+        assert!(Adapter::gemini().cassette().is_none());
+        assert!(!Adapter::gemini().fidelity().supported);
     }
 }

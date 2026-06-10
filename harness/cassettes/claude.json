@@ -1,0 +1,44 @@
+{
+  "harness": "Claude",
+  "schema": 1,
+  "provenance": {
+    "recorded_from_real_cli": true,
+    "note": "recorded from the real Claude CLI in tmux (startup → ready); working is detected at runtime via the activity watchdog"
+  },
+  "ready": {
+    "render": "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents                                                ◉ xhigh · /effort",
+    "signature": "shift+tab to cycle"
+  },
+  "working": [],
+  "prompts": [
+    {
+      "kind": "Menu",
+      "frame": {
+        "render": " ❯ 1. Yes, I trust this folder",
+        "signature": "trust this folder"
+      },
+      "grammar": [
+        {
+          "answer": {
+            "answer": "Approve"
+          },
+          "keys": [
+            "Enter"
+          ],
+          "resolved_signature": "shift+tab to cycle"
+        },
+        {
+          "answer": {
+            "answer": "Deny"
+          },
+          "keys": [
+            "Down",
+            "Enter"
+          ],
+          "resolved_signature": ""
+        }
+      ]
+    }
+  ],
+  "structured": null
+}

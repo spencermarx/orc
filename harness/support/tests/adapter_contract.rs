@@ -1,18 +1,18 @@
 //! §3.3 — the **behavioral-contract suite**: one shared checklist every harness adapter passes,
 //! exercised against `fake-agent` replaying that harness's real recordings, in real tmux. The suite
-//! asserts *observable behavior at the pane boundary*, not implementation.
+//! asserts *observable behavior at the pane boundary*, not implementation, and **degrades honestly**:
+//! it checks exactly the signals each harness's cassette recorded (e.g. capture-only harnesses detect
+//! *working* via the activity watchdog rather than a cassette signature, so a cassette without a
+//! working frame is not faulted for lacking one).
 //!
-//! Each adapter is checked for: an interactive launch argv (never `-p`; session id where supported),
-//! live observation (working / awaiting classified from real-derived frames), permission answering
-//! via the recorded grammar, and a lifecycle transition. A harness with no committed recording is
-//! checked for **honest exclusion** (not-yet-supported), never a fabricated pass.
+//! A harness with no committed recording is checked for **honest exclusion** (not-yet-supported),
+//! never a fabricated pass.
 
 use std::path::Path;
 use std::time::Duration;
 
-use orc_protocol::domain::{
-    AgentObservation, AgentRole, AwaitingKind, Harness, PromptAnswer, RunId,
-};
+use orc_cassette::AwaitingKind;
+use orc_protocol::domain::{AgentObservation, AgentRole, Harness, PromptAnswer, RunId};
 use orc_supervisor::{adapters, Adapter, AdapterLaunch, HarnessAdapter, TmuxServer};
 
 use orc_harness::{fake_agent_bin, wait_until, TmuxFixture};
@@ -34,8 +34,34 @@ fn launch_spec() -> AdapterLaunch<'static> {
     }
 }
 
-/// Launch `fake-agent` replaying `adapter`'s cassette, driven by a script that exercises working →
-/// awaiting. Returns the pane id (and keeps the temp files alive).
+/// The fake-agent script step that raises a prompt of a given kind (so fake renders the cassette's
+/// recorded prompt frame for that kind).
+fn prompt_step(kind: AwaitingKind) -> Option<&'static str> {
+    match kind {
+        AwaitingKind::Permission => Some(r#"{"step":"permission","prompt":"x"}"#),
+        AwaitingKind::Menu => Some(r#"{"step":"menu","prompt":"x"}"#),
+        AwaitingKind::Question => Some(r#"{"step":"question","text":"x"}"#),
+        AwaitingKind::Unknown => None,
+    }
+}
+
+/// Build a replay script from a cassette: a spinner (only if a working frame was recorded), then one
+/// step per recorded prompt, then idle.
+fn replay_script(adapter: &Adapter) -> String {
+    let cassette = adapter.cassette().unwrap();
+    let mut steps: Vec<String> = Vec::new();
+    if !cassette.working.is_empty() {
+        steps.push(r#"{"step":"spinner","ticks":10}"#.to_string());
+    }
+    for p in &cassette.prompts {
+        if let Some(step) = prompt_step(p.kind) {
+            steps.push(step.to_string());
+        }
+    }
+    steps.push(r#"{"step":"idle"}"#.to_string());
+    format!("[{}]", steps.join(","))
+}
+
 fn launch_replaying(
     adapter: &Adapter,
     server: &TmuxServer,
@@ -45,11 +71,7 @@ fn launch_replaying(
     let cassette_path = dir.path().join("cassette.json");
     adapter.cassette().unwrap().save(&cassette_path).unwrap();
     let script_path = dir.path().join("script.json");
-    std::fs::write(
-        &script_path,
-        r#"[{"step":"output","text":"begin"},{"step":"spinner","ticks":10},{"step":"permission","prompt":"x"},{"step":"idle"}]"#,
-    )
-    .unwrap();
+    std::fs::write(&script_path, replay_script(adapter)).unwrap();
 
     let spec = orc_supervisor::AgentLaunch {
         run_id: RunId::new(format!("contract-{:?}", adapter.harness())),
@@ -82,70 +104,89 @@ fn run_contract(adapter: &Adapter, server: &TmuxServer, fake_bin: &Path) {
         "{harness:?}: session-id presence must match the fidelity matrix"
     );
 
-    // ── 2. Recorded harnesses run the full behavioral contract; the rest are honestly excluded. ──
-    let Some(_cassette) = adapter.cassette() else {
+    // ── 2. No recording ⇒ honest exclusion (not-yet-supported, classifies nothing). ──
+    let Some(cassette) = adapter.cassette().cloned() else {
         assert!(
             !fidelity.supported,
             "{harness:?}: no recording ⇒ must be not-yet-supported, never a fabricated pass"
         );
-        assert_eq!(
-            adapter.classify_capture("anything"),
-            None,
-            "{harness:?}: cannot classify without a recording"
-        );
+        assert_eq!(adapter.classify_capture("anything"), None);
         return;
     };
+    assert!(fidelity.supported, "{harness:?}: recorded ⇒ supported");
 
+    // ── 3. The adapter recognizes its OWN recorded signatures (pure). ──
+    assert_eq!(
+        adapter.classify_capture(&cassette.ready.render),
+        Some(AgentObservation::TurnComplete),
+        "{harness:?}: the recorded ready frame classifies as idle/turn-complete"
+    );
+    for p in &cassette.prompts {
+        assert_eq!(
+            adapter.classify_capture(&p.frame.render),
+            Some(AgentObservation::AwaitingInput { kind: p.kind }),
+            "{harness:?}: the recorded {:?} prompt classifies as awaiting",
+            p.kind
+        );
+        assert!(
+            adapter
+                .answer_keys(p.kind, &PromptAnswer::Approve)
+                .is_some(),
+            "{harness:?}: the recorded grammar covers Approve for {:?}",
+            p.kind
+        );
+    }
+
+    // ── 4. Live replay at the pane boundary (cassette-driven; indistinguishable from the real CLI). ──
     let (pane, _dir) = launch_replaying(adapter, server, fake_bin);
 
-    // Observation: a working frame is classified as Producing from the live pane.
-    assert!(
-        wait_until(
-            || matches!(
-                adapter.classify_capture(&capture(server, &pane)),
-                Some(AgentObservation::Producing) | Some(AgentObservation::AwaitingInput { .. })
+    // A recorded working frame is classified Producing from the live pane (capture-only harnesses
+    // without one detect working via the watchdog, so we only assert when it was recorded).
+    if !cassette.working.is_empty() {
+        assert!(
+            wait_until(
+                || adapter.classify_capture(&capture(server, &pane))
+                    == Some(AgentObservation::Producing),
+                T
             ),
-            T
-        ),
-        "{harness:?}: live working/awaiting frame classified"
-    );
+            "{harness:?}: live working frame classified Producing"
+        );
+    }
 
-    // Observation: the awaiting prompt is classified as AwaitingInput.
-    assert!(
-        wait_until(
-            || adapter.classify_capture(&capture(server, &pane))
-                == Some(AgentObservation::AwaitingInput {
-                    kind: AwaitingKind::Permission
-                }),
-            T
-        ),
-        "{harness:?}: awaiting prompt classified"
-    );
-
-    // Permission answering: the recorded grammar yields the keys; sending them resolves the prompt.
-    let keys = adapter
-        .answer_keys(AwaitingKind::Permission, &PromptAnswer::Approve)
-        .expect("recorded grammar covers Approve");
-    for key in &keys {
-        if matches!(key.as_str(), "Enter" | "C-m") {
-            server.send_enter(&pane).unwrap();
-        } else {
-            server.send_text(&pane, key).unwrap();
+    // Each recorded prompt is detected live, answered via the recorded grammar, and (where the
+    // recording captured a distinct resolved frame) verified.
+    for p in &cassette.prompts {
+        let kind = p.kind;
+        assert!(
+            wait_until(
+                || adapter.classify_capture(&capture(server, &pane))
+                    == Some(AgentObservation::AwaitingInput { kind }),
+                T
+            ),
+            "{harness:?}: live {kind:?} prompt classified as awaiting"
+        );
+        let keys = adapter
+            .answer_keys(kind, &PromptAnswer::Approve)
+            .expect("recorded grammar covers Approve");
+        for key in &keys {
+            if matches!(key.as_str(), "Enter" | "C-m") {
+                server.send_enter(&pane).unwrap();
+            } else {
+                server.send_text(&pane, key).unwrap();
+            }
+        }
+        let resolved = p
+            .rule_for(&PromptAnswer::Approve)
+            .unwrap()
+            .resolved_signature
+            .clone();
+        if !resolved.is_empty() {
+            assert!(
+                wait_until(|| capture(server, &pane).contains(&resolved), T),
+                "{harness:?}: {kind:?} answered via recorded grammar resolves to {resolved:?}"
+            );
         }
     }
-    let resolved = adapter
-        .grammar(AwaitingKind::Permission)
-        .unwrap()
-        .grammar
-        .iter()
-        .find(|r| matches!(r.answer, PromptAnswer::Approve))
-        .unwrap()
-        .resolved_signature
-        .clone();
-    assert!(
-        wait_until(|| capture(server, &pane).contains(&resolved), T),
-        "{harness:?}: permission answered via recorded grammar resolves to {resolved:?}"
-    );
 }
 
 #[test]

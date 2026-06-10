@@ -14,7 +14,9 @@ pub mod wait;
 pub use detect::{fake_agent_bin, ProblematicState};
 pub use engine_scaffold::apply_all;
 pub use fixtures::{GitFixture, SqliteFixture, TmuxFixture};
-pub use record::{line_containing, record_fake};
+pub use record::{
+    line_containing, real_cli_program, real_recipes, record_fake, record_real, RealRecipe,
+};
 pub use wait::{wait_until, TestClock};
 
 use std::path::PathBuf;
@@ -26,4 +28,9 @@ pub fn cassette_dir() -> PathBuf {
         .parent()
         .expect("harness/")
         .join("cassettes")
+}
+
+/// The committed cassette file basename for a harness (matches `orc_cassette::builtin`'s `include_str!`).
+pub fn cassette_basename(harness: orc_protocol::domain::Harness) -> &'static str {
+    orc_supervisor::harness_token(harness)
 }

@@ -172,8 +172,12 @@ impl Cassette {
 pub fn builtin(harness: Harness) -> Option<Cassette> {
     let src = match harness {
         Harness::Fake => include_str!("../../cassettes/fake.json"),
-        // Recorded once the real CLI is available to capture + verify (the gated real-CLI lane).
-        Harness::Claude | Harness::Codex | Harness::Gemini | Harness::OpenCode => return None,
+        Harness::Claude => include_str!("../../cassettes/claude.json"),
+        Harness::Codex => include_str!("../../cassettes/codex.json"),
+        Harness::OpenCode => include_str!("../../cassettes/opencode.json"),
+        // gemini launches blank in headless tmux (an onboarding/auth issue) → not yet recordable;
+        // it stays not-yet-supported until its CLI can be captured + verified, never hand-stubbed.
+        Harness::Gemini => return None,
     };
     // A committed cassette must parse; a malformed fixture is a build-breaking bug, not a runtime miss.
     Some(Cassette::parse(src).expect("committed cassette parses"))
@@ -274,11 +278,40 @@ mod tests {
     }
 
     #[test]
-    fn unrecorded_harnesses_are_not_stubbed() {
-        // Honest exclusion: a harness with no committed recording returns None (not a fabricated
-        // cassette). These are added to the same bar once their CLI is recorded + verified.
-        for h in [Harness::Codex, Harness::OpenCode] {
-            assert!(builtin(h).is_none(), "{h:?} must not be hand-stubbed");
+    fn the_real_clis_are_recorded_from_real_and_self_consistent() {
+        // claude, codex, opencode are recorded from their real CLIs — genuine, never hand-stubbed.
+        for h in [Harness::Claude, Harness::Codex, Harness::OpenCode] {
+            let c = builtin(h).unwrap_or_else(|| panic!("{h:?}.json is committed"));
+            assert!(
+                c.provenance.recorded_from_real_cli,
+                "{h:?} recorded from real"
+            );
+            assert_eq!(c.harness, h);
+            assert!(!c.ready.signature.is_empty(), "{h:?} has a ready signature");
+            // Each prompt's grammar references a non-empty key sequence for Approve.
+            for p in &c.prompts {
+                assert!(p.rule_for(&PromptAnswer::Approve).is_some());
+            }
         }
+        // claude + codex recorded their startup menu grammar; opencode (no provider) recorded ready-only.
+        assert!(builtin(Harness::Claude)
+            .unwrap()
+            .prompt(AwaitingKind::Menu)
+            .is_some());
+        assert!(builtin(Harness::Codex)
+            .unwrap()
+            .prompt(AwaitingKind::Menu)
+            .is_some());
+    }
+
+    #[test]
+    fn an_unrecorded_harness_is_not_stubbed() {
+        // Honest exclusion: gemini launches blank in this environment and has no committed recording,
+        // so it returns None — never a fabricated cassette. It is added to the same bar once recorded.
+        assert!(
+            builtin(Harness::Gemini).is_none(),
+            "gemini must not be hand-stubbed"
+        );
+        assert!(!recorded_harnesses().contains(&Harness::Gemini));
     }
 }

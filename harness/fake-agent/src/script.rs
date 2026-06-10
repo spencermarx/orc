@@ -18,6 +18,9 @@ pub enum Step {
     Bell,
     /// Render a permission prompt and block until a `y`/`n` line arrives.
     Permission { prompt: String },
+    /// Render a multiple-choice menu and block until an answer arrives (with a cassette, the recorded
+    /// menu frame + grammar drive it).
+    Menu { prompt: String },
     /// Render a question and block until any answer line arrives.
     Question { text: String },
     /// Block until an input line contains `pattern`.
