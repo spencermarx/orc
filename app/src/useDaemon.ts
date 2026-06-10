@@ -34,7 +34,15 @@ export function useDaemon(url: string): DaemonView {
         data: {
           id: "ui-launch",
           idempotency_key: "ui-launch",
-          kind: { command: "Launch", harness: "Fake", role: "Engineer", label: "ui" },
+          kind: {
+            command: "Launch",
+            harness: "Fake",
+            role: "Engineer",
+            // A fleet/un-orchestrated run inhabits the reserved system project (Phase 2 binds the
+            // run→entity at spawn; orchestrated runs inhabit a bead/goal).
+            inhabits: { entity: "Project", id: "proj-system" },
+            label: "ui",
+          },
         },
       });
     });
