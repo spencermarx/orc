@@ -10,8 +10,8 @@ competing source.
 | [001](ADR-001-cqrs-lite-vs-event-sourcing.md) | CQRS-lite vs full event sourcing | Proposed | store capability (Phase 2) |
 | [002](ADR-002-work-tracking-sqlite-vs-dolt.md) | Work-tracking in SQLite vs Dolt | Proposed | store capability (Phase 2) |
 | [003](ADR-003-conditions-as-data.md) | Conditions as data-driven descriptors | Proposed | `domain-model` |
-| [004](ADR-004-parametric-supervised-worker.md) | Parametric supervised-worker protocol | Proposed | `domain-model` |
-| [005](ADR-005-lifecycle-phases-as-data.md) | Lifecycle phases as data | Proposed | `domain-model` |
+| [004](ADR-004-parametric-supervised-worker.md) | Parametric supervised-worker protocol | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, both tiers) |
+| [005](ADR-005-lifecycle-phases-as-data.md) | Lifecycle phases as data | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, generic rail) |
 | [006](ADR-006-liveness-facts-vs-health-policy.md) | Supervision liveness-facts vs engine health-policy | **Accepted** | `agent-test-harness` |
 | [007](ADR-007-cost-bounded-context.md) | Cost as a bounded context | Proposed | cost capability (Phase 3) |
 | [008](ADR-008-anti-slop-typed-primitives.md) | Anti-slop as enforceable typed primitives | Proposed | design system (Phase 4) |
