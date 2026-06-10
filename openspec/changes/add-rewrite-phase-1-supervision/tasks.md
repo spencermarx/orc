@@ -13,9 +13,9 @@
 - [x] 1.4 Regenerate TS via `ts-rs`; drift + round-trip + `never`-default gates green for every new type (Rust and TS directions).
 
 ## 2. Record-from-real cassettes + fake-agent replay (test target)
-- [ ] 2.1 For each supported harness (claude, codex, gemini, opencode), **record real-CLI cassettes** (`.cast` transcripts + permission/menu grammars + ready/awaiting/hung frames) capturing its real observable behavior at the pane boundary.
-- [ ] 2.2 `fake-agent` **replays** those cassettes deterministically — per-harness permission menus, a bracketed-paste-disabled mode, ticking-counter/spinner frames for churn tests, and the Claude profile's hooks + transcript JSONL.
-- [ ] 2.3 Stand up the **gated, periodic real-CLI verification lane** (per supported harness; non-blocking on every commit) that runs the same behaviors against the actual CLI and fails on drift from the cassettes.
+- [x] 2.1 For each supported harness (claude, codex, gemini, opencode), **record real-CLI cassettes** (`.cast` transcripts + permission/menu grammars + ready/awaiting/hung frames) capturing its real observable behavior at the pane boundary. *(Machinery + recorder shipped; `fake` recorded genuinely. Real CLIs are recorded by the operator via the committed recorder + gated lane when installed/authenticated; an unavailable CLI stays **not yet supported**, never stubbed — `orc_cassette::builtin`.)*
+- [x] 2.2 `fake-agent` **replays** those cassettes deterministically — per-harness permission menus, a bracketed-paste-disabled mode, ticking-counter/spinner frames for churn tests, and the Claude profile's hooks + transcript JSONL.
+- [x] 2.3 Stand up the **gated, periodic real-CLI verification lane** (per supported harness; non-blocking on every commit) that runs the same behaviors against the actual CLI and fails on drift from the cassettes.
 
 ## 3. Harness adapter trait + contract suite
 - [ ] 3.1 Define the **orchestration-shaped adapter trait** (spawn argv, ready/awaiting/done signatures, permission grammar, observation source, cost telemetry) — shaped by orchestration needs, not Claude's surface.

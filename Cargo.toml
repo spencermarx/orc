@@ -11,6 +11,7 @@ members = [
   "daemon/supervisor",
   "daemon/api",
   "daemon/orcd",
+  "harness/cassette",
   "harness/support",
   "harness/fake-agent",
 ]
@@ -30,6 +31,7 @@ orc-store = { path = "daemon/store" }
 orc-cost = { path = "daemon/cost" }
 orc-supervisor = { path = "daemon/supervisor" }
 orc-api = { path = "daemon/api" }
+orc-cassette = { path = "harness/cassette" }
 orc-harness = { path = "harness/support" }
 
 # Async runtime + web/WS.

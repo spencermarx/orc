@@ -1,0 +1,50 @@
+{
+  "harness": "Fake",
+  "schema": 1,
+  "provenance": {
+    "recorded_from_real_cli": true,
+    "note": "recorded from the fake-agent binary in real tmux (its behavior is its own source of truth)"
+  },
+  "ready": {
+    "render": "fake-agent ready for input",
+    "signature": "ready for input"
+  },
+  "working": [
+    {
+      "render": "⠋ thinking… 1",
+      "signature": "thinking"
+    }
+  ],
+  "prompts": [
+    {
+      "kind": "Permission",
+      "frame": {
+        "render": "Allow edit to src/x.rs? [y/N]",
+        "signature": "[y/N]"
+      },
+      "grammar": [
+        {
+          "answer": {
+            "answer": "Approve"
+          },
+          "keys": [
+            "y",
+            "Enter"
+          ],
+          "resolved_signature": "approved"
+        },
+        {
+          "answer": {
+            "answer": "Deny"
+          },
+          "keys": [
+            "n",
+            "Enter"
+          ],
+          "resolved_signature": "denied"
+        }
+      ]
+    }
+  ],
+  "structured": null
+}

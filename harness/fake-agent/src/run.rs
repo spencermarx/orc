@@ -4,11 +4,19 @@
 //! the script. Output is captured by the daemon via `capture-pane`; prompts block on stdin exactly
 //! as a real CLI does (the human/daemon `send-keys` route). The Claude profile additionally writes a
 //! transcript JSONL (the structured-observation substrate).
+//!
+//! When a [`Cassette`] is supplied the script's *steps* still drive the sequence and failure modes,
+//! but the rendered fidelity (ready frame, working frames, permission prompt + grammar, transcript)
+//! comes from the recording — so the binary reproduces a real CLI's observable behavior rather than a
+//! hand-authored guess.
 
+use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Duration;
+
+use orc_cassette::{AwaitingKind, Cassette, GrammarRule};
 
 use crate::script::{Script, Step};
 
@@ -26,6 +34,8 @@ pub struct Options {
     pub profile: Profile,
     pub bracketed_paste: bool,
     pub transcript: Option<PathBuf>,
+    /// A recording whose real-derived frames/grammar/transcript replace the built-in fidelity.
+    pub cassette: Option<Cassette>,
 }
 
 /// Run the script to completion (or until it hangs/crashes). Returns the process exit code.
@@ -40,18 +50,34 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
         Profile::Claude => "claude",
     };
     let _ = writeln!(out, "┌─ fake-agent [{}] · profile={profile} ─┐", opts.label);
+    // Real-derived ready frame (the prompt box), so the adapter's ready signature is observable.
+    if let Some(cassette) = &opts.cassette {
+        let _ = writeln!(out, "{}", cassette.ready.render);
+    }
     let _ = out.flush();
+
+    // Index into the cassette's recorded transcript lines, consumed as the turn progresses.
+    let transcript_cursor = Cell::new(0usize);
 
     for step in &script.steps {
         match step {
             Step::Output { text } => {
                 let _ = writeln!(out, "{text}");
                 let _ = out.flush();
-                transcript_append(opts, &json_line("assistant", text));
+                emit_transcript_line(opts, &transcript_cursor, text);
             }
             Step::Spinner { ticks } => {
+                let frames = cassette_working(opts);
                 for i in 0..*ticks {
-                    let _ = write!(out, "\r{} thinking… {}", SPINNER[(i as usize) % 4], i + 1);
+                    match &frames {
+                        Some(fr) if !fr.is_empty() => {
+                            let _ = write!(out, "\r{}", fr[(i as usize) % fr.len()]);
+                        }
+                        _ => {
+                            let _ =
+                                write!(out, "\r{} thinking… {}", SPINNER[(i as usize) % 4], i + 1);
+                        }
+                    }
                     let _ = out.flush();
                     std::thread::sleep(Duration::from_millis(80));
                 }
@@ -63,17 +89,15 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
                 let _ = out.flush();
             }
             Step::Permission { prompt } => {
-                let _ = writeln!(out, "{prompt}");
-                let _ = out.flush();
-                let answer = read_line();
-                let decision = matches!(answer.trim().chars().next(), Some('y') | Some('Y'));
-                let _ = writeln!(out, "→ {}", if decision { "approved" } else { "denied" });
-                let _ = out.flush();
+                run_prompt(opts, &mut out, AwaitingKind::Permission, prompt);
             }
             Step::Question { text } => {
-                let _ = writeln!(out, "QUESTION: {text}");
-                let _ = out.flush();
-                let _ = read_line();
+                run_prompt(
+                    opts,
+                    &mut out,
+                    AwaitingKind::Question,
+                    &format!("QUESTION: {text}"),
+                );
             }
             Step::AwaitKeys { pattern } => loop {
                 let line = read_line();
@@ -91,19 +115,115 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
                 std::process::exit(*code);
             }
             Step::Exit { code } => {
-                finish(opts, &mut out);
+                finish(opts, &transcript_cursor, &mut out);
                 return *code;
             }
         }
     }
-    finish(opts, &mut out);
+    finish(opts, &transcript_cursor, &mut out);
     0
 }
 
-fn finish(opts: &Options, out: &mut std::io::Stdout) {
+/// Render a permission/question prompt and block for the answer. With a cassette, render the recorded
+/// prompt frame and recognize the answer via the recorded grammar (closing the loop the write path
+/// drives), printing the matched rule's `resolved_signature` so the answer is verifiable.
+fn run_prompt(
+    opts: &Options,
+    out: &mut std::io::Stdout,
+    kind: AwaitingKind,
+    fallback_prompt: &str,
+) {
+    let recorded = opts.cassette.as_ref().and_then(|c| c.prompt(kind).cloned());
+    match recorded {
+        Some(prompt) => {
+            let _ = writeln!(out, "{}", prompt.frame.render);
+            let _ = out.flush();
+            let input = read_line();
+            let input = input.trim();
+            match match_grammar(&prompt.grammar, input) {
+                Some(rule) if !rule.resolved_signature.is_empty() => {
+                    let _ = writeln!(out, "{}", rule.resolved_signature);
+                }
+                Some(_) => {
+                    let _ = writeln!(out, "→ accepted: {input}");
+                }
+                // An answer outside the recorded grammar — the real CLI would not act; we echo so the
+                // write path's post-answer verification fails (driving fail-safe-to-human).
+                None => {
+                    let _ = writeln!(out, "→ unrecognized input");
+                }
+            }
+            let _ = out.flush();
+        }
+        None => {
+            // No cassette: the built-in y/N behavior (still a real prompt that blocks on stdin).
+            let _ = writeln!(out, "{fallback_prompt}");
+            let _ = out.flush();
+            let answer = read_line();
+            if kind == AwaitingKind::Permission {
+                let decision = matches!(answer.trim().chars().next(), Some('y') | Some('Y'));
+                let _ = writeln!(out, "→ {}", if decision { "approved" } else { "denied" });
+                let _ = out.flush();
+            }
+        }
+    }
+}
+
+/// Find the grammar rule whose keystrokes (minus the trailing submit key) the supervisor sent.
+fn match_grammar<'a>(grammar: &'a [GrammarRule], input: &str) -> Option<&'a GrammarRule> {
+    grammar.iter().find(|rule| {
+        let typed: String = rule
+            .keys
+            .iter()
+            .filter(|k| !is_submit_key(k))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("");
+        typed == input
+    })
+}
+
+fn is_submit_key(key: &str) -> bool {
+    matches!(key, "Enter" | "C-m" | "\r" | "\n")
+}
+
+fn cassette_working(opts: &Options) -> Option<Vec<String>> {
+    opts.cassette
+        .as_ref()
+        .map(|c| c.working.iter().map(|f| f.render.clone()).collect())
+}
+
+fn finish(opts: &Options, transcript_cursor: &Cell<usize>, out: &mut std::io::Stdout) {
+    // Drain any remaining recorded transcript lines, then the turn-stop marker + hooks.
+    if let (Profile::Claude, Some(cassette)) = (opts.profile, &opts.cassette) {
+        if let Some(structured) = &cassette.structured {
+            for line in structured.transcript.iter().skip(transcript_cursor.get()) {
+                transcript_append(opts, line);
+            }
+            for hook in &structured.hooks {
+                transcript_append(opts, hook);
+            }
+        }
+    }
     transcript_append(opts, r#"{"type":"stop"}"#);
     let _ = write!(out, "\x1b[?2004l\x1b[?1049l"); // disable bracketed paste, leave alt screen
     let _ = out.flush();
+}
+
+/// Emit one transcript line for an output step: the next recorded line if a cassette supplies one,
+/// otherwise a synthetic assistant line.
+fn emit_transcript_line(opts: &Options, transcript_cursor: &Cell<usize>, text: &str) {
+    if let Some(cassette) = &opts.cassette {
+        if let Some(structured) = &cassette.structured {
+            let i = transcript_cursor.get();
+            if let Some(line) = structured.transcript.get(i) {
+                transcript_append(opts, line);
+                transcript_cursor.set(i + 1);
+                return;
+            }
+        }
+    }
+    transcript_append(opts, &json_line("assistant", text));
 }
 
 fn park_forever() -> ! {

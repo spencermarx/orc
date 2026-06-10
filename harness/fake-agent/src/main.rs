@@ -6,15 +6,21 @@
 //! supervisor cannot distinguish it from a real CLI at the transport boundary. The Claude profile
 //! (`--profile claude`) additionally emits a transcript JSONL.
 //!
+//! With `--cassette <path>` it **replays a cassette recorded from a real CLI**: the script controls
+//! *state and failure modes* while the cassette supplies *real-derived output fidelity* (ready frame,
+//! working frames, permission grammar, transcript), so the binary is never a hand-authored guess of a
+//! harness's behavior.
+//!
 //! Usage:
 //!   fake-agent [--label L] [--script PATH] [--profile generic|claude]
-//!              [--transcript PATH] [--no-bracketed-paste]
+//!              [--transcript PATH] [--cassette PATH] [--no-bracketed-paste]
 
 mod run;
 mod script;
 
 use std::path::PathBuf;
 
+use orc_cassette::Cassette;
 use run::{Options, Profile};
 use script::Script;
 
@@ -29,6 +35,8 @@ fn real_main() -> i32 {
     let mut profile = Profile::Generic;
     let mut transcript: Option<PathBuf> =
         std::env::var_os("ORC_FAKE_TRANSCRIPT").map(PathBuf::from);
+    let mut cassette_path: Option<PathBuf> =
+        std::env::var_os("ORC_FAKE_CASSETTE").map(PathBuf::from);
     let mut bracketed_paste = true;
 
     let mut args = std::env::args().skip(1);
@@ -37,6 +45,7 @@ fn real_main() -> i32 {
             "--label" => label = args.next().unwrap_or(label),
             "--script" => script_path = args.next().map(PathBuf::from),
             "--transcript" => transcript = args.next().map(PathBuf::from),
+            "--cassette" => cassette_path = args.next().map(PathBuf::from),
             "--no-bracketed-paste" => bracketed_paste = false,
             "--profile" => {
                 profile = match args.next().as_deref() {
@@ -50,6 +59,17 @@ fn real_main() -> i32 {
             }
         }
     }
+
+    let cassette = match &cassette_path {
+        Some(path) => match Cassette::load(path) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                eprintln!("fake-agent: cannot load cassette {}: {e}", path.display());
+                return 2;
+            }
+        },
+        None => None,
+    };
 
     let script = match &script_path {
         Some(path) => {
@@ -78,6 +98,7 @@ fn real_main() -> i32 {
             profile,
             bracketed_paste,
             transcript,
+            cassette,
         },
     )
 }

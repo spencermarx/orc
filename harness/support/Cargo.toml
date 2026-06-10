@@ -13,6 +13,7 @@ orc-engine = { workspace = true }
 orc-store = { workspace = true }
 orc-supervisor = { workspace = true }
 orc-api = { workspace = true }
+orc-cassette = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
 tempfile = { workspace = true }
