@@ -1,0 +1,821 @@
+//! Phase 3a — the **orchestration fold** driven through the real `orc_engine::fold` entry point, pure
+//! and table-driven (zero I/O). Proves: `WorkerSignal` ingestion (all variants) at **both** tiers;
+//! dispatch + wave under the cap; the bounded review loop + down-channel reset + single escalation; the
+//! goal-review gate; conflict-resolver + rebase; delivery; the configurable phases-as-data rail; and —
+//! exhaustively — that the **single safety-net chokepoint** escalates under every posture × signal.
+
+use orc_engine::{
+    fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp, HealthPolicy, Hook,
+    InvolveGate, MergeAttempt, OrchestrationConfig, OrchestrationState, ReviewVerdict,
+};
+use orc_protocol::domain::{
+    AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionKind, DomainStatusKind, EntityRef,
+    EventKind, FoundKind, GoalId, Harness, LifecyclePhase, ProjectId, RunId, WorkerSignal,
+};
+
+// ── Fixtures ──────────────────────────────────────────────────────────────────────────────────────────
+
+fn pid() -> ProjectId {
+    ProjectId::new("p1")
+}
+fn gid() -> GoalId {
+    GoalId::new("g1")
+}
+fn bead(id: &str) -> BeadId {
+    BeadId::new(id)
+}
+
+fn cfg() -> OrchestrationConfig {
+    OrchestrationConfig {
+        harness: Harness::Fake,
+        ..OrchestrationConfig::default()
+    }
+}
+
+fn yolo_cfg() -> OrchestrationConfig {
+    OrchestrationConfig {
+        harness: Harness::Fake,
+        posture: AutonomyPosture::Yolo,
+        ..OrchestrationConfig::default()
+    }
+}
+
+fn act(event: EventKind) -> EngineEvent {
+    EngineEvent::Activity {
+        project: pid(),
+        event,
+        now_ms: 0,
+    }
+}
+
+/// A seeded engine state: a configured project + a goal (in `phase`), with the given beads created.
+fn seeded(config: OrchestrationConfig, phase: LifecyclePhase, beads: &[&str]) -> EngineState {
+    let mut orch = OrchestrationState::default();
+    orch.configure(pid(), config);
+    let mut state = EngineState::new(FleetState::default(), orch);
+    state = fold(
+        &state,
+        act(EventKind::GoalCreated {
+            goal: gid(),
+            project: pid(),
+            name: "g".into(),
+            branch: "goal/g".into(),
+            phase,
+        }),
+    )
+    .0;
+    for b in beads {
+        state = fold(
+            &state,
+            act(EventKind::BeadCreated {
+                bead: bead(b),
+                goal: gid(),
+                project: pid(),
+                title: format!("bead {b}"),
+            }),
+        )
+        .0;
+    }
+    state
+}
+
+fn worker_on_bead(b: &str, signal: WorkerSignal) -> EngineEvent {
+    EngineEvent::Worker {
+        run: RunId::new(format!("run-{b}")),
+        on: EntityRef::Bead(bead(b)),
+        signal,
+        now_ms: 0,
+    }
+}
+
+/// Does a command list contain an `EmitCondition` of `kind` (on any entity)?
+fn emits_condition(cmds: &[EngineCommand], kind: ConditionKind) -> bool {
+    cmds.iter().any(|c| {
+        matches!(c, EngineCommand::Domain(CommandKind::EmitCondition { kind: k, .. }) if *k == kind)
+    })
+}
+
+fn emits_set_status(cmds: &[EngineCommand], status: DomainStatusKind) -> bool {
+    cmds.iter().any(|c| {
+        matches!(c, EngineCommand::Domain(CommandKind::SetBeadStatus { status: s, .. }) if *s == status)
+    })
+}
+
+fn emits_launch(cmds: &[EngineCommand], role: AgentRole) -> bool {
+    cmds.iter().any(
+        |c| matches!(c, EngineCommand::Domain(CommandKind::Launch { role: r, .. }) if *r == role),
+    )
+}
+
+fn emits_set_goal_phase(cmds: &[EngineCommand], phase: LifecyclePhase) -> bool {
+    cmds.iter().any(
+        |c| matches!(c, EngineCommand::Domain(CommandKind::SetGoalPhase { phase: p, .. }) if *p == phase),
+    )
+}
+
+// ── §1.2 / §2.4 — WorkerSignal ingestion: every variant has a defined fold ────────────────────────────
+
+#[test]
+fn working_signal_records_progress_without_a_command() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    let (_, cmds) = fold(&s, worker_on_bead("b1", WorkerSignal::Working));
+    assert!(cmds.is_empty(), "Working is progress-only (no command)");
+}
+
+#[test]
+fn needs_review_enters_review_and_launches_a_reviewer() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    let (_, cmds) = fold(&s, worker_on_bead("b1", WorkerSignal::NeedsReview));
+    assert!(emits_set_status(&cmds, DomainStatusKind::Reviewing));
+    assert!(emits_launch(&cmds, AgentRole::Reviewer));
+}
+
+#[test]
+fn question_surfaces_a_question_condition_with_text() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    let (_, cmds) = fold(
+        &s,
+        worker_on_bead(
+            "b1",
+            WorkerSignal::Question {
+                text: "which db?".into(),
+            },
+        ),
+    );
+    assert!(emits_set_status(&cmds, DomainStatusKind::Question));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        EngineCommand::Domain(CommandKind::EmitCondition {
+            kind: ConditionKind::Question,
+            detail: Some(t),
+            ..
+        }) if t == "which db?"
+    )));
+}
+
+#[test]
+fn blocked_surfaces_a_blocked_condition_with_reason() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    let (_, cmds) = fold(
+        &s,
+        worker_on_bead(
+            "b1",
+            WorkerSignal::Blocked {
+                reason: "waiting on schema".into(),
+            },
+        ),
+    );
+    assert!(emits_set_status(&cmds, DomainStatusKind::Blocked));
+    assert!(emits_condition(&cmds, ConditionKind::Blocked));
+}
+
+#[test]
+fn found_out_of_scope_creates_a_bead_and_escalates() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    let (_, cmds) = fold(
+        &s,
+        worker_on_bead(
+            "b1",
+            WorkerSignal::Found {
+                kind: FoundKind::OutOfScope,
+                detail: "auth module needs migrating".into(),
+            },
+        ),
+    );
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        EngineCommand::Domain(CommandKind::CreateBead { title, .. }) if title == "auth module needs migrating"
+    )));
+    assert!(emits_condition(&cmds, ConditionKind::Escalation));
+}
+
+#[test]
+fn found_plan_issue_invalidates_the_plan_and_re_enters_plan() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    let (_, cmds) = fold(
+        &s,
+        worker_on_bead(
+            "b1",
+            WorkerSignal::Found {
+                kind: FoundKind::PlanIssue,
+                detail: "the chosen API is deprecated".into(),
+            },
+        ),
+    );
+    assert!(emits_condition(&cmds, ConditionKind::PlanInvalidated));
+    assert!(emits_set_goal_phase(&cmds, LifecyclePhase::Plan));
+}
+
+// ── §1.3 — both tiers from one parametric protocol (a captain signals like a bead) ────────────────────
+
+#[test]
+fn a_goal_signals_up_to_its_project_orchestrator_like_a_bead_to_its_captain() {
+    // The captain (goal) tier folds through the same machinery, keyed by the inhabited entity.
+    let s = seeded(cfg(), LifecyclePhase::Build, &[]);
+    let goal_worker = |signal| EngineEvent::Worker {
+        run: RunId::new("captain-run"),
+        on: EntityRef::Goal(gid()),
+        signal,
+        now_ms: 0,
+    };
+    // Completed at the goal tier surfaces GOAL_COMPLETE (the project orchestrator's FYI).
+    let (_, done) = fold(&s, goal_worker(WorkerSignal::Completed));
+    assert!(emits_condition(&done, ConditionKind::GoalComplete));
+    // Blocked at the goal tier escalates through the SAME safety net as a bead's block.
+    let (_, blocked) = fold(
+        &s,
+        goal_worker(WorkerSignal::Blocked {
+            reason: "infra down".into(),
+        }),
+    );
+    assert!(emits_condition(&blocked, ConditionKind::Blocked));
+    // A plan issue at the goal tier re-plans.
+    let (_, found) = fold(
+        &s,
+        goal_worker(WorkerSignal::Found {
+            kind: FoundKind::PlanIssue,
+            detail: "scope wrong".into(),
+        }),
+    );
+    assert!(emits_condition(&found, ConditionKind::PlanInvalidated));
+    assert!(emits_set_goal_phase(&found, LifecyclePhase::Plan));
+}
+
+// ── §3 — dispatch under the cap + wave ────────────────────────────────────────────────────────────────
+
+#[test]
+fn ready_beads_dispatch_engineers_under_the_cap_and_throttle_over_it() {
+    // Worker cap 2; three ready beads → two engineers launched, the third throttled (CAPACITY).
+    let mut orch = OrchestrationState::default();
+    orch.configure(pid(), cfg());
+    let policy = HealthPolicy {
+        max_workers: 2,
+        ..HealthPolicy::default()
+    };
+    let mut state = EngineState::new(FleetState::with_policy(policy), orch);
+    for b in ["b1", "b2", "b3"] {
+        state = fold(
+            &state,
+            act(EventKind::GoalCreated {
+                goal: gid(),
+                project: pid(),
+                name: "g".into(),
+                branch: "goal/g".into(),
+                phase: LifecyclePhase::Dispatch,
+            }),
+        )
+        .0;
+        state = fold(
+            &state,
+            act(EventKind::BeadCreated {
+                bead: bead(b),
+                goal: gid(),
+                project: pid(),
+                title: b.into(),
+            }),
+        )
+        .0;
+    }
+    let (_, cmds) = fold(
+        &state,
+        EngineEvent::Ready {
+            project: pid(),
+            beads: vec![bead("b1"), bead("b2"), bead("b3")],
+            now_ms: 0,
+        },
+    );
+    let launches = cmds
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                EngineCommand::Domain(CommandKind::Launch {
+                    role: AgentRole::Engineer,
+                    ..
+                })
+            )
+        })
+        .count();
+    assert_eq!(launches, 2, "only the cap's worth of engineers launch");
+    assert!(
+        emits_condition(&cmds, ConditionKind::Capacity),
+        "the third throttles"
+    );
+}
+
+#[test]
+fn a_completed_bead_re_waves_ready() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &["b1", "b2"]);
+    // b1 reaching Done re-evaluates ready (wave dispatch of newly-unblocked dependents).
+    let (_, cmds) = fold(
+        &s,
+        act(EventKind::BeadStatusSet {
+            bead: bead("b1"),
+            status: DomainStatusKind::Done,
+        }),
+    );
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, EngineCommand::EvaluateReady { .. })));
+}
+
+// ── §4 — the bounded review loop, down-channel reset, single escalation, goal-review gate ─────────────
+
+fn reviewed(on: EntityRef, verdict: ReviewVerdict, round: u32) -> EngineEvent {
+    EngineEvent::Reviewed {
+        on,
+        verdict,
+        round,
+        now_ms: 0,
+    }
+}
+
+#[test]
+fn approved_review_ff_merges_under_an_auto_merge_posture() {
+    let s = seeded(yolo_cfg(), LifecyclePhase::Build, &["b1"]);
+    let (_, cmds) = fold(
+        &s,
+        reviewed(EntityRef::Bead(bead("b1")), ReviewVerdict::Approved, 1),
+    );
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, EngineCommand::Git(GitOp::FfMerge { .. }))));
+}
+
+#[test]
+fn changes_requested_delivers_feedback_and_resets_to_building() {
+    // The bead must be assigned so feedback is delivered down-channel.
+    let mut s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    s = fold(
+        &s,
+        act(EventKind::BeadAssigned {
+            bead: bead("b1"),
+            run: Some(RunId::new("eng-1")),
+        }),
+    )
+    .0;
+    let (_, cmds) = fold(
+        &s,
+        reviewed(
+            EntityRef::Bead(bead("b1")),
+            ReviewVerdict::ChangesRequested {
+                feedback: "tighten the types".into(),
+            },
+            1,
+        ),
+    );
+    // The loop CLOSES: feedback delivered (SendPrompt) + bead reset to Building.
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        EngineCommand::Domain(CommandKind::SendPrompt { run, text })
+            if run.as_str() == "eng-1" && text.contains("tighten the types")
+    )));
+    assert!(emits_set_status(&cmds, DomainStatusKind::Building));
+}
+
+#[test]
+fn max_review_rounds_escalates_exactly_once() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &["b1"]); // max_review_rounds = 3
+                                                           // At the cap, a further ChangesRequested escalates instead of looping.
+    let (_, cmds) = fold(
+        &s,
+        reviewed(
+            EntityRef::Bead(bead("b1")),
+            ReviewVerdict::ChangesRequested {
+                feedback: "still wrong".into(),
+            },
+            3,
+        ),
+    );
+    let escalations = cmds
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                EngineCommand::Domain(CommandKind::EmitCondition {
+                    kind: ConditionKind::Escalation,
+                    ..
+                })
+            )
+        })
+        .count();
+    assert_eq!(escalations, 1, "exactly one ESCALATION at the round cap");
+    assert!(
+        !emits_set_status(&cmds, DomainStatusKind::Building),
+        "it does not request another round"
+    );
+}
+
+#[test]
+fn goal_review_gates_delivery_then_passes_to_deliver() {
+    // A goal with goal review configured: all beads Done → enter Review (not straight to Deliver).
+    let config = OrchestrationConfig {
+        goal_review: Hook::new("review the whole branch for cohesion"),
+        ..cfg()
+    };
+    let mut s = seeded(config, LifecyclePhase::Build, &["b1"]);
+    let (after_done, cmds) = fold(
+        &s,
+        act(EventKind::BeadStatusSet {
+            bead: bead("b1"),
+            status: DomainStatusKind::Done,
+        }),
+    );
+    s = after_done;
+    assert!(
+        emits_set_goal_phase(&cmds, LifecyclePhase::Review),
+        "goal review gates delivery"
+    );
+    // Entering Review launches a goal reviewer + raises GOAL_REVIEW.
+    let (s2, enter) = fold(
+        &s,
+        act(EventKind::GoalPhaseSet {
+            goal: gid(),
+            phase: LifecyclePhase::Review,
+        }),
+    );
+    assert!(emits_launch(&enter, AgentRole::Reviewer));
+    assert!(emits_condition(&enter, ConditionKind::GoalReview));
+    // A passing goal-review verdict advances to Deliver (delivery never precedes a pass).
+    let (_, pass) = fold(
+        &s2,
+        reviewed(EntityRef::Goal(gid()), ReviewVerdict::Approved, 0),
+    );
+    assert!(emits_set_goal_phase(&pass, LifecyclePhase::Deliver));
+}
+
+#[test]
+fn goal_review_failure_creates_corrective_beads_and_re_dispatches() {
+    let config = OrchestrationConfig {
+        goal_review: Hook::new("strict review"),
+        ..cfg()
+    };
+    let s = seeded(config, LifecyclePhase::Review, &["b1"]);
+    let (_, fail) = fold(
+        &s,
+        reviewed(
+            EntityRef::Goal(gid()),
+            ReviewVerdict::ChangesRequested {
+                feedback: "missing error handling".into(),
+            },
+            0,
+        ),
+    );
+    assert!(fail
+        .iter()
+        .any(|c| matches!(c, EngineCommand::Domain(CommandKind::CreateBead { .. }))));
+    assert!(emits_set_goal_phase(&fail, LifecyclePhase::Dispatch));
+}
+
+// ── §5 — gates, posture, and the non-bypassable hard safety net (exhaustive posture × signal) ─────────
+
+#[test]
+fn merge_gate_withholds_under_interactive_and_releases_on_approve() {
+    // Interactive + the default merge gate (Ask): an approval withholds the ff-merge until Approve.
+    let mut s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    let (after, withheld) = fold(
+        &s,
+        reviewed(EntityRef::Bead(bead("b1")), ReviewVerdict::Approved, 1),
+    );
+    s = after;
+    assert!(
+        !withheld
+            .iter()
+            .any(|c| matches!(c, EngineCommand::Git(GitOp::FfMerge { .. }))),
+        "Interactive withholds the merge"
+    );
+    let (_, approved) = fold(
+        &s,
+        EngineEvent::Approve {
+            on: EntityRef::Bead(bead("b1")),
+            now_ms: 0,
+        },
+    );
+    assert!(
+        approved
+            .iter()
+            .any(|c| matches!(c, EngineCommand::Git(GitOp::FfMerge { .. }))),
+        "an explicit Approve releases the gate"
+    );
+}
+
+/// The hard safety net is the single chokepoint: **every** posture × **every** escalation-class signal
+/// surfaces its condition. YOLO never suppresses it.
+#[test]
+fn the_safety_net_escalates_under_every_posture_and_signal() {
+    let postures = [("interactive", cfg()), ("yolo", yolo_cfg())];
+    for (label, config) in postures {
+        // Blocked → BLOCKED.
+        let s = seeded(config.clone(), LifecyclePhase::Build, &["b1"]);
+        let (_, c) = fold(
+            &s,
+            worker_on_bead("b1", WorkerSignal::Blocked { reason: "x".into() }),
+        );
+        assert!(
+            emits_condition(&c, ConditionKind::Blocked),
+            "{label}: blocked"
+        );
+
+        // Question → QUESTION.
+        let (_, c) = fold(
+            &s,
+            worker_on_bead("b1", WorkerSignal::Question { text: "x".into() }),
+        );
+        assert!(
+            emits_condition(&c, ConditionKind::Question),
+            "{label}: question"
+        );
+
+        // Out-of-scope → ESCALATION (+ a bead).
+        let (_, c) = fold(
+            &s,
+            worker_on_bead(
+                "b1",
+                WorkerSignal::Found {
+                    kind: FoundKind::OutOfScope,
+                    detail: "x".into(),
+                },
+            ),
+        );
+        assert!(
+            emits_condition(&c, ConditionKind::Escalation),
+            "{label}: out-of-scope"
+        );
+
+        // Max review rounds → ESCALATION.
+        let (_, c) = fold(
+            &s,
+            reviewed(
+                EntityRef::Bead(bead("b1")),
+                ReviewVerdict::ChangesRequested {
+                    feedback: "x".into(),
+                },
+                3,
+            ),
+        );
+        assert!(
+            emits_condition(&c, ConditionKind::Escalation),
+            "{label}: max-rounds"
+        );
+
+        // Dead worker → ESCALATION (worktree preserved: no Reap/teardown emitted).
+        let (_, c) = fold(
+            &s,
+            EngineEvent::AgentDead {
+                run: RunId::new("run-b1"),
+                on: EntityRef::Bead(bead("b1")),
+                now_ms: 0,
+            },
+        );
+        assert!(
+            emits_condition(&c, ConditionKind::Escalation),
+            "{label}: dead"
+        );
+        assert!(
+            !c.iter().any(|x| matches!(x, EngineCommand::Reap { .. })),
+            "{label}: Dead is never auto-torn-down"
+        );
+
+        // Budget cap (3c seam) → ESCALATION through the SAME chokepoint.
+        let (_, c) = fold(
+            &s,
+            EngineEvent::BudgetExceeded {
+                project: pid(),
+                on: EntityRef::Bead(bead("b1")),
+                now_ms: 0,
+            },
+        );
+        assert!(
+            emits_condition(&c, ConditionKind::Escalation),
+            "{label}: budget"
+        );
+
+        // Unsettled conflict → ESCALATION: a resolver that reports Blocked while resolving.
+        let mut sc = seeded(config.clone(), LifecyclePhase::Build, &["b2"]);
+        sc = fold(
+            &sc,
+            reviewed(EntityRef::Bead(bead("b2")), ReviewVerdict::Approved, 1),
+        )
+        .0; // (auto-merge only under yolo; under interactive the bead is approved-pending)
+        sc = fold(
+            &sc,
+            EngineEvent::Merge {
+                bead: bead("b2"),
+                outcome: MergeAttempt::Diverged { conflict: true },
+                now_ms: 0,
+            },
+        )
+        .0; // spawns the resolver, marks resolving
+        let (_, c) = fold(
+            &sc,
+            worker_on_bead(
+                "b2",
+                WorkerSignal::Blocked {
+                    reason: "cannot settle".into(),
+                },
+            ),
+        );
+        assert!(
+            emits_condition(&c, ConditionKind::Escalation),
+            "{label}: unsettled conflict"
+        );
+    }
+}
+
+// ── §6 — conflict-resolver + rebase ───────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_clean_divergence_rebases_then_a_conflict_spawns_the_resolver() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    // Clean divergence → rebase (the engine's decision), no resolver agent.
+    let (_, clean) = fold(
+        &s,
+        EngineEvent::Merge {
+            bead: bead("b1"),
+            outcome: MergeAttempt::Diverged { conflict: false },
+            now_ms: 0,
+        },
+    );
+    assert!(clean
+        .iter()
+        .any(|c| matches!(c, EngineCommand::Git(GitOp::Rebase { .. }))));
+    assert!(!emits_launch(&clean, AgentRole::ConflictResolver));
+
+    // True conflict → spawn the conflict-resolver agent.
+    let (_, conflict) = fold(
+        &s,
+        EngineEvent::Merge {
+            bead: bead("b1"),
+            outcome: MergeAttempt::Diverged { conflict: true },
+            now_ms: 0,
+        },
+    );
+    assert!(emits_launch(&conflict, AgentRole::ConflictResolver));
+}
+
+#[test]
+fn a_settled_conflict_retries_the_ff_merge() {
+    let mut s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    s = fold(
+        &s,
+        EngineEvent::Merge {
+            bead: bead("b1"),
+            outcome: MergeAttempt::Diverged { conflict: true },
+            now_ms: 0,
+        },
+    )
+    .0; // resolver spawned, bead resolving
+        // The resolver settles (Completed) → retry the ff-merge.
+    let (_, settled) = fold(&s, worker_on_bead("b1", WorkerSignal::Completed));
+    assert!(settled
+        .iter()
+        .any(|c| matches!(c, EngineCommand::Git(GitOp::FfMerge { .. }))));
+}
+
+#[test]
+fn a_successful_merge_marks_the_bead_done_and_waves() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    let (_, cmds) = fold(
+        &s,
+        EngineEvent::Merge {
+            bead: bead("b1"),
+            outcome: MergeAttempt::Merged,
+            now_ms: 0,
+        },
+    );
+    assert!(emits_set_status(&cmds, DomainStatusKind::Done));
+}
+
+// ── §7 — delivery (configured vs manual; never merge to main; GOAL_COMPLETE) ──────────────────────────
+
+#[test]
+fn manual_delivery_presents_the_branch_and_never_merges_to_main() {
+    // Empty delivery hook → manual presentation (DELIVERY); no merge-to-main command exists at all.
+    let s = seeded(cfg(), LifecyclePhase::Deliver, &[]);
+    let (_, cmds) = fold(
+        &s,
+        act(EventKind::GoalPhaseSet {
+            goal: gid(),
+            phase: LifecyclePhase::Deliver,
+        }),
+    );
+    assert!(emits_condition(&cmds, ConditionKind::Delivery));
+    // There is no "merge to main" command in the engine vocabulary — main is structurally untouched.
+}
+
+#[test]
+fn configured_delivery_with_opt_out_completes_directly() {
+    let config = OrchestrationConfig {
+        delivery: Hook::new("push and open a PR"),
+        involve_in_delivery: InvolveGate::Never,
+        ..cfg()
+    };
+    let s = seeded(config, LifecyclePhase::Deliver, &[]);
+    let (_, cmds) = fold(
+        &s,
+        act(EventKind::GoalPhaseSet {
+            goal: gid(),
+            phase: LifecyclePhase::Deliver,
+        }),
+    );
+    assert!(
+        emits_condition(&cmds, ConditionKind::GoalComplete),
+        "completes directly"
+    );
+}
+
+// ── §2 — configurable phases-as-data (default rail actions + a custom rail with no engine change) ─────
+
+#[test]
+fn investigate_launches_a_scout_from_phase_data() {
+    let s = seeded(cfg(), LifecyclePhase::Build, &[]);
+    let (_, cmds) = fold(
+        &s,
+        act(EventKind::GoalPhaseSet {
+            goal: gid(),
+            phase: LifecyclePhase::Investigate,
+        }),
+    );
+    assert!(emits_launch(&cmds, AgentRole::Scout));
+}
+
+#[test]
+fn the_plan_involve_gate_raises_plan_review_unless_opted_out() {
+    // Default involve_in_plan = Always → entering Plan raises PLAN_REVIEW.
+    let s = seeded(cfg(), LifecyclePhase::Build, &[]);
+    let (_, cmds) = fold(
+        &s,
+        act(EventKind::GoalPhaseSet {
+            goal: gid(),
+            phase: LifecyclePhase::Plan,
+        }),
+    );
+    assert!(emits_condition(&cmds, ConditionKind::PlanReview));
+
+    // Opt out → no PLAN_REVIEW pause.
+    let config = OrchestrationConfig {
+        involve_in_plan: InvolveGate::Never,
+        ..cfg()
+    };
+    let s2 = seeded(config, LifecyclePhase::Build, &[]);
+    let (_, cmds2) = fold(
+        &s2,
+        act(EventKind::GoalPhaseSet {
+            goal: gid(),
+            phase: LifecyclePhase::Plan,
+        }),
+    );
+    assert!(!emits_condition(&cmds2, ConditionKind::PlanReview));
+}
+
+#[test]
+fn a_custom_rail_is_driven_with_no_engine_change() {
+    // A rail that omits/reorders phases is driven purely by the phase descriptors: a goal created
+    // straight in Dispatch (skipping Investigate/Plan/Decompose) still dispatches generically.
+    let s = seeded(cfg(), LifecyclePhase::Build, &[]);
+    let (_, cmds) = fold(
+        &s,
+        act(EventKind::GoalPhaseSet {
+            goal: gid(),
+            phase: LifecyclePhase::Dispatch,
+        }),
+    );
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, EngineCommand::EvaluateReady { .. })));
+}
+
+// ── §4.3 — the answer down-channel closes a Question/Blocked ──────────────────────────────────────────
+
+#[test]
+fn an_answer_resumes_a_questioning_worker() {
+    let mut s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    // The bead is in Question.
+    s = fold(
+        &s,
+        act(EventKind::BeadStatusSet {
+            bead: bead("b1"),
+            status: DomainStatusKind::Question,
+        }),
+    )
+    .0;
+    let (_, cmds) = fold(
+        &s,
+        EngineEvent::Resume {
+            run: RunId::new("eng-1"),
+            on: EntityRef::Bead(bead("b1")),
+            text: "use postgres".into(),
+            now_ms: 0,
+        },
+    );
+    // Delivered + resolved + resumed (the loop closes).
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        EngineCommand::Domain(CommandKind::SendPrompt { text, .. }) if text.contains("use postgres")
+    )));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        EngineCommand::Domain(CommandKind::ResolveCondition { .. })
+    )));
+    assert!(emits_set_status(&cmds, DomainStatusKind::Building));
+}

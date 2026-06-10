@@ -25,16 +25,16 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 
-use orc_engine::{fold, EngineCommand, EngineEvent, FleetState};
+use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp};
 use orc_protocol::domain::{
-    AgentObservation, CommandKind, ConditionKind, EntityRef, EventKind, LivenessFact, ProjectId,
-    PromptAnswer, RunId, RunState,
+    AgentObservation, CommandKind, ConditionKind, EntityRef, EventKind, IdempotencyKey,
+    LivenessFact, ProjectId, PromptAnswer, RunId, RunState,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
     QueryResultKind, Seq, ServerMessage, Snapshot, Subscribe, Topic, WireError,
 };
-use orc_store::{AppendedEvent, Db, SYSTEM_PROJECT_ID};
+use orc_store::{AppendedEvent, Db, WorkTracking, SYSTEM_PROJECT_ID};
 
 use crate::auth::{bind_addr, AuthConfig};
 use crate::hub::Hub;
@@ -92,7 +92,8 @@ pub struct ServeConfig {
 
 struct Inner {
     db: Db,
-    fleet: FleetState,
+    /// The engine fold's state — fleet health + the orchestration brain (one state, one fold).
+    engine: EngineState,
     /// The run → tmux pane id registry.
     panes: HashMap<RunId, String>,
     hub: Hub,
@@ -147,7 +148,7 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
             },
         ));
     }
-    let fleet = FleetState::reconciled(runs);
+    let engine = EngineState::new(FleetState::reconciled(runs), Default::default());
 
     let state = Arc::new(AppState {
         auth: AuthConfig::new(config.token),
@@ -155,7 +156,7 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
         version: config.version,
         inner: Mutex::new(Inner {
             db: config.db,
-            fleet,
+            engine,
             panes,
             hub: Hub::new(),
             output_seq: HashMap::new(),
@@ -312,7 +313,7 @@ async fn run_query<H: AgentHost>(state: &Arc<AppState<H>>, kind: QueryKind) -> Q
     match kind {
         QueryKind::DaemonStatus => QueryResultKind::DaemonStatus {
             version: state.version.clone(),
-            agents: inner.fleet.len() as u32,
+            agents: inner.engine.len() as u32,
         },
         QueryKind::Projects => QueryResultKind::Projects {
             projects: inner.db.projects().unwrap_or_default(),
@@ -426,14 +427,14 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
                     inner.panes.insert(run_id.clone(), pane);
                     // Fold to track fleet health + detect an over-cap dispatch.
                     let (next, cmds) = fold(
-                        &inner.fleet,
+                        &inner.engine,
                         EngineEvent::AgentSpawned {
                             run: run_id.clone(),
                             role: *role,
                             harness: *harness,
                         },
                     );
-                    inner.fleet = next;
+                    inner.engine = next;
                     let over_cap = cmds
                         .iter()
                         .any(|c| matches!(c, EngineCommand::Capacity { .. }));
@@ -599,8 +600,22 @@ fn apply_engine<H: AgentHost>(
     project: &ProjectId,
     event: EngineEvent,
 ) {
-    let (next, commands) = fold(&inner.fleet, event);
-    inner.fleet = next;
+    apply_engine_at(host, inner, project, event, 0)
+}
+
+/// As [`apply_engine`], but threading the observation time (`now_ms`) the orchestration fold stamps its
+/// inputs with (clock-as-data). The orchestration loop is closed here: a fold-emitted `Domain` command
+/// is applied through the seam and its resulting activity events are fed **back** into the fold (so its
+/// read model stays current and follow-ons like wave dispatch fire).
+fn apply_engine_at<H: AgentHost>(
+    host: &H,
+    inner: &mut Inner,
+    project: &ProjectId,
+    event: EngineEvent,
+    now_ms: u64,
+) {
+    let (next, commands) = fold(&inner.engine, event);
+    inner.engine = next;
     for cmd in commands {
         match cmd {
             EngineCommand::Publish(event) => publish_domain(inner, project, event),
@@ -633,8 +648,78 @@ fn apply_engine<H: AgentHost>(
                     broadcast(inner, deltas);
                 }
             }
+            // ── Phase 3a: orchestration effects ───────────────────────────────────────────────────
+            EngineCommand::Domain(kind) => apply_domain(host, inner, project, kind, now_ms),
+            EngineCommand::EvaluateReady { project: p } => {
+                // Run the deployed `ready` query and feed the result back so the fold dispatches under
+                // the cap (the engine never re-implements the query).
+                if let Ok(ready) = inner.db.ready(&p) {
+                    let beads = ready.into_iter().map(|r| r.id).collect();
+                    apply_engine_at(
+                        host,
+                        inner,
+                        project,
+                        EngineEvent::Ready {
+                            project: p,
+                            beads,
+                            now_ms,
+                        },
+                        now_ms,
+                    );
+                }
+            }
+            EngineCommand::Git(op) => apply_git(inner, op),
         }
     }
+}
+
+/// Apply a fold-emitted Phase-2 [`CommandKind`] through the transactional command seam, broadcast its
+/// committed deltas, and feed each resulting activity event **back** into the fold so its read model
+/// advances (closing the orchestration loop). Live-path commands get a fresh idempotency key (each
+/// applies once; client re-delivery idempotency is the wire envelope's concern, not the fold's).
+fn apply_domain<H: AgentHost>(
+    host: &H,
+    inner: &mut Inner,
+    project: &ProjectId,
+    kind: CommandKind,
+    now_ms: u64,
+) {
+    let key = IdempotencyKey::new(format!("orc-{}", ulid::Ulid::new()));
+    let applied = match inner.db.apply_command(&key, &kind) {
+        Ok(applied) => applied,
+        Err(_) => return,
+    };
+    let events: Vec<(ProjectId, EventKind)> = applied
+        .deltas
+        .iter()
+        .map(|d| (project.clone(), d.event.clone()))
+        .collect();
+    broadcast(inner, applied.deltas);
+    for (p, ev) in events {
+        apply_engine_at(
+            host,
+            inner,
+            project,
+            EngineEvent::Activity {
+                project: p,
+                event: ev,
+                now_ms,
+            },
+            now_ms,
+        );
+    }
+}
+
+/// Execute a fold-emitted git-topology op against the deployed serialized primitives, feeding the
+/// outcome back to the fold (`Merge`/`Rebased`).
+///
+/// **Integration seam:** wiring this requires a per-project [`orc_store::GitTopology`] + the goal/bead
+/// branch + worktree paths. The deployed `Project`/`Goal`/`Bead` write model carries no repository path,
+/// so the api cannot yet construct a `GitTopology` (a Phase-2-model concern, not 3a policy). The fold's
+/// git **decision** logic (ff-merge → Done+wave / clean-divergence → rebase / true-conflict → resolver,
+/// and escalate-if-unsettled) is proven by table-driven tests that inject `Merge`/`Rebased` directly.
+fn apply_git(_inner: &mut Inner, _op: GitOp) {
+    // Pending the project-repo-path + worktree wiring described above.
 }
 
 /// Supervise one agent: stream its output and fold its liveness facts through the `HealthPolicy` until
@@ -662,7 +747,7 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
             .unwrap_or(LivenessFact::Heartbeat);
         let mut inner = state.inner.lock().await;
         let project = inner.db.run_project(&run_id).unwrap_or(system_project());
-        apply_engine(
+        apply_engine_at(
             &state.host,
             &mut inner,
             &project,
@@ -671,8 +756,9 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
                 fact,
                 now_ms,
             },
+            now_ms,
         );
-        if matches!(inner.fleet.run_state(&run_id), Some(RunState::Dead)) {
+        if matches!(inner.engine.run_state(&run_id), Some(RunState::Dead)) {
             break;
         }
     }

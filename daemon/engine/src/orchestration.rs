@@ -1,0 +1,1218 @@
+//! The **orchestration sub-fold** — the typed, pure policy that reifies the v1 markdown control plane:
+//! the configurable phase lifecycle, dispatch, the bounded review loop, gates + the non-bypassable
+//! safety net, the conflict-resolver, and delivery. It folds worker signals + Phase-2 activity events +
+//! review verdicts + git outcomes into Phase-2 commands the shell executes — **zero I/O**.
+//!
+//! It maintains a CQRS-lite **read model** (projects/goals/beads + open conditions) over the same
+//! ordered activity stream the store writes, so its view agrees with the authoritative columns by
+//! construction (the review-round counter is read authoritative-on-event, never recomputed here).
+//!
+//! Both supervision tiers (engineer↔captain, captain↔project) run from the **one** parametric protocol:
+//! a worker signal is keyed only by the entity it inhabits, and the tier is derived from that entity's
+//! kind — there is no per-tier code path (ADR-004).
+
+use std::collections::BTreeMap;
+
+use orc_protocol::domain::{
+    AgentRole, AutoResolveTrigger, BeadId, CommandKind, ConditionKind, DomainStatusKind, EntityRef,
+    EventKind, FoundKind, GoalId, LifecyclePhase, ProjectId, RunId, WorkerSignal,
+};
+
+use crate::config::OrchestrationConfig;
+use crate::fold::{EngineCommand, GitOp, MergeAttempt, ReviewVerdict};
+use crate::phase_action::PhaseAction;
+
+/// One project's orchestration state: its resolved config (posture/gates/NL-hooks) + the set of open
+/// conditions (a read model of the deployed condition table, folded from activity).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectOrch {
+    config: OrchestrationConfig,
+    /// Open conditions as `(kind, entity)` keys — the projection that lets the fold avoid re-emitting an
+    /// already-open condition (the same dedupe the store enforces; never a bespoke counter). A small
+    /// per-project list (neither key implements `Ord`, so not a set).
+    open: Vec<(ConditionKind, EntityRef)>,
+}
+
+/// One goal's orchestration state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GoalOrch {
+    project: ProjectId,
+    phase: LifecyclePhase,
+    /// The captain run inhabiting the goal (learned from its signals) — the recipient of the routed
+    /// delivery pipeline, when known.
+    run: Option<RunId>,
+    /// The goal-review round counter (the deployed model has no goal-review column, so the engine owns
+    /// it — distinct from the authoritative *bead* review column).
+    goal_review_round: u32,
+    /// True while delivery is awaiting a human go-ahead (Interactive/manual), before GOAL_COMPLETE.
+    delivery_pending: bool,
+    /// True once GOAL_COMPLETE has fired (so completion is emitted exactly once).
+    delivered: bool,
+}
+
+/// One bead's orchestration state — the read model the fold reasons over.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BeadOrch {
+    project: ProjectId,
+    goal: GoalId,
+    title: String,
+    status: DomainStatusKind,
+    /// The engineer run working it (learned from `BeadAssigned`); `None` until dispatched + assigned.
+    assignee: Option<RunId>,
+    merged: bool,
+    /// True from the moment the fold emits `Launch` until the bead is assigned — the in-flight guard
+    /// that prevents double-dispatch within a wave before `BeadAssigned` confirms.
+    dispatched: bool,
+    /// True while a conflict-resolver agent is settling this bead's merge (disambiguates a resolver's
+    /// signal from the engineer's, by sub-state rather than role).
+    resolving_conflict: bool,
+    /// True when review approved the bead but an Interactive merge gate is withholding the ff-merge,
+    /// awaiting an explicit `Approve`.
+    awaiting_merge_approval: bool,
+}
+
+/// The folded orchestration state — projects/goals/beads + per-project open-condition projections.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OrchestrationState {
+    projects: BTreeMap<ProjectId, ProjectOrch>,
+    goals: BTreeMap<GoalId, GoalOrch>,
+    beads: BTreeMap<BeadId, BeadOrch>,
+}
+
+impl OrchestrationState {
+    /// Seed/replace a project's resolved config (loaded by the shell from `{project}/.orc/config` >
+    /// local > global). NL hooks are opaque here — the fold only routes them. Done outside the fold
+    /// because the deployed `ProjectCreated` wire event carries only the posture, not the NL config.
+    pub fn configure(&mut self, project: ProjectId, config: OrchestrationConfig) {
+        match self.projects.get_mut(&project) {
+            Some(p) => p.config = config,
+            None => {
+                self.projects.insert(
+                    project,
+                    ProjectOrch {
+                        config,
+                        open: Vec::new(),
+                    },
+                );
+            }
+        }
+    }
+
+    /// The resolved config for a project (defaults if unseeded).
+    fn config(&self, project: &ProjectId) -> OrchestrationConfig {
+        self.projects
+            .get(project)
+            .map(|p| p.config.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether a condition of `kind` is open on `on` (the read-model dedupe — same as the store's guard).
+    fn is_open(&self, project: &ProjectId, kind: ConditionKind, on: &EntityRef) -> bool {
+        self.projects
+            .get(project)
+            .is_some_and(|p| p.open.iter().any(|(k, e)| *k == kind && e == on))
+    }
+
+    // ── Inspection helpers (for tests/assertions) ────────────────────────────────────────────────
+    /// A bead's domain status, if known.
+    pub fn bead_status(&self, bead: &BeadId) -> Option<DomainStatusKind> {
+        self.beads.get(bead).map(|b| b.status)
+    }
+    /// A goal's current lifecycle phase, if known.
+    pub fn goal_phase(&self, goal: &GoalId) -> Option<LifecyclePhase> {
+        self.goals.get(goal).map(|g| g.phase)
+    }
+    /// Whether a condition is open on an entity (for assertions).
+    pub fn condition_open(&self, project: &ProjectId, kind: ConditionKind, on: &EntityRef) -> bool {
+        self.is_open(project, kind, on)
+    }
+}
+
+// ── The single safety-net chokepoint ─────────────────────────────────────────────────────────────────
+
+/// What tripped the hard safety net. Every escalation path on earth converges here — there is no
+/// second escalation route, and **no posture suppresses it** (the function takes no posture).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SafetyTrigger {
+    /// A worker cannot proceed (surfaces `BLOCKED`).
+    Blocked { reason: String },
+    /// A worker needs an answer (surfaces `QUESTION`).
+    Question { text: String },
+    /// Review rounds exhausted (surfaces `ESCALATION`).
+    MaxRounds,
+    /// A conflict the resolver could not settle (surfaces `ESCALATION`).
+    ConflictUnsettled,
+    /// An out-of-scope discovery needing a human call (surfaces `ESCALATION`).
+    OutOfScope { detail: String },
+    /// A Dead (respawn-exhausted) worker (surfaces `ESCALATION`; never auto-torn-down).
+    Dead,
+    /// A budget-cap crossing from cost (3c), entering through the same chokepoint (surfaces `ESCALATION`).
+    Budget,
+}
+
+/// **The one escalation chokepoint.** Maps every safety trigger to its surfacing condition — always,
+/// regardless of autonomy posture (the parameter is absent by design). Exhaustive over [`SafetyTrigger`]
+/// (no catch-all): a new trigger must be mapped here, so nothing can escalate around the net.
+fn safety_net(project: &ProjectId, on: &EntityRef, trigger: SafetyTrigger) -> Vec<EngineCommand> {
+    let (kind, detail) = match trigger {
+        SafetyTrigger::Blocked { reason } => (ConditionKind::Blocked, Some(reason)),
+        SafetyTrigger::Question { text } => (ConditionKind::Question, Some(text)),
+        SafetyTrigger::MaxRounds => (
+            ConditionKind::Escalation,
+            Some("review rounds exhausted".to_owned()),
+        ),
+        SafetyTrigger::ConflictUnsettled => (
+            ConditionKind::Escalation,
+            Some("merge conflict could not be settled".to_owned()),
+        ),
+        SafetyTrigger::OutOfScope { detail } => (ConditionKind::Escalation, Some(detail)),
+        SafetyTrigger::Dead => (
+            ConditionKind::Escalation,
+            Some("worker exhausted its respawns (Dead)".to_owned()),
+        ),
+        SafetyTrigger::Budget => (
+            ConditionKind::Escalation,
+            Some("budget cap exceeded".to_owned()),
+        ),
+    };
+    vec![emit_condition(project, kind, on.clone(), detail)]
+}
+
+// ── Phase-2 command builders (the fold emits these; the shell executes via the seam) ──────────────────
+
+fn emit_condition(
+    project: &ProjectId,
+    kind: ConditionKind,
+    on: EntityRef,
+    detail: Option<String>,
+) -> EngineCommand {
+    EngineCommand::Domain(CommandKind::EmitCondition {
+        project: project.clone(),
+        kind,
+        on,
+        detail,
+    })
+}
+
+fn resolve_condition(
+    project: &ProjectId,
+    trigger: AutoResolveTrigger,
+    on: EntityRef,
+) -> EngineCommand {
+    EngineCommand::Domain(CommandKind::ResolveCondition {
+        project: project.clone(),
+        trigger,
+        on,
+    })
+}
+
+fn set_bead_status(project: &ProjectId, bead: &BeadId, status: DomainStatusKind) -> EngineCommand {
+    EngineCommand::Domain(CommandKind::SetBeadStatus {
+        project: project.clone(),
+        bead: bead.clone(),
+        status,
+    })
+}
+
+fn set_goal_phase(project: &ProjectId, goal: &GoalId, phase: LifecyclePhase) -> EngineCommand {
+    EngineCommand::Domain(CommandKind::SetGoalPhase {
+        project: project.clone(),
+        goal: goal.clone(),
+        phase,
+    })
+}
+
+fn create_bead(project: &ProjectId, goal: &GoalId, title: String) -> EngineCommand {
+    EngineCommand::Domain(CommandKind::CreateBead {
+        project: project.clone(),
+        goal: goal.clone(),
+        title,
+    })
+}
+
+fn launch(
+    harness: orc_protocol::domain::Harness,
+    role: AgentRole,
+    inhabits: EntityRef,
+    label: String,
+) -> EngineCommand {
+    EngineCommand::Domain(CommandKind::Launch {
+        harness,
+        role,
+        inhabits,
+        label,
+    })
+}
+
+fn send_prompt(run: &RunId, text: String) -> EngineCommand {
+    EngineCommand::Domain(CommandKind::SendPrompt {
+        run: run.clone(),
+        text,
+    })
+}
+
+// ── Read-model fold (Phase-2 activity → orchestration projection) ─────────────────────────────────────
+
+/// Fold one Phase-2 activity event into the orchestration read model, emitting the follow-on policy
+/// commands a state change implies (wave dispatch on a completed bead; the on-entry phase action when a
+/// goal advances). Exhaustive over [`EventKind`] (no catch-all).
+pub fn activity(
+    orch: &mut OrchestrationState,
+    project: ProjectId,
+    event: EventKind,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    match event {
+        EventKind::ProjectCreated {
+            project: p,
+            autonomy,
+            ..
+        } => {
+            // Seed the project with its posture; the richer NL config is layered via `configure`.
+            orch.projects.entry(p).or_insert_with(|| ProjectOrch {
+                config: OrchestrationConfig {
+                    posture: autonomy,
+                    ..OrchestrationConfig::default()
+                },
+                open: Vec::new(),
+            });
+            vec![]
+        }
+        EventKind::GoalCreated {
+            goal,
+            project: p,
+            phase,
+            ..
+        } => {
+            orch.goals.insert(
+                goal,
+                GoalOrch {
+                    project: p,
+                    phase,
+                    run: None,
+                    goal_review_round: 0,
+                    delivery_pending: false,
+                    delivered: false,
+                },
+            );
+            vec![]
+        }
+        EventKind::BeadCreated {
+            bead,
+            goal,
+            project: p,
+            title,
+        } => {
+            orch.beads.insert(
+                bead,
+                BeadOrch {
+                    project: p,
+                    goal,
+                    title,
+                    status: DomainStatusKind::Pending,
+                    assignee: None,
+                    merged: false,
+                    dispatched: false,
+                    resolving_conflict: false,
+                    awaiting_merge_approval: false,
+                },
+            );
+            vec![]
+        }
+        EventKind::GoalPhaseSet { goal, phase } => {
+            if let Some(g) = orch.goals.get_mut(&goal) {
+                g.phase = phase;
+            }
+            on_enter_phase(orch, goal, phase)
+        }
+        EventKind::BeadDependencyAdded { .. } => vec![],
+        EventKind::BeadAssigned { bead, run } => {
+            // Mutate the bead first, capturing what the brief needs; the mutable borrow must end before
+            // `config_for` (an immutable borrow of `orch`).
+            let info = {
+                let Some(b) = orch.beads.get_mut(&bead) else {
+                    return vec![];
+                };
+                b.assignee = run.clone();
+                match run {
+                    Some(r) => {
+                        // Dispatch confirmed: move to Building and deliver the composed brief (worktree
+                        // setup hook routed as the engineer's first action).
+                        b.dispatched = true;
+                        b.status = DomainStatusKind::Building;
+                        Some((
+                            r,
+                            b.project.clone(),
+                            b.goal.as_str().to_owned(),
+                            b.title.clone(),
+                        ))
+                    }
+                    None => {
+                        b.dispatched = false;
+                        None
+                    }
+                }
+            };
+            match info {
+                Some((r, project, goal_name, title)) => {
+                    let config = config_for(orch, &project);
+                    let brief = compose_brief(&title, &goal_name, &config);
+                    vec![
+                        send_prompt(&r, brief),
+                        set_bead_status(&project, &bead, DomainStatusKind::Building),
+                    ]
+                }
+                None => vec![],
+            }
+        }
+        EventKind::BeadStatusSet { bead, status } => {
+            if let Some(b) = orch.beads.get_mut(&bead) {
+                b.status = status;
+            }
+            if matches!(status, DomainStatusKind::Done) {
+                // A completed bead unblocks dependents (wave) and may complete its goal (review gate).
+                let mut cmds = vec![EngineCommand::EvaluateReady {
+                    project: project.clone(),
+                }];
+                cmds.extend(maybe_complete_goal(orch, &bead));
+                cmds
+            } else {
+                vec![]
+            }
+        }
+        EventKind::ConditionEmitted { kind, on, .. } => {
+            if let Some(p) = orch.projects.get_mut(&project) {
+                if !p.open.iter().any(|(k, e)| *k == kind && *e == on) {
+                    p.open.push((kind, on));
+                }
+            }
+            vec![]
+        }
+        EventKind::ConditionResolved { trigger, on } => {
+            if let Some(p) = orch.projects.get_mut(&project) {
+                // Resolve every open kind whose descriptor's auto-resolve trigger matches the key.
+                p.open
+                    .retain(|(k, e)| !(*e == on && k.descriptor().auto_resolve_on == trigger));
+            }
+            vec![]
+        }
+        // Agent-liveness/spawn/output events carry no orchestration read-model mutation (health is the
+        // fleet fold's; the run→entity binding + the mechanical QUESTION mapping are the shell's).
+        EventKind::DaemonReady { .. }
+        | EventKind::AgentSpawned { .. }
+        | EventKind::AgentOutput { .. }
+        | EventKind::AgentRunStateChanged { .. }
+        | EventKind::AgentAwaitingInput { .. }
+        | EventKind::AgentRespawned { .. }
+        | EventKind::AgentReaped { .. } => vec![],
+    }
+}
+
+/// The data-driven on-entry action for a phase (ADR-005: read the descriptor, never branch on the
+/// variant). Investigate/Review launch their ephemeral role; Dispatch asks the shell to evaluate
+/// `ready`; the Plan gate pauses + raises `PLAN_REVIEW`; the Review entry raises `GOAL_REVIEW`; the
+/// Deliver entry runs the delivery handler. All keyed by the descriptor's fields, not the variant.
+fn on_enter_phase(
+    orch: &mut OrchestrationState,
+    goal: GoalId,
+    phase: LifecyclePhase,
+) -> Vec<EngineCommand> {
+    let Some(g) = orch.goals.get(&goal) else {
+        return vec![];
+    };
+    let project = g.project.clone();
+    let action = PhaseAction::for_phase(phase);
+    let config = config_for(orch, &project);
+    let on = EntityRef::Goal(goal.clone());
+    let mut cmds = vec![];
+    if let Some(role) = action.launch_on_entry {
+        cmds.push(launch(
+            config.harness,
+            role,
+            on.clone(),
+            format!("{} for goal {}", role.label(), goal.as_str()),
+        ));
+    }
+    if action.dispatches_on_entry {
+        cmds.push(EngineCommand::EvaluateReady {
+            project: project.clone(),
+        });
+    }
+    match action.condition {
+        // Delivery is a rich handler (configured pipeline vs manual presentation + GOAL_COMPLETE).
+        Some(ConditionKind::Delivery) => cmds.extend(deliver(orch, &goal)),
+        // A per-goal involve-me gate (Plan): pause + raise the condition unless explicitly opted out.
+        Some(kind) if action.involve.is_some() => {
+            let pauses = match action.involve {
+                Some(crate::phase_action::InvolveMoment::Plan) => config.involve_in_plan.pauses(),
+                Some(crate::phase_action::InvolveMoment::Delivery) => {
+                    config.involve_in_delivery.pauses()
+                }
+                None => true,
+            };
+            if pauses && !orch.is_open(&project, kind, &on) {
+                cmds.push(emit_condition(&project, kind, on, None));
+            }
+        }
+        // A standing condition raised on entry (Review → GOAL_REVIEW).
+        Some(kind) if !orch.is_open(&project, kind, &on) => {
+            cmds.push(emit_condition(&project, kind, on, None));
+        }
+        Some(_) | None => {}
+    }
+    cmds
+}
+
+// ── WorkerSignal ingestion (the keystone) — both tiers from one definition ────────────────────────────
+
+/// Fold a worker's [`WorkerSignal`], keyed by the entity it inhabits. The tier (engineer↔captain vs
+/// captain↔project) is **derived from the entity kind** — one definition, no per-tier branch. Every
+/// variant has a defined effect (exhaustive, no catch-all).
+pub fn worker(
+    orch: &mut OrchestrationState,
+    run: RunId,
+    on: EntityRef,
+    signal: WorkerSignal,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    match on.clone() {
+        EntityRef::Bead(bead) => bead_signal(orch, run, bead, signal),
+        // A captain is a supervised worker of its project orchestrator, folded by the SAME machinery.
+        EntityRef::Goal(goal) => goal_signal(orch, run, goal, signal),
+        // Workspace/Project-level workers (e.g. the project orchestrator) only surface conditions.
+        EntityRef::Workspace(_) | EntityRef::Project(_) => other_signal(orch, on, signal),
+    }
+}
+
+/// An engineer's signal on its bead (the `EngineerUnderCaptain` tier).
+fn bead_signal(
+    orch: &mut OrchestrationState,
+    _run: RunId,
+    bead: BeadId,
+    signal: WorkerSignal,
+) -> Vec<EngineCommand> {
+    let Some(b) = orch.beads.get(&bead) else {
+        return vec![];
+    };
+    let project = b.project.clone();
+    let goal = b.goal.clone();
+    let resolving = b.resolving_conflict;
+    let config = config_for(orch, &project);
+    match signal {
+        // Active progress — recorded by liveness; no orchestration command.
+        WorkerSignal::Working => vec![],
+        // Done (or explicit review request): enter the always-on dev review.
+        WorkerSignal::NeedsReview | WorkerSignal::Completed => {
+            if resolving {
+                // The conflict-resolver settled the merge → retry the ff-merge (it was a true conflict).
+                if let Some(b) = orch.beads.get_mut(&bead) {
+                    b.resolving_conflict = false;
+                }
+                vec![EngineCommand::Git(GitOp::FfMerge {
+                    project,
+                    goal,
+                    bead,
+                })]
+            } else {
+                enter_dev_review(orch, &project, &bead, &config)
+            }
+        }
+        // A question the engineer cannot proceed without → QUESTION through the safety net.
+        WorkerSignal::Question { text } => {
+            let mut cmds = vec![set_bead_status(&project, &bead, DomainStatusKind::Question)];
+            if !orch.is_open(
+                &project,
+                ConditionKind::Question,
+                &EntityRef::Bead(bead.clone()),
+            ) {
+                cmds.extend(safety_net(
+                    &project,
+                    &EntityRef::Bead(bead.clone()),
+                    SafetyTrigger::Question { text },
+                ));
+            }
+            cmds
+        }
+        // Blocked → BLOCKED through the safety net (always surfaces, even under YOLO).
+        WorkerSignal::Blocked { reason } => {
+            if resolving {
+                // The conflict-resolver could not settle the merge → escalate (unsettled).
+                if let Some(b) = orch.beads.get_mut(&bead) {
+                    b.resolving_conflict = false;
+                }
+                return safety_net(
+                    &project,
+                    &EntityRef::Bead(bead.clone()),
+                    SafetyTrigger::ConflictUnsettled,
+                );
+            }
+            let mut cmds = vec![set_bead_status(&project, &bead, DomainStatusKind::Blocked)];
+            if !orch.is_open(
+                &project,
+                ConditionKind::Blocked,
+                &EntityRef::Bead(bead.clone()),
+            ) {
+                cmds.extend(safety_net(
+                    &project,
+                    &EntityRef::Bead(bead.clone()),
+                    SafetyTrigger::Blocked { reason },
+                ));
+            }
+            cmds
+        }
+        // A discovery: out-of-scope → a new bead + escalate; a plan issue → re-plan.
+        WorkerSignal::Found { kind, detail } => found(orch, &project, &goal, &bead, kind, detail),
+    }
+}
+
+/// A captain's signal on its goal (the `CaptainUnderProject` tier) — the same review/escalation
+/// machinery one level up.
+fn goal_signal(
+    orch: &mut OrchestrationState,
+    run: RunId,
+    goal: GoalId,
+    signal: WorkerSignal,
+) -> Vec<EngineCommand> {
+    let Some(g) = orch.goals.get_mut(&goal) else {
+        return vec![];
+    };
+    // Learn the captain's run from its signals (the recipient of the routed delivery pipeline).
+    g.run = Some(run);
+    let project = g.project.clone();
+    let on = EntityRef::Goal(goal.clone());
+    match signal {
+        WorkerSignal::Working => vec![],
+        // The goal reports done upward — the project orchestrator surfaces completion (FYI).
+        WorkerSignal::NeedsReview | WorkerSignal::Completed => {
+            if !orch.is_open(&project, ConditionKind::GoalComplete, &on) {
+                vec![emit_condition(
+                    &project,
+                    ConditionKind::GoalComplete,
+                    on,
+                    None,
+                )]
+            } else {
+                vec![]
+            }
+        }
+        WorkerSignal::Question { text } => {
+            if orch.is_open(&project, ConditionKind::Question, &on) {
+                vec![]
+            } else {
+                safety_net(&project, &on, SafetyTrigger::Question { text })
+            }
+        }
+        WorkerSignal::Blocked { reason } => {
+            if orch.is_open(&project, ConditionKind::Blocked, &on) {
+                vec![]
+            } else {
+                safety_net(&project, &on, SafetyTrigger::Blocked { reason })
+            }
+        }
+        WorkerSignal::Found { detail, .. } => {
+            // A goal-level plan issue invalidates the plan and re-enters Plan.
+            let mut cmds = vec![emit_condition(
+                &project,
+                ConditionKind::PlanInvalidated,
+                on.clone(),
+                Some(detail),
+            )];
+            cmds.push(set_goal_phase(&project, &goal, LifecyclePhase::Plan));
+            cmds
+        }
+    }
+}
+
+/// A workspace/project-level worker signal — surface a question/block/escalation; progress is a no-op.
+fn other_signal(
+    orch: &OrchestrationState,
+    on: EntityRef,
+    signal: WorkerSignal,
+) -> Vec<EngineCommand> {
+    let project = match &on {
+        EntityRef::Project(p) => p.clone(),
+        _ => return vec![],
+    };
+    match signal {
+        WorkerSignal::Working | WorkerSignal::NeedsReview | WorkerSignal::Completed => vec![],
+        WorkerSignal::Question { text }
+            if !orch.is_open(&project, ConditionKind::Question, &on) =>
+        {
+            safety_net(&project, &on, SafetyTrigger::Question { text })
+        }
+        WorkerSignal::Blocked { reason }
+            if !orch.is_open(&project, ConditionKind::Blocked, &on) =>
+        {
+            safety_net(&project, &on, SafetyTrigger::Blocked { reason })
+        }
+        WorkerSignal::Found { detail, .. } => {
+            safety_net(&project, &on, SafetyTrigger::OutOfScope { detail })
+        }
+        _ => vec![],
+    }
+}
+
+/// Out-of-scope → create a bead for the new work + escalate (the safety net); a plan issue →
+/// PLAN_INVALIDATED + re-enter Plan (the board re-engages, 3b).
+fn found(
+    orch: &OrchestrationState,
+    project: &ProjectId,
+    goal: &GoalId,
+    bead: &BeadId,
+    kind: FoundKind,
+    detail: String,
+) -> Vec<EngineCommand> {
+    match kind {
+        FoundKind::OutOfScope => {
+            let mut cmds = vec![create_bead(project, goal, detail.clone())];
+            cmds.extend(safety_net(
+                project,
+                &EntityRef::Bead(bead.clone()),
+                SafetyTrigger::OutOfScope { detail },
+            ));
+            cmds
+        }
+        FoundKind::PlanIssue => {
+            let on = EntityRef::Goal(goal.clone());
+            let mut cmds = vec![];
+            if !orch.is_open(project, ConditionKind::PlanInvalidated, &on) {
+                cmds.push(emit_condition(
+                    project,
+                    ConditionKind::PlanInvalidated,
+                    on,
+                    Some(detail),
+                ));
+            }
+            cmds.push(set_goal_phase(project, goal, LifecyclePhase::Plan));
+            cmds
+        }
+    }
+}
+
+/// Enter the always-on dev review: move the bead to Reviewing (the store increments the authoritative
+/// round) and launch an ephemeral reviewer carrying the routed `review_instructions`. The review gate
+/// (`ask_before_reviewing`, default auto) does not block the always-on dev review.
+fn enter_dev_review(
+    orch: &OrchestrationState,
+    project: &ProjectId,
+    bead: &BeadId,
+    config: &OrchestrationConfig,
+) -> Vec<EngineCommand> {
+    let _ = orch;
+    vec![
+        set_bead_status(project, bead, DomainStatusKind::Reviewing),
+        launch(
+            config.harness,
+            AgentRole::Reviewer,
+            EntityRef::Bead(bead.clone()),
+            review_brief(config),
+        ),
+    ]
+}
+
+// ── Review verdict (orchestrator-judged) — both tiers ─────────────────────────────────────────────────
+
+/// Fold a reviewer's verdict. The orchestrator (this fold) decides the mechanical outcome; the reviewer
+/// never gates the merge. A bead verdict uses the **authoritative** round; a goal verdict uses the
+/// engine-tracked goal round.
+pub fn reviewed(
+    orch: &mut OrchestrationState,
+    on: EntityRef,
+    verdict: ReviewVerdict,
+    round: u32,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    match on {
+        EntityRef::Bead(bead) => dev_reviewed(orch, bead, verdict, round),
+        EntityRef::Goal(goal) => goal_reviewed(orch, goal, verdict),
+        EntityRef::Workspace(_) | EntityRef::Project(_) => vec![],
+    }
+}
+
+/// A dev-review verdict for a bead. Approve → (merge-gated) ff-merge; ChangesRequested → feedback +
+/// reset to Building, until the authoritative round hits the cap → escalate exactly once.
+fn dev_reviewed(
+    orch: &mut OrchestrationState,
+    bead: BeadId,
+    verdict: ReviewVerdict,
+    round: u32,
+) -> Vec<EngineCommand> {
+    let Some(b) = orch.beads.get(&bead) else {
+        return vec![];
+    };
+    let project = b.project.clone();
+    let goal = b.goal.clone();
+    let config = config_for(orch, &project);
+    match verdict {
+        ReviewVerdict::Approved => {
+            // The merge gate consults the posture: YOLO/auto ff-merges; Interactive/ask withholds until
+            // an explicit Approve releases it.
+            if config.gate_pauses(config.gates.merge) {
+                if let Some(b) = orch.beads.get_mut(&bead) {
+                    b.awaiting_merge_approval = true;
+                }
+                vec![] // withheld; surfaced via the bead's approved-pending-merge read-model state
+            } else {
+                vec![EngineCommand::Git(GitOp::FfMerge {
+                    project,
+                    goal,
+                    bead,
+                })]
+            }
+        }
+        ReviewVerdict::ChangesRequested { feedback } => {
+            if round >= config.max_review_rounds {
+                // Bounded: rounds exhausted → escalate exactly once (the single transition guarantees it).
+                safety_net(
+                    &project,
+                    &EntityRef::Bead(bead.clone()),
+                    SafetyTrigger::MaxRounds,
+                )
+            } else {
+                // Deliver the feedback down-channel and reset the worker so the loop CLOSES.
+                let mut cmds = vec![];
+                if let Some(run) = orch.beads.get(&bead).and_then(|b| b.assignee.clone()) {
+                    cmds.push(send_prompt(&run, feedback_brief(&feedback)));
+                }
+                cmds.push(set_bead_status(&project, &bead, DomainStatusKind::Building));
+                cmds
+            }
+        }
+    }
+}
+
+/// A goal-review verdict. Pass → advance to Deliver; fail → corrective beads + back to Dispatch, until
+/// the engine-tracked goal round hits the cap → escalate.
+fn goal_reviewed(
+    orch: &mut OrchestrationState,
+    goal: GoalId,
+    verdict: ReviewVerdict,
+) -> Vec<EngineCommand> {
+    let Some(g) = orch.goals.get(&goal) else {
+        return vec![];
+    };
+    let project = g.project.clone();
+    let config = config_for(orch, &project);
+    match verdict {
+        ReviewVerdict::Approved => {
+            // Goal review passed — advance to delivery (delivery never precedes a goal-review pass).
+            vec![set_goal_phase(&project, &goal, LifecyclePhase::Deliver)]
+        }
+        ReviewVerdict::ChangesRequested { feedback } => {
+            let round = orch
+                .goals
+                .get(&goal)
+                .map(|g| g.goal_review_round)
+                .unwrap_or(0)
+                + 1;
+            if let Some(g) = orch.goals.get_mut(&goal) {
+                g.goal_review_round = round;
+            }
+            if round >= config.max_goal_rounds {
+                safety_net(
+                    &project,
+                    &EntityRef::Goal(goal.clone()),
+                    SafetyTrigger::MaxRounds,
+                )
+            } else {
+                // Corrective beads embed the feedback; re-dispatch, then re-review.
+                vec![
+                    create_bead(&project, &goal, corrective_title(&feedback)),
+                    set_goal_phase(&project, &goal, LifecyclePhase::Dispatch),
+                ]
+            }
+        }
+    }
+}
+
+// ── Dispatch (ready beads under the cap) + wave ───────────────────────────────────────────────────────
+
+/// Dispatch the deployed `ready` set under the worker cap: launch an engineer per slot (the shell binds
+/// the run + assigns the bead, feeding `BeadAssigned` back to confirm + trigger the brief); beads beyond
+/// the cap surface `CAPACITY` and stay queued.
+pub fn ready(
+    orch: &mut OrchestrationState,
+    fleet: &crate::fold::FleetState,
+    project: ProjectId,
+    beads: Vec<BeadId>,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    let config = config_for(orch, &project);
+    let cap = fleet.policy().max_workers as usize;
+    let in_flight = orch
+        .beads
+        .values()
+        .filter(|b| b.dispatched && b.assignee.is_none())
+        .count();
+    let mut slots = cap.saturating_sub(fleet.live_count() + in_flight);
+    let mut cmds = vec![];
+    let mut over_cap = false;
+    for bead in beads {
+        // Skip anything already dispatched/assigned (idempotent re-evaluation).
+        let already = orch
+            .beads
+            .get(&bead)
+            .is_some_and(|b| b.dispatched || b.assignee.is_some());
+        if already {
+            continue;
+        }
+        if slots == 0 {
+            over_cap = true;
+            break;
+        }
+        if let Some(b) = orch.beads.get_mut(&bead) {
+            b.dispatched = true;
+            let inhabits = EntityRef::Bead(bead.clone());
+            cmds.push(launch(
+                config.harness,
+                AgentRole::Engineer,
+                inhabits,
+                format!("engineer for bead {}", bead.as_str()),
+            ));
+            slots -= 1;
+        }
+    }
+    if over_cap {
+        // Capacity is informational (FYI) — the remaining ready beads stay queued for the next wave.
+        cmds.push(emit_condition(
+            &project,
+            ConditionKind::Capacity,
+            EntityRef::Project(project.clone()),
+            None,
+        ));
+    }
+    cmds
+}
+
+// ── Git outcomes (conflict-resolver + rebase) ─────────────────────────────────────────────────────────
+
+/// The fold-facing outcome of an approved bead's ff-merge: Merged → mark Done (wave + goal-gate follow);
+/// a clean divergence → rebase; a true conflict → spawn the resolver agent.
+pub fn merge_outcome(
+    orch: &mut OrchestrationState,
+    bead: BeadId,
+    outcome: MergeAttempt,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    let Some(b) = orch.beads.get(&bead) else {
+        return vec![];
+    };
+    let project = b.project.clone();
+    let goal = b.goal.clone();
+    let config = config_for(orch, &project);
+    match outcome {
+        MergeAttempt::Merged => {
+            if let Some(b) = orch.beads.get_mut(&bead) {
+                b.merged = true;
+            }
+            // The store already recorded merged_sha; mark Done (its activity drives the wave + goal gate).
+            vec![set_bead_status(&project, &bead, DomainStatusKind::Done)]
+        }
+        MergeAttempt::Diverged { conflict: false } => {
+            // A clean divergence — the engine's decision is to rebase, then retry the ff-merge.
+            vec![EngineCommand::Git(GitOp::Rebase {
+                project,
+                goal,
+                bead,
+            })]
+        }
+        MergeAttempt::Diverged { conflict: true } => {
+            // A true conflict — spawn the conflict-resolver agent (never a silent human git handoff).
+            if let Some(b) = orch.beads.get_mut(&bead) {
+                b.resolving_conflict = true;
+            }
+            vec![launch(
+                config.harness,
+                AgentRole::ConflictResolver,
+                EntityRef::Bead(bead.clone()),
+                format!("conflict-resolver for bead {}", bead.as_str()),
+            )]
+        }
+    }
+}
+
+/// The outcome of a rebase the shell performed: clean → retry the ff-merge; a conflict surfaced by the
+/// rebase → spawn the resolver agent.
+pub fn rebased(
+    orch: &mut OrchestrationState,
+    bead: BeadId,
+    ok: bool,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    let Some(b) = orch.beads.get(&bead) else {
+        return vec![];
+    };
+    let project = b.project.clone();
+    let goal = b.goal.clone();
+    let config = config_for(orch, &project);
+    if ok {
+        vec![EngineCommand::Git(GitOp::FfMerge {
+            project,
+            goal,
+            bead,
+        })]
+    } else {
+        if let Some(b) = orch.beads.get_mut(&bead) {
+            b.resolving_conflict = true;
+        }
+        vec![launch(
+            config.harness,
+            AgentRole::ConflictResolver,
+            EntityRef::Bead(bead.clone()),
+            format!("conflict-resolver for bead {}", bead.as_str()),
+        )]
+    }
+}
+
+// ── Safety-net entrypoints (Dead, budget) ─────────────────────────────────────────────────────────────
+
+/// A Dead (respawn-exhausted) worker → escalate through the chokepoint; the worktree is **never**
+/// auto-torn-down (the fold emits no Reap/teardown for a Dead agent).
+pub fn agent_dead(
+    orch: &OrchestrationState,
+    _run: RunId,
+    on: EntityRef,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    let project = project_of(orch, &on);
+    safety_net(&project, &on, SafetyTrigger::Dead)
+}
+
+/// A budget-cap crossing (3c) → escalate through the **same** chokepoint as every other escalation.
+pub fn budget_exceeded(
+    _orch: &OrchestrationState,
+    project: ProjectId,
+    on: EntityRef,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    safety_net(&project, &on, SafetyTrigger::Budget)
+}
+
+// ── Down-channel resume + gate approval (loop-closing) ────────────────────────────────────────────────
+
+/// `ProvideAnswer`: deliver an answer/unblock to the worker, resolve its open QUESTION/BLOCKED, and
+/// resume it to Building so the loop **closes** (the v1 unanswered/stuck antidote).
+pub fn resume(
+    orch: &mut OrchestrationState,
+    run: RunId,
+    on: EntityRef,
+    text: String,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    let project = project_of(orch, &on);
+    let trigger = match status_of(orch, &on) {
+        Some(DomainStatusKind::Blocked) => AutoResolveTrigger::BlockerCleared,
+        _ => AutoResolveTrigger::AnswerProvided,
+    };
+    let mut cmds = vec![
+        send_prompt(&run, text),
+        resolve_condition(&project, trigger, on.clone()),
+    ];
+    if let EntityRef::Bead(bead) = &on {
+        cmds.push(set_bead_status(&project, bead, DomainStatusKind::Building));
+    }
+    cmds
+}
+
+/// An explicit human approval of a withheld gate: a bead's merge gate → ff-merge; a goal's delivery
+/// go-ahead → execute the delivery pipeline + GOAL_COMPLETE.
+pub fn approve(orch: &mut OrchestrationState, on: EntityRef, _now_ms: u64) -> Vec<EngineCommand> {
+    match on {
+        EntityRef::Bead(bead) => {
+            if let Some(b) = orch.beads.get_mut(&bead) {
+                if b.awaiting_merge_approval {
+                    b.awaiting_merge_approval = false;
+                    let project = b.project.clone();
+                    let goal = b.goal.clone();
+                    return vec![EngineCommand::Git(GitOp::FfMerge {
+                        project,
+                        goal,
+                        bead,
+                    })];
+                }
+            }
+            vec![]
+        }
+        EntityRef::Goal(goal) => {
+            if orch.goals.get(&goal).is_some_and(|g| g.delivery_pending) {
+                execute_delivery(orch, &goal)
+            } else {
+                vec![]
+            }
+        }
+        EntityRef::Workspace(_) | EntityRef::Project(_) => vec![],
+    }
+}
+
+// ── Goal completion + delivery ────────────────────────────────────────────────────────────────────────
+
+/// When a bead reaches Done, check whether its goal is fully done; if so, run the goal-review gate
+/// (opt-in) before delivery, or skip straight to Deliver. Emits only `SetGoalPhase`; the phase-entry
+/// fold then performs that phase's data-driven action (Review → launch reviewer + GOAL_REVIEW; Deliver
+/// → the delivery handler).
+fn maybe_complete_goal(orch: &mut OrchestrationState, bead: &BeadId) -> Vec<EngineCommand> {
+    let Some(b) = orch.beads.get(bead) else {
+        return vec![];
+    };
+    let goal = b.goal.clone();
+    let project = b.project.clone();
+    let all_done = orch
+        .beads
+        .values()
+        .filter(|x| x.goal == goal)
+        .all(|x| x.status == DomainStatusKind::Done);
+    if !all_done {
+        return vec![];
+    }
+    let Some(g) = orch.goals.get(&goal) else {
+        return vec![];
+    };
+    if g.delivered || matches!(g.phase, LifecyclePhase::Review | LifecyclePhase::Deliver) {
+        return vec![]; // already gating/delivering — don't re-trigger
+    }
+    let config = config_for(orch, &project);
+    // Goal review gates delivery: configured → Review; else skip straight to Deliver.
+    let next = if config.goal_review.is_set() {
+        LifecyclePhase::Review
+    } else {
+        LifecyclePhase::Deliver
+    };
+    vec![set_goal_phase(&project, &goal, next)]
+}
+
+/// The Deliver phase's on-entry handler (invoked from the generic phase-entry path when the descriptor's
+/// condition is `Delivery`). A configured pipeline runs directly (routed to the captain, never parsed);
+/// an empty setting presents the goal branch (DELIVERY). **Never merges to main** (no such command
+/// exists). Auto-completes only when configured *and* delivery involvement is opted out; otherwise it
+/// awaits a human go-ahead (`Approve`). A completed delivery emits GOAL_COMPLETE.
+fn deliver(orch: &mut OrchestrationState, goal: &GoalId) -> Vec<EngineCommand> {
+    let Some(g) = orch.goals.get(goal) else {
+        return vec![];
+    };
+    if g.delivered || g.delivery_pending {
+        return vec![];
+    }
+    let project = g.project.clone();
+    let config = config_for(orch, &project);
+    let on = EntityRef::Goal(goal.clone());
+    let auto = config.delivery.is_set() && !config.involve_in_delivery.pauses();
+    if auto {
+        // Configured + opted out → execute now (route the pipeline to the captain) + complete.
+        execute_delivery(orch, goal)
+    } else {
+        // Present for the user's go-ahead: configured/Interactive or manual presentation both surface a
+        // DELIVERY condition (main untouched), then await `Approve`.
+        if let Some(g) = orch.goals.get_mut(goal) {
+            g.delivery_pending = true;
+        }
+        if orch.is_open(&project, ConditionKind::Delivery, &on) {
+            vec![]
+        } else {
+            vec![emit_condition(&project, ConditionKind::Delivery, on, None)]
+        }
+    }
+}
+
+/// Execute delivery: route the configured pipeline to the captain (verbatim — never parsed), then emit
+/// GOAL_COMPLETE (FYI), distinct from the DELIVERY go-ahead. Sets the goal delivered (one completion).
+fn execute_delivery(orch: &mut OrchestrationState, goal: &GoalId) -> Vec<EngineCommand> {
+    let Some(g) = orch.goals.get(goal) else {
+        return vec![];
+    };
+    if g.delivered {
+        return vec![];
+    }
+    let project = g.project.clone();
+    let run = g.run.clone();
+    let config = config_for(orch, &project);
+    let on = EntityRef::Goal(goal.clone());
+    let mut cmds = vec![];
+    if config.delivery.is_set() {
+        if let Some(run) = run {
+            // Route the delivery pipeline to the captain to execute directly (never to main).
+            cmds.push(send_prompt(&run, delivery_brief(config.delivery.text())));
+        }
+    }
+    if !orch.is_open(&project, ConditionKind::GoalComplete, &on) {
+        cmds.push(emit_condition(
+            &project,
+            ConditionKind::GoalComplete,
+            on,
+            None,
+        ));
+    }
+    if let Some(g) = orch.goals.get_mut(goal) {
+        g.delivered = true;
+        g.delivery_pending = false;
+    }
+    cmds
+}
+
+// ── Helpers ───────────────────────────────────────────────────────────────────────────────────────────
+
+fn config_for(orch: &OrchestrationState, project: &ProjectId) -> OrchestrationConfig {
+    orch.config(project)
+}
+
+fn status_of(orch: &OrchestrationState, on: &EntityRef) -> Option<DomainStatusKind> {
+    match on {
+        EntityRef::Bead(b) => orch.beads.get(b).map(|x| x.status),
+        _ => None,
+    }
+}
+
+fn project_of(orch: &OrchestrationState, on: &EntityRef) -> ProjectId {
+    match on {
+        EntityRef::Project(p) => p.clone(),
+        EntityRef::Goal(g) => orch
+            .goals
+            .get(g)
+            .map(|x| x.project.clone())
+            .unwrap_or_else(|| ProjectId::new("system")),
+        EntityRef::Bead(b) => orch
+            .beads
+            .get(b)
+            .map(|x| x.project.clone())
+            .unwrap_or_else(|| ProjectId::new("system")),
+        EntityRef::Workspace(_) => ProjectId::new("system"),
+    }
+}
+
+/// Compose the assignment brief from the bead's fields + the routed NL hooks (worktree-setup first,
+/// then the assignment addendum). Routed verbatim — the engine never parses the hook text.
+fn compose_brief(title: &str, goal: &str, config: &OrchestrationConfig) -> String {
+    let mut out = String::new();
+    if config.worktree_setup.is_set() {
+        out.push_str("## Worktree setup (do this first)\n");
+        out.push_str(config.worktree_setup.text());
+        out.push_str("\n\n");
+    }
+    out.push_str(&format!("## Assignment\nGoal: {goal}\nBead: {title}\n"));
+    if config.assignment_brief.is_set() {
+        out.push_str("\n## Project guidance\n");
+        out.push_str(config.assignment_brief.text());
+        out.push('\n');
+    }
+    out
+}
+
+/// The reviewer's brief — the routed `review_instructions` (empty = the built-in reviewer persona).
+fn review_brief(config: &OrchestrationConfig) -> String {
+    if config.dev_review.is_set() {
+        format!("## Review instructions\n{}", config.dev_review.text())
+    } else {
+        "Review the diff for correctness, tests, conventions, edge cases, and scope.".to_owned()
+    }
+}
+
+fn feedback_brief(feedback: &str) -> String {
+    format!("## Review feedback — address each item, then re-signal for review\n{feedback}")
+}
+
+fn delivery_brief(pipeline: &str) -> String {
+    format!("## Delivery — execute this pipeline directly (do NOT merge to main)\n{pipeline}")
+}
+
+fn corrective_title(feedback: &str) -> String {
+    format!("Goal-review corrective work: {feedback}")
+}

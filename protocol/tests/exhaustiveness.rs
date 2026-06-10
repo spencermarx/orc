@@ -54,7 +54,9 @@ fn tagged_unions_never_default_on_unknown_tags() {
     assert!(serde_json::from_str::<ConditionKind>("\"Nope\"").is_err());
     assert!(serde_json::from_str::<LifecyclePhase>("\"Yesterday\"").is_err());
     assert!(serde_json::from_str::<AgentRole>("\"Wizard\"").is_err());
-    assert!(serde_json::from_str::<orc_protocol::domain::WorkerSignal>(r#"{"signal":"Nope"}"#).is_err());
+    assert!(
+        serde_json::from_str::<orc_protocol::domain::WorkerSignal>(r#"{"signal":"Nope"}"#).is_err()
+    );
 }
 
 fn sample_status(kind: DomainStatusKind) -> DomainStatus {

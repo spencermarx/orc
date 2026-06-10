@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use std::io::Write;
 use std::time::Duration;
 
-use orc_engine::{fold, EngineCommand, EngineEvent, FleetState, HealthPolicy};
+use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, HealthPolicy};
 use orc_protocol::domain::{
     AgentRole, AwaitingKind, EventKind, Harness, LivenessFact, PromptAnswer, RunId, RunState,
 };
@@ -156,7 +156,7 @@ fn hung_agent_is_detected_and_escalated_dead() {
         live("r-hung", LivenessFact::Heartbeat, 4_000), // exhausted → Dead
     ];
     let (state, cmds) =
-        orc_harness::apply_all(fold, FleetState::with_policy(fast_policy()), events);
+        orc_harness::apply_all(fold, EngineState::with_policy(fast_policy()), events);
     assert_eq!(state.run_state(&RunId::new("r-hung")), Some(RunState::Dead));
     assert!(cmds
         .iter()
@@ -191,7 +191,7 @@ fn zombie_crash_is_detected_and_escalated() {
         live("r-zombie", LivenessFact::PaneDead { status: 1 }, 20), // exhausted → Dead
     ];
     let (state, cmds) =
-        orc_harness::apply_all(fold, FleetState::with_policy(fast_policy()), events);
+        orc_harness::apply_all(fold, EngineState::with_policy(fast_policy()), events);
     assert_eq!(
         state.run_state(&RunId::new("r-zombie")),
         Some(RunState::Dead)
@@ -237,7 +237,7 @@ fn transient_stall_recovers_without_a_false_kill() {
         live("r-stall", LivenessFact::OutputDelta, 1_100), // recovered → Working
     ];
     let (state, _cmds) =
-        orc_harness::apply_all(fold, FleetState::with_policy(fast_policy()), events);
+        orc_harness::apply_all(fold, EngineState::with_policy(fast_policy()), events);
     assert_eq!(
         state.run_state(&RunId::new("r-stall")),
         Some(RunState::Working)
@@ -305,7 +305,7 @@ fn unanswered_prompt_is_surfaced_and_answerable() {
     // unanswered leak.
     let events = vec![spawn("r-unanswered"), live("r-unanswered", fact, 10)];
     let (state, cmds) =
-        orc_harness::apply_all(fold, FleetState::with_policy(fast_policy()), events);
+        orc_harness::apply_all(fold, EngineState::with_policy(fast_policy()), events);
     assert_eq!(
         state.run_state(&RunId::new("r-unanswered")),
         Some(RunState::Awaiting)

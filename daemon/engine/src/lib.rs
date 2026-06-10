@@ -6,6 +6,15 @@
 //!
 //! Filled out across Phases 2–3; Phase 0 §5 provides the table-driven pure-fold test scaffold.
 
+pub mod config;
 pub mod fold;
+pub mod orchestration;
+pub mod phase_action;
 
-pub use fold::{fold, EngineCommand, EngineEvent, FleetState, HealthPolicy};
+pub use config::{ApprovalGates, Gate, Hook, InvolveGate, OrchestrationConfig};
+pub use fold::{
+    fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp, HealthPolicy, MergeAttempt,
+    ReviewVerdict,
+};
+pub use orchestration::OrchestrationState;
+pub use phase_action::{InvolveMoment, PhaseAction};

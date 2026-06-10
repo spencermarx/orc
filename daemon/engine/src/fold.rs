@@ -1,17 +1,24 @@
-//! The engine **pure fold** `(state, event) → (state', commands)` with **zero I/O**, now carrying the
-//! **`HealthPolicy`** (ADR-006).
+//! The engine **pure fold** `(state, event) → (state', commands)` with **zero I/O**.
 //!
-//! The supervisor feeds in raw [`LivenessFact`]s (it never names a domain-health state). The engine
-//! folds those facts + per-project timeouts + an injected clock (passed as `now_ms` data, so the fold
-//! stays pure) into [`RunState`] transitions and the self-healing effects: a silent agent goes
-//! Working/Idle → **Stalled** (stall timeout) → **respawn-in-worktree** (restart timeout) → **Dead**
-//! (bounded respawns exhausted; escalated, never auto-torn-down). Dispatching beyond the worker cap
-//! yields a **Capacity** throttle, not a failure. The Phase-0 `RunStateObserved` input is **gone** —
-//! the supervisor cannot pass a domain `RunState`; `RunState` is the engine's *output* only.
+//! Phase 1 made this a fleet-**health** fold ([`FleetState`] + [`HealthPolicy`], ADR-006): the
+//! supervisor feeds raw [`LivenessFact`]s (it never names a domain-health state) and the engine folds
+//! them + per-project timeouts + an injected clock (`now_ms` data) into [`RunState`] transitions and
+//! self-healing effects (Working/Idle → Stalled → respawn → Dead). **Phase 3a extends the same fold**
+//! into the orchestration **brain**: [`EngineState`] now carries the [`OrchestrationState`] beside the
+//! fleet, and the one [`fold`] ingests — over a single ordered event stream, no split-brain — worker
+//! signals, the Phase-2 entity/activity events, review verdicts, git outcomes, and a budget fact, and
+//! emits the deployed Phase-2 commands ([`EngineCommand::Domain`]) + git-topology ops
+//! ([`EngineCommand::Git`]) the imperative shell executes. The engine stays pure; all effects run at
+//! the edges.
 
 use std::collections::BTreeMap;
 
-use orc_protocol::domain::{AgentRole, EventKind, Harness, LivenessFact, RunId, RunState};
+use orc_protocol::domain::{
+    AgentRole, BeadId, CommandKind, EntityRef, EventKind, GoalId, Harness, LivenessFact, ProjectId,
+    RunId, RunState, WorkerSignal,
+};
+
+use crate::orchestration::{self, OrchestrationState};
 
 /// Per-project health timeouts + caps. Defaults from the design spec (§28/§21): stall 15m, restart
 /// 30m, worker cap 3; bounded respawns before escalation.
@@ -47,7 +54,7 @@ struct AgentHealth {
     respawns: u32,
 }
 
-/// The folded fleet state: each known run's health, plus the active [`HealthPolicy`].
+/// The folded fleet **health** state: each known run's health, plus the active [`HealthPolicy`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FleetState {
     agents: BTreeMap<RunId, AgentHealth>,
@@ -86,7 +93,7 @@ impl FleetState {
     }
 
     /// The number of agents that are not terminal (alive workers), for the capacity check.
-    fn live_count(&self) -> usize {
+    pub fn live_count(&self) -> usize {
         self.agents
             .values()
             .filter(|h| h.run_state != RunState::Dead)
@@ -111,8 +118,92 @@ impl FleetState {
     }
 }
 
-/// A typed input to the fold. The only supervisor input is a [`LivenessFact`] (with the run it
-/// concerns and the observation time) — there is **no** input carrying a domain `RunState`.
+/// The full engine state: the fleet **health** fold beside the **orchestration** fold. One state, one
+/// [`fold`], one ordered event stream — so liveness, worker signals, and entity events interleave
+/// deterministically (no split-brain ordering between health and orchestration).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EngineState {
+    pub fleet: FleetState,
+    pub orch: OrchestrationState,
+}
+
+impl EngineState {
+    /// An engine state with a specific health policy (for tests under virtualized time).
+    pub fn with_policy(policy: HealthPolicy) -> Self {
+        Self {
+            fleet: FleetState::with_policy(policy),
+            orch: OrchestrationState::default(),
+        }
+    }
+
+    /// An engine state with a specific health policy + seeded orchestration state.
+    pub fn new(fleet: FleetState, orch: OrchestrationState) -> Self {
+        Self { fleet, orch }
+    }
+
+    // ── Health accessors (delegate to the fleet fold) ────────────────────────────────────────────
+    pub fn run_state(&self, run: &RunId) -> Option<RunState> {
+        self.fleet.run_state(run)
+    }
+    pub fn respawns(&self, run: &RunId) -> Option<u32> {
+        self.fleet.respawns(run)
+    }
+    pub fn policy(&self) -> HealthPolicy {
+        self.fleet.policy()
+    }
+    pub fn len(&self) -> usize {
+        self.fleet.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.fleet.is_empty()
+    }
+}
+
+/// A summarized git fast-forward-merge attempt — the **fold-facing** outcome of the shell's
+/// `reconcilable_ff_merge` (the engine names beads, not branches; the shell resolves branch/worktree).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeAttempt {
+    /// The goal branch fast-forwarded to the bead — or the bead was already contained. Done.
+    Merged,
+    /// Not a fast-forward (diverged). `conflict` distinguishes a true content conflict (→ resolver
+    /// agent) from a clean divergence (→ rebase then ff-merge) — the engine's decision.
+    Diverged { conflict: bool },
+}
+
+/// A reviewer's structured verdict — the reviewer **reports**, the orchestrator (this fold) **decides**
+/// the mechanical outcome (ff-merge / feedback / escalation). Engine-internal: the reviewer's
+/// findings are sourced by the supervisor, and only the folded consequences are recorded on the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    /// The work passes review.
+    Approved,
+    /// Changes are requested; the feedback is delivered down-channel to the worker.
+    ChangesRequested { feedback: String },
+}
+
+/// A git-topology op the shell executes against real git (the engine names beads/goals; the shell
+/// resolves branches + worktrees and runs the deployed serialized primitives).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitOp {
+    /// Fast-forward-merge an approved bead's branch into its goal branch (`reconcilable_ff_merge`).
+    FfMerge {
+        project: ProjectId,
+        goal: GoalId,
+        bead: BeadId,
+    },
+    /// Rebase a diverged (but conflict-free) bead branch onto its goal branch, then the engine retries
+    /// the ff-merge.
+    Rebase {
+        project: ProjectId,
+        goal: GoalId,
+        bead: BeadId,
+    },
+}
+
+/// A typed input to the fold. The only **health** inputs are [`Self::AgentSpawned`]/[`Self::Liveness`]/
+/// [`Self::HaltRequested`] (no input carries a domain `RunState`). The **orchestration** inputs ingest
+/// worker signals, Phase-2 activity events, review verdicts, git outcomes, the ready set, and a budget
+/// fact — all stamped with `now_ms` data so the fold stays pure.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineEvent {
     /// An agent run was launched.
@@ -121,8 +212,7 @@ pub enum EngineEvent {
         role: AgentRole,
         harness: Harness,
     },
-    /// A raw liveness fact from the supervisor, stamped with the observation time (the injected clock
-    /// passed as data so the fold stays pure).
+    /// A raw liveness fact from the supervisor, stamped with the observation time.
     Liveness {
         run: RunId,
         fact: LivenessFact,
@@ -130,9 +220,80 @@ pub enum EngineEvent {
     },
     /// A user `Halt` request (the user verb in the `Halt → Reap → AgentReaped` triple).
     HaltRequested { run: RunId },
+
+    // ── Phase 3a: orchestration inputs ───────────────────────────────────────────────────────────
+    /// A worker's [`WorkerSignal`] (the keystone ingestion), with the entity it inhabits (resolved by
+    /// the shell from the run binding) — the carrier is its own first-class channel, never liveness.
+    Worker {
+        run: RunId,
+        on: EntityRef,
+        signal: WorkerSignal,
+        now_ms: u64,
+    },
+    /// A reviewer's structured verdict for a bead (dev review) or a goal (goal review). For a bead the
+    /// `round` is the **authoritative** count (read by the shell from the `bead_review` column — never
+    /// recomputed); for a goal the engine tracks the round itself (the deployed model has no goal-review
+    /// column) and ignores the passed value. One event drives **both** review tiers (ADR-004).
+    Reviewed {
+        on: EntityRef,
+        verdict: ReviewVerdict,
+        round: u32,
+        now_ms: u64,
+    },
+    /// A Phase-2 activity event fed back so the fold updates its orchestration read model (the CQRS-lite
+    /// projection of the entity hierarchy + bead statuses + open conditions).
+    Activity {
+        project: ProjectId,
+        event: EventKind,
+        now_ms: u64,
+    },
+    /// The deployed `WorkTracking::ready` result (deps done + unassigned) for a project — the engine
+    /// dispatches from this set under the cap (it never re-implements the ready query).
+    Ready {
+        project: ProjectId,
+        beads: Vec<BeadId>,
+        now_ms: u64,
+    },
+    /// The fold-facing outcome of a git ff-merge the shell performed for an approved bead.
+    Merge {
+        bead: BeadId,
+        outcome: MergeAttempt,
+        now_ms: u64,
+    },
+    /// The outcome of a rebase the shell performed for a diverged bead (`ok=false` ⇒ it conflicted).
+    Rebased { bead: BeadId, ok: bool, now_ms: u64 },
+    /// An agent went **Dead** (respawns exhausted, per the health fold), with the entity it inhabited —
+    /// routed straight to the safety-net chokepoint (escalate; never auto-torn-down).
+    AgentDead {
+        run: RunId,
+        on: EntityRef,
+        now_ms: u64,
+    },
+    /// A budget-cap crossing from the cost bounded context (3c seam) — a domain event, **not** a
+    /// liveness fact; it enters the **same** safety-net chokepoint as every other escalation.
+    BudgetExceeded {
+        project: ProjectId,
+        on: EntityRef,
+        now_ms: u64,
+    },
+    /// The supervisor's `ProvideAnswer` down-channel: a human/parent answers an open `QUESTION` or
+    /// clears a `BLOCKED` for a worker — the fold delivers it (`SendPrompt`), resolves the condition,
+    /// and resumes the worker to `Building` so the loop **closes** (the v1 unanswered-leak antidote).
+    Resume {
+        run: RunId,
+        on: EntityRef,
+        text: String,
+        now_ms: u64,
+    },
+    /// An explicit human approval of a withheld binary-gate action (dispatch / merge) under an
+    /// Interactive posture — releases the gate so the fold proceeds with the gated effect.
+    Approve { on: EntityRef, now_ms: u64 },
 }
 
-/// A typed output of the fold — an effect for the imperative shell (supervisor/api) to perform.
+/// A typed output of the fold — an effect for the imperative shell (supervisor/api/store/git) to
+/// perform. Phase 3a adds [`Self::Domain`] (a deployed Phase-2 [`CommandKind`] applied via the command
+/// seam), [`Self::Git`] (a git-topology op), and [`Self::EvaluateReady`] (run the deployed ready query
+/// and feed back [`EngineEvent::Ready`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EngineCommand {
     /// Publish a wire event to subscribers.
@@ -140,60 +301,135 @@ pub enum EngineCommand {
     /// Auto-respawn a stalled/crashed agent in its existing worktree (engine effect, never a user
     /// command).
     Respawn { run: RunId },
-    /// Reap an agent — the terminal effect of a user `Halt`.
+    /// Reap an agent — the terminal effect of a user `Halt`. The worktree is **preserved**.
     Reap { run: RunId },
     /// A Capacity throttle: a dispatch exceeded the worker cap (informational; not a failure).
     Capacity { run: RunId },
+
+    // ── Phase 3a: orchestration effects ──────────────────────────────────────────────────────────
+    /// Apply a deployed Phase-2 command through the transactional command seam (`Db::apply_command`),
+    /// which owns cycle-rejection, the authoritative review-round column, and condition idempotency.
+    Domain(CommandKind),
+    /// Run a git-topology op against real git (the deployed serialized ff-merge / rebase primitives).
+    Git(GitOp),
+    /// Ask the shell to run the deployed `WorkTracking::ready` query and feed back the result so the
+    /// engine can dispatch newly-ready beads (it never re-implements the query).
+    EvaluateReady { project: ProjectId },
 }
 
-/// The pure fold. No I/O: it returns the next state and the effects to perform, nothing more.
-pub fn fold(state: &FleetState, event: EngineEvent) -> (FleetState, Vec<EngineCommand>) {
+/// The pure fold. No I/O: it returns the next state and the effects to perform, nothing more. One
+/// exhaustive match over [`EngineEvent`] routes health inputs to the fleet fold and orchestration
+/// inputs to [`crate::orchestration`].
+pub fn fold(state: &EngineState, event: EngineEvent) -> (EngineState, Vec<EngineCommand>) {
     let mut next = state.clone();
     let commands = match event {
         EngineEvent::AgentSpawned { run, role, harness } => {
-            let over_cap = next.live_count() >= next.policy.max_workers as usize;
-            next.agents.insert(
-                run.clone(),
-                AgentHealth {
-                    run_state: RunState::Working,
-                    last_progress_ms: 0,
-                    respawns: 0,
-                },
-            );
-            let mut cmds = vec![EngineCommand::Publish(EventKind::AgentSpawned {
-                run: run.clone(),
-                role,
-                harness,
-            })];
-            if over_cap {
-                // A throttle, not a failure: the run is still tracked.
-                cmds.push(EngineCommand::Capacity { run });
-            }
-            cmds
+            spawn(&mut next.fleet, run, role, harness)
         }
-        EngineEvent::Liveness { run, fact, now_ms } => health_fold(&mut next, &run, fact, now_ms),
-        EngineEvent::HaltRequested { run } => {
-            if let Some(h) = next.agents.get_mut(&run) {
-                h.run_state = RunState::Dead;
-            }
-            vec![
-                EngineCommand::Reap { run: run.clone() },
-                EngineCommand::Publish(EventKind::AgentReaped { run }),
-            ]
+        EngineEvent::Liveness { run, fact, now_ms } => {
+            health_fold(&mut next.fleet, &run, fact, now_ms)
         }
+        EngineEvent::HaltRequested { run } => halt(&mut next.fleet, run),
+
+        // Orchestration inputs fold over the orchestration state (pure; emits Phase-2 commands).
+        EngineEvent::Worker {
+            run,
+            on,
+            signal,
+            now_ms,
+        } => orchestration::worker(&mut next.orch, run, on, signal, now_ms),
+        EngineEvent::Reviewed {
+            on,
+            verdict,
+            round,
+            now_ms,
+        } => orchestration::reviewed(&mut next.orch, on, verdict, round, now_ms),
+        EngineEvent::Activity {
+            project,
+            event,
+            now_ms,
+        } => orchestration::activity(&mut next.orch, project, event, now_ms),
+        EngineEvent::Ready {
+            project,
+            beads,
+            now_ms,
+        } => orchestration::ready(&mut next.orch, &next.fleet, project, beads, now_ms),
+        EngineEvent::Merge {
+            bead,
+            outcome,
+            now_ms,
+        } => orchestration::merge_outcome(&mut next.orch, bead, outcome, now_ms),
+        EngineEvent::Rebased { bead, ok, now_ms } => {
+            orchestration::rebased(&mut next.orch, bead, ok, now_ms)
+        }
+        EngineEvent::AgentDead { run, on, now_ms } => {
+            orchestration::agent_dead(&next.orch, run, on, now_ms)
+        }
+        EngineEvent::BudgetExceeded {
+            project,
+            on,
+            now_ms,
+        } => orchestration::budget_exceeded(&next.orch, project, on, now_ms),
+        EngineEvent::Resume {
+            run,
+            on,
+            text,
+            now_ms,
+        } => orchestration::resume(&mut next.orch, run, on, text, now_ms),
+        EngineEvent::Approve { on, now_ms } => orchestration::approve(&mut next.orch, on, now_ms),
     };
     (next, commands)
 }
 
+// ── Fleet-health sub-fold (Phase-1 behavior, unchanged) ──────────────────────────────────────────────
+
+/// Track a freshly-spawned run; a spawn beyond the worker cap is a Capacity throttle (not a failure).
+fn spawn(
+    fleet: &mut FleetState,
+    run: RunId,
+    role: AgentRole,
+    harness: Harness,
+) -> Vec<EngineCommand> {
+    let over_cap = fleet.live_count() >= fleet.policy.max_workers as usize;
+    fleet.agents.insert(
+        run.clone(),
+        AgentHealth {
+            run_state: RunState::Working,
+            last_progress_ms: 0,
+            respawns: 0,
+        },
+    );
+    let mut cmds = vec![EngineCommand::Publish(EventKind::AgentSpawned {
+        run: run.clone(),
+        role,
+        harness,
+    })];
+    if over_cap {
+        cmds.push(EngineCommand::Capacity { run });
+    }
+    cmds
+}
+
+/// Reap a run on a user `Halt` (the worktree is preserved by the shell).
+fn halt(fleet: &mut FleetState, run: RunId) -> Vec<EngineCommand> {
+    if let Some(h) = fleet.agents.get_mut(&run) {
+        h.run_state = RunState::Dead;
+    }
+    vec![
+        EngineCommand::Reap { run: run.clone() },
+        EngineCommand::Publish(EventKind::AgentReaped { run }),
+    ]
+}
+
 /// Fold one liveness fact through the health policy for a single run.
 fn health_fold(
-    next: &mut FleetState,
+    fleet: &mut FleetState,
     run: &RunId,
     fact: LivenessFact,
     now_ms: u64,
 ) -> Vec<EngineCommand> {
-    let policy = next.policy;
-    let Some(h) = next.agents.get_mut(run) else {
+    let policy = fleet.policy;
+    let Some(h) = fleet.agents.get_mut(run) else {
         return vec![]; // a fact for an unknown run — nothing to fold
     };
     if h.run_state == RunState::Dead {
@@ -209,8 +445,6 @@ fn health_fold(
             transition(h, RunState::Idle, run)
         }
         LivenessFact::AwaitingInput { kind } => {
-            // Awaiting is alive (waiting on *us*), not a stall — it resets the stall clock and is
-            // surfaced separately so a human can answer (the antidote to the v1 "unanswered" leak).
             h.last_progress_ms = now_ms;
             let mut cmds = transition(h, RunState::Awaiting, run);
             cmds.push(EngineCommand::Publish(EventKind::AgentAwaitingInput {
@@ -270,7 +504,7 @@ mod tests {
     use super::*;
     use orc_protocol::domain::AwaitingKind;
 
-    fn spawn(run: &str) -> EngineEvent {
+    fn spawn_ev(run: &str) -> EngineEvent {
         EngineEvent::AgentSpawned {
             run: RunId::new(run),
             role: AgentRole::Engineer,
@@ -297,17 +531,15 @@ mod tests {
 
     #[test]
     fn output_delta_keeps_working_and_emits_only_on_change() {
-        let s0 = FleetState::default();
-        let (s1, c1) = fold(&s0, spawn("a"));
+        let s0 = EngineState::default();
+        let (s1, c1) = fold(&s0, spawn_ev("a"));
         assert_eq!(s1.run_state(&RunId::new("a")), Some(RunState::Working));
         assert_eq!(c1.len(), 1); // AgentSpawned
 
-        // An output delta while already Working emits no change (no churn).
         let (s2, c2) = fold(&s1, live("a", LivenessFact::OutputDelta, 10));
         assert!(c2.is_empty());
         assert_eq!(s2.run_state(&RunId::new("a")), Some(RunState::Working));
 
-        // A turn-done transitions to Idle and publishes.
         let (s3, c3) = fold(&s2, live("a", LivenessFact::TurnDone, 20));
         assert_eq!(s3.run_state(&RunId::new("a")), Some(RunState::Idle));
         assert_eq!(c3.len(), 1);
@@ -315,7 +547,7 @@ mod tests {
 
     #[test]
     fn awaiting_input_is_surfaced_and_not_a_stall() {
-        let (s1, _) = fold(&FleetState::with_policy(fast_policy()), spawn("a"));
+        let (s1, _) = fold(&EngineState::with_policy(fast_policy()), spawn_ev("a"));
         let (s2, cmds) = fold(
             &s1,
             live(
@@ -327,12 +559,10 @@ mod tests {
             ),
         );
         assert_eq!(s2.run_state(&RunId::new("a")), Some(RunState::Awaiting));
-        // Both a run-state change and the AgentAwaitingInput surfacing event.
         assert!(cmds.iter().any(|c| matches!(
             c,
             EngineCommand::Publish(EventKind::AgentAwaitingInput { .. })
         )));
-        // A heartbeat long after does NOT stall an awaiting agent (it is alive, waiting on us).
         let (s3, c3) = fold(&s2, live("a", LivenessFact::Heartbeat, 100_000));
         assert_eq!(s3.run_state(&RunId::new("a")), Some(RunState::Awaiting));
         assert!(c3.is_empty());
@@ -340,15 +570,13 @@ mod tests {
 
     #[test]
     fn stall_then_respawn_then_dead_under_virtual_time() {
-        let policy = fast_policy(); // stall 100, restart 200, max_respawns 2
-        let s = FleetState::with_policy(policy);
-        let (mut s, _) = fold(&s, spawn("a"));
+        let policy = fast_policy();
+        let s = EngineState::with_policy(policy);
+        let (mut s, _) = fold(&s, spawn_ev("a"));
         let run = RunId::new("a");
-        // progress at t=0
         let (next, _) = fold(&s, live("a", LivenessFact::OutputDelta, 0));
         s = next;
 
-        // t=1000 (≫ stall): Stalled.
         let (next, c) = fold(&s, live("a", LivenessFact::Heartbeat, 1000));
         s = next;
         assert_eq!(s.run_state(&run), Some(RunState::Stalled));
@@ -360,14 +588,12 @@ mod tests {
             })]
         ));
 
-        // t=2000 (≫ restart): respawn #1 (Respawn effect + AgentRespawned), back to Working.
         let (next, c) = fold(&s, live("a", LivenessFact::Heartbeat, 2000));
         s = next;
         assert_eq!(s.run_state(&run), Some(RunState::Working));
         assert_eq!(s.respawns(&run), Some(1));
         assert!(c.iter().any(|x| matches!(x, EngineCommand::Respawn { .. })));
 
-        // It stalls again (t=3000) then hits the restart timeout (t=4000): respawn #2.
         let (next, _) = fold(&s, live("a", LivenessFact::Heartbeat, 3000));
         s = next;
         let (next, _) = fold(&s, live("a", LivenessFact::Heartbeat, 4000));
@@ -375,7 +601,6 @@ mod tests {
         assert_eq!(s.respawns(&run), Some(2));
         assert_eq!(s.run_state(&run), Some(RunState::Working));
 
-        // Once respawns are exhausted, the next stall→restart escalates Dead (never auto-torn-down).
         let (next, _) = fold(&s, live("a", LivenessFact::Heartbeat, 5000));
         s = next; // Stalled
         let (next, c) = fold(&s, live("a", LivenessFact::Heartbeat, 6000));
@@ -396,20 +621,18 @@ mod tests {
             max_respawns: 1,
             ..fast_policy()
         };
-        let (s, _) = fold(&FleetState::with_policy(policy), spawn("a"));
+        let (s, _) = fold(&EngineState::with_policy(policy), spawn_ev("a"));
         let run = RunId::new("a");
-        // First crash → respawn.
         let (s, c) = fold(&s, live("a", LivenessFact::PaneDead { status: 1 }, 10));
         assert_eq!(s.run_state(&run), Some(RunState::Working));
         assert!(c.iter().any(|x| matches!(x, EngineCommand::Respawn { .. })));
-        // Second crash (respawns exhausted) → Dead + escalate.
         let (s, _) = fold(&s, live("a", LivenessFact::PaneDead { status: 1 }, 20));
         assert_eq!(s.run_state(&run), Some(RunState::Dead));
     }
 
     #[test]
     fn halt_reaps_via_the_vocabulary_triple() {
-        let (s, _) = fold(&FleetState::default(), spawn("a"));
+        let (s, _) = fold(&EngineState::default(), spawn_ev("a"));
         let (s, c) = fold(
             &s,
             EngineEvent::HaltRequested {
@@ -429,16 +652,15 @@ mod tests {
             max_workers: 2,
             ..fast_policy()
         };
-        let mut s = FleetState::with_policy(policy);
+        let mut s = EngineState::with_policy(policy);
         for run in ["a", "b"] {
-            let (next, c) = fold(&s, spawn(run));
+            let (next, c) = fold(&s, spawn_ev(run));
             s = next;
             assert!(!c
                 .iter()
                 .any(|x| matches!(x, EngineCommand::Capacity { .. })));
         }
-        // The 3rd dispatch exceeds the cap → a Capacity throttle, but the run is still tracked.
-        let (s, c) = fold(&s, spawn("c"));
+        let (s, c) = fold(&s, spawn_ev("c"));
         assert!(c
             .iter()
             .any(|x| matches!(x, EngineCommand::Capacity { .. })));

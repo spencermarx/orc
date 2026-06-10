@@ -1,7 +1,7 @@
 //! §5.4 / §7 — the engine pure-fold scaffold driving the real fleet fold + `HealthPolicy`,
 //! table-driven, with zero I/O. The only supervisor input is a `LivenessFact` (no `RunStateObserved`).
 
-use orc_engine::{fold, EngineCommand, EngineEvent, FleetState, HealthPolicy};
+use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, HealthPolicy};
 use orc_harness::apply_all;
 use orc_protocol::domain::{
     AgentRole, AwaitingKind, EventKind, Harness, LivenessFact, RunId, RunState,
@@ -65,8 +65,8 @@ fn table_driven_fleet_fold() {
     ];
 
     for case in cases {
-        let (state, cmds): (FleetState, Vec<EngineCommand>) =
-            apply_all(fold, FleetState::default(), case.events);
+        let (state, cmds): (EngineState, Vec<EngineCommand>) =
+            apply_all(fold, EngineState::default(), case.events);
         assert_eq!(state.len(), case.expect_agents, "{}: agents", case.name);
         assert_eq!(cmds.len(), case.expect_commands, "{}: commands", case.name);
     }
@@ -84,12 +84,13 @@ fn no_input_variant_carries_a_domain_run_state() {
         },
         0,
     );
-    match ev {
-        EngineEvent::Liveness { fact, .. } => {
-            assert!(matches!(fact, LivenessFact::AwaitingInput { .. }));
-        }
-        EngineEvent::AgentSpawned { .. } | EngineEvent::HaltRequested { .. } => {}
-    }
+    // The constructed supervisor input is a `LivenessFact`-bearing `Liveness` event — no input shape
+    // carries a domain `RunState` (the orchestration inputs added in Phase 3a carry worker signals /
+    // activity / verdicts, never a `RunState` either).
+    let EngineEvent::Liveness { fact, .. } = ev else {
+        unreachable!("a liveness input must be an EngineEvent::Liveness");
+    };
+    assert!(matches!(fact, LivenessFact::AwaitingInput { .. }));
 }
 
 #[test]
@@ -109,7 +110,7 @@ fn stall_to_respawn_to_dead_is_deterministic_under_virtual_time() {
         liveness("a", LivenessFact::Heartbeat, 3000), // stall again
         liveness("a", LivenessFact::Heartbeat, 4000), // exhausted → Dead
     ];
-    let (state, cmds) = apply_all(fold, FleetState::with_policy(policy), events);
+    let (state, cmds) = apply_all(fold, EngineState::with_policy(policy), events);
     assert_eq!(state.run_state(&run), Some(RunState::Dead));
     assert!(cmds
         .iter()
