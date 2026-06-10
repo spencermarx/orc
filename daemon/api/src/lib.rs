@@ -3,17 +3,14 @@
 //! localhost-only origin/token auth handshake.
 //!
 //! `api` depends on `store` and `engine` (`api → store → engine`) and serializes the `protocol`
-//! wire types. Phase 0 §4 implements the reusable mechanisms below; §6 wires them into the
-//! walking-skeleton WS server.
+//! wire types. Phase 2 retired the walking-skeleton in-memory topic log + idempotency registry: the
+//! durable `activity_log` in `orc-store` is now the source of sequence + history, and command
+//! idempotency is a committed table reached through the store's transactional command seam.
 
 pub mod auth;
-pub mod cursor;
 pub mod hub;
-pub mod idempotency;
 pub mod server;
 
 pub use auth::{bind_addr, AuthConfig, AuthError, BIND_ADDR};
-pub use cursor::TopicLog;
 pub use hub::{ClientId, Hub};
-pub use idempotency::{Applied, IdempotencyRegistry};
 pub use server::{serve, AgentHost, LaunchRequest, ReconciledAgent, RunningServer, ServeConfig};

@@ -16,14 +16,26 @@ fn drives_real_tmux_git_and_sqlite() {
     assert_ne!(head0, head1, "a real commit advanced HEAD");
     assert_eq!(head0.len(), 40, "a real git object id");
 
-    // Real SQLite: durable cursor survives a reopen.
+    // Real SQLite: appending to the activity log advances the durable per-(project,topic) cursor,
+    // which survives a reopen (the resume point after a restart).
     let sql = SqliteFixture::new().unwrap();
+    let project = orc_store::SYSTEM_PROJECT_ID;
     {
-        let db = sql.db().unwrap();
-        db.save_cursor("fleet", 9).unwrap();
+        let mut db = sql.db().unwrap();
+        for n in 0..9 {
+            db.append_event(
+                project,
+                "fleet",
+                &orc_protocol::domain::EventKind::AgentOutput {
+                    run: orc_protocol::domain::RunId::new("r-rc"),
+                    chunk: format!("chunk-{n}"),
+                },
+            )
+            .unwrap();
+        }
     }
     let db = sql.db().unwrap();
-    assert_eq!(db.load_cursor("fleet").unwrap(), Some(9));
+    assert_eq!(db.load_cursor(project, "fleet").unwrap(), 9);
 
     // Real tmux: a private-socket server with a live pane.
     let tmux = TmuxFixture::new();

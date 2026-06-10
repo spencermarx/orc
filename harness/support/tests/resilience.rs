@@ -144,6 +144,9 @@ async fn restart_resumes_observation_exactly_once_and_can_drive_the_agent() {
             kind: CommandKind::Launch {
                 harness: Harness::Fake,
                 role: AgentRole::Engineer,
+                inhabits: orc_protocol::domain::EntityRef::Project(
+                    orc_protocol::domain::ProjectId::new(orc_store::SYSTEM_PROJECT_ID),
+                ),
                 label: "resume".into(),
             },
         }),
@@ -190,8 +193,9 @@ async fn restart_resumes_observation_exactly_once_and_can_drive_the_agent() {
     let agents = loop {
         match recv(&mut ws2, T).await {
             Some(ServerMessage::QueryResult(r)) => {
-                let QueryResultKind::DaemonStatus { agents, .. } = r.kind;
-                break agents;
+                if let QueryResultKind::DaemonStatus { agents, .. } = r.kind {
+                    break agents;
+                }
             }
             Some(_) => continue,
             None => panic!("no QueryResult"),

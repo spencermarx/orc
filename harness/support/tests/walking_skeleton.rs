@@ -125,6 +125,9 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
             kind: CommandKind::Launch {
                 harness: Harness::Fake,
                 role: AgentRole::Engineer,
+                inhabits: orc_protocol::domain::EntityRef::Project(
+                    orc_protocol::domain::ProjectId::new(orc_store::SYSTEM_PROJECT_ID),
+                ),
                 label: "wsk".into(),
             },
         }),
@@ -177,8 +180,9 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
     let agents = loop {
         match recv(&mut ws2, Duration::from_secs(5)).await {
             Some(ServerMessage::QueryResult(r)) => {
-                let QueryResultKind::DaemonStatus { agents, .. } = r.kind;
-                break agents;
+                if let QueryResultKind::DaemonStatus { agents, .. } = r.kind {
+                    break agents;
+                }
             }
             Some(_) => continue,
             None => panic!("no QueryResult"),

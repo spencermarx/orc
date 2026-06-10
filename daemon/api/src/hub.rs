@@ -2,9 +2,9 @@
 //!
 //! Each client gets an independent bounded buffer. [`Hub::broadcast`] uses non-blocking `try_send`,
 //! so a slow client whose buffer is full is **throttled** (marked lagged) rather than stalling the
-//! others or exhausting server memory. A lagged client recovers by resuming from its last cursor via
-//! the [`crate::cursor::TopicLog`] — bounded buffers and the resume cursor are two halves of one
-//! design.
+//! others or exhausting server memory. A lagged client recovers by resuming from its last cursor
+//! against the durable `activity_log` in `orc-store` — bounded buffers and the resume cursor are two
+//! halves of one design.
 
 use std::collections::HashMap;
 

@@ -1,10 +1,13 @@
-//! The walking-skeleton WS/HTTP server (§6.2/§6.3).
+//! The WS/HTTP server (§6.2/§6.3), now backed by the **durable activity log** (Phase 2).
 //!
 //! Effects are injected through the [`AgentHost`] port, so this crate stays free of tmux/git/process
-//! deps (the `orcd` composition root supplies a tmux-backed host) — preserving the one-way
-//! dependency graph (`api → store → engine`). The server boots (reconcile against the live fleet),
-//! binds `127.0.0.1`, runs the auth handshake, round-trips idempotent commands, and streams a
-//! launched agent's pane output to subscribers via the monotonic-sequence [`TopicLog`] + [`Hub`].
+//! deps (the `orcd` composition root supplies a tmux-backed host) — preserving the one-way dependency
+//! graph (`api → store → engine`). The server boots (reconcile against the live fleet), binds
+//! `127.0.0.1`, runs the auth handshake, and applies commands through the **transactional command
+//! seam** in `orc-store`: the in-memory `TopicLog`/`IdempotencyRegistry` are gone (direct cutover) —
+//! the durable `activity_log` is the source of sequence + history, and idempotency is a committed
+//! table. Domain events stream on `Topic::Fleet` (durable, resumable); agent terminal output streams
+//! on `Topic::AgentStream` (ephemeral — terminal bytes never enter the durable store).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -24,24 +27,21 @@ use tokio::task::JoinHandle;
 
 use orc_engine::{fold, EngineCommand, EngineEvent, FleetState};
 use orc_protocol::domain::{
-    AgentObservation, CommandKind, EventKind, LivenessFact, PromptAnswer, RunId, RunState,
+    AgentObservation, CommandKind, ConditionKind, EntityRef, EventKind, LivenessFact, ProjectId,
+    PromptAnswer, RunId, RunState,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
     QueryResultKind, Seq, ServerMessage, Snapshot, Subscribe, Topic, WireError,
 };
-use orc_store::Db;
+use orc_store::{AppendedEvent, Db, SYSTEM_PROJECT_ID};
 
 use crate::auth::{bind_addr, AuthConfig};
-use crate::cursor::TopicLog;
 use crate::hub::Hub;
-use crate::idempotency::IdempotencyRegistry;
 
-/// The durable topic the walking skeleton streams over.
-const TOPIC: &str = "fleet";
-
-/// What an agent run is launched as — the harness and role flow into the spawn event and (in the
-/// full Phase-1 port) the adapter argv. The worktree/persona/session-id are resolved supervisor-side.
+/// What an agent run is launched as — the harness/role flow into the spawn; the run **inhabits** an
+/// entity, persisted as the run→entity binding at spawn. The worktree/persona/session-id are resolved
+/// supervisor-side.
 pub struct LaunchRequest {
     pub run_id: String,
     pub harness: orc_protocol::domain::Harness,
@@ -58,17 +58,13 @@ pub struct ReconciledAgent {
 }
 
 /// The effect port: launching agents, driving them, and observing their panes. Implemented by the
-/// composition root (`orcd`) over the tmux supervisor; mockable in tests. The `api` crate drives all
-/// supervision through this port and stays free of tmux/git/process dependencies.
+/// composition root (`orcd`) over the tmux supervisor; mockable in tests.
 pub trait AgentHost: Send + Sync + 'static {
     /// Launch an agent run interactively, returning its tmux pane id.
     fn launch(&self, req: &LaunchRequest) -> Result<String>;
-    /// One-step typed observation of a pane (the supervisor resolves the harness from the pane's
-    /// identity cache and yields the adapter's `AgentObservation`). `None` if nothing is observable.
+    /// One-step typed observation of a pane.
     fn observe(&self, pane_id: &str) -> Result<Option<AgentObservation>>;
-    /// The raw [`LivenessFact`] for a pane — the supervisor's observation mapped to a fact, or a
-    /// `Heartbeat` when nothing decisive is observed. This is the **only** health signal the api
-    /// feeds the engine (the supervisor never names a domain-health state).
+    /// The raw [`LivenessFact`] for a pane — the only health signal the api feeds the engine.
     fn liveness(&self, pane_id: &str) -> Result<LivenessFact>;
     /// Capture a pane's current visible content.
     fn capture(&self, pane_id: &str) -> Result<String>;
@@ -79,12 +75,11 @@ pub trait AgentHost: Send + Sync + 'static {
     /// Answer a running agent's permission/question prompt with a typed answer.
     fn answer_prompt(&self, pane_id: &str, answer: &PromptAnswer) -> Result<()>;
     /// Auto-respawn a stalled agent **in its existing worktree** (an engine effect): returns the new
-    /// pane id. The agent's identity (run/role/harness) and cwd are preserved.
+    /// pane id.
     fn respawn(&self, pane_id: &str) -> Result<String>;
     /// Reap a running agent (the terminal effect of a user `Halt`): tear its pane down.
     fn reap(&self, pane_id: &str) -> Result<()>;
-    /// Every agent pane currently in the fleet (run id + pane + dead), rebuilt from durable pane
-    /// metadata — the boot reconcile sweep that survives a daemon restart.
+    /// Every agent pane currently in the fleet, rebuilt from durable pane metadata — the boot reconcile.
     fn reconcile(&self) -> Result<Vec<ReconciledAgent>>;
 }
 
@@ -98,12 +93,12 @@ pub struct ServeConfig {
 struct Inner {
     db: Db,
     fleet: FleetState,
-    /// The run → tmux pane id registry, so a `SendPrompt`/`AnswerPrompt`/`Halt` for a run resolves to
-    /// the pane to drive. Populated on launch; the durable-signal rebuild on reconnect is Phase-1 §8.
+    /// The run → tmux pane id registry.
     panes: HashMap<RunId, String>,
     hub: Hub,
-    log: TopicLog,
-    idem: IdempotencyRegistry,
+    /// Ephemeral per-run output sequence (terminal bytes are never persisted; output resume is the
+    /// Phase-1 `pipe-pane` log, not the durable activity log).
+    output_seq: HashMap<RunId, u32>,
 }
 
 struct AppState<H: AgentHost> {
@@ -133,12 +128,11 @@ impl RunningServer {
 }
 
 /// Boot the daemon and bind `127.0.0.1:port` (0 = ephemeral), then serve until shut down. The boot
-/// sequence is: migrate (done in `Db::open`) → **reconcile** against the live tmux fleet → **rebuild
-/// liveness from durable signals** (pane metadata, never a fresh capture) → **resume** observation of
-/// every re-discovered agent exactly once → **replay** any pending write-intents.
+/// sequence is: migrate + integrity-check + rebuild-read (in `Db::open`) → **reconcile** against the
+/// live tmux fleet → **resume** observation of every re-discovered agent exactly once → **replay** any
+/// pending write-intents.
 pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Result<RunningServer> {
     let reconciled = host.reconcile()?;
-    // Rebuild the run→pane registry and the fleet liveness from durable pane metadata.
     let mut panes = HashMap::new();
     let mut runs = Vec::new();
     for agent in &reconciled {
@@ -164,13 +158,10 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
             fleet,
             panes,
             hub: Hub::new(),
-            log: TopicLog::new(),
-            idem: IdempotencyRegistry::new(),
+            output_seq: HashMap::new(),
         }),
     });
 
-    // Resume observation of every re-discovered **live** agent exactly once, and replay any prompts
-    // that were journaled but never acked (crash mid-write → delivered once on boot).
     resume_after_boot(&state, &reconciled).await;
 
     let app = Router::new()
@@ -196,13 +187,9 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
     })
 }
 
-/// Resume supervision after boot: replay any journaled-but-unacked prompts exactly once, then spawn
-/// one observation task per re-discovered **live** agent (a dead agent needs no observer; its pane
-/// metadata already recorded the death). Each agent's task is independent — one wedged pane can never
-/// stall the daemon or another agent.
+/// Resume supervision after boot: replay journaled-but-unacked prompts exactly once, then spawn one
+/// observation task per re-discovered **live** agent.
 async fn resume_after_boot<H: AgentHost>(state: &Arc<AppState<H>>, reconciled: &[ReconciledAgent]) {
-    // Replay pending write-intents (a crash between journal and ack). The journal id dedups, so a
-    // prompt is delivered exactly once across the restart.
     let pending = {
         let inner = state.inner.lock().await;
         inner.db.pending_writes().unwrap_or_default()
@@ -213,7 +200,6 @@ async fn resume_after_boot<H: AgentHost>(state: &Arc<AppState<H>>, reconciled: &
             let _ = inner.db.ack_write(&intent.id);
         }
     }
-    // Resume observation of each live agent exactly once.
     for agent in reconciled {
         if !agent.dead {
             tokio::spawn(supervise_pane(state.clone(), RunId::new(&agent.run)));
@@ -237,22 +223,22 @@ async fn ws_handler<H: AgentHost>(
 }
 
 async fn handle_socket<H: AgentHost>(socket: WebSocket, state: Arc<AppState<H>>) {
-    // Register a per-client bounded buffer (backpressure) and split the socket.
     let mut rx = {
         let mut inner = state.inner.lock().await;
         inner.hub.connect(256).1
     };
     let (mut sink, mut stream) = socket.split();
-    // Everything already delivered to this client (replay watermark for dedup on subscribe).
-    let mut delivered_through = Seq::ZERO;
+    // Per-topic replay watermark (Fleet and AgentStream are independent sequence spaces).
+    let mut delivered: HashMap<Topic, Seq> = HashMap::new();
 
     loop {
         tokio::select! {
             maybe_delta = rx.recv() => {
                 match maybe_delta {
                     Some(delta) => {
-                        if delta.seq > delivered_through {
-                            delivered_through = delta.seq;
+                        let seen = delivered.get(&delta.topic).copied().unwrap_or(Seq::ZERO);
+                        if delta.seq > seen {
+                            delivered.insert(delta.topic.clone(), delta.seq);
                             if send(&mut sink, ServerMessage::Delta(delta)).await.is_err() {
                                 break;
                             }
@@ -264,12 +250,12 @@ async fn handle_socket<H: AgentHost>(socket: WebSocket, state: Arc<AppState<H>>)
             msg = stream.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        if handle_text(&state, &mut sink, &text, &mut delivered_through).await.is_err() {
+                        if handle_text(&state, &mut sink, &text, &mut delivered).await.is_err() {
                             break;
                         }
                     }
                     Some(Ok(Message::Close(_))) | None => break,
-                    Some(Ok(_)) => {} // ignore binary/ping/pong
+                    Some(Ok(_)) => {}
                     Some(Err(_)) => break,
                 }
             }
@@ -288,7 +274,7 @@ async fn handle_text<H: AgentHost>(
     state: &Arc<AppState<H>>,
     sink: &mut Sink,
     text: &str,
-    delivered_through: &mut Seq,
+    delivered: &mut HashMap<Topic, Seq>,
 ) -> Result<(), axum::Error> {
     match serde_json::from_str::<ClientMessage>(text) {
         Ok(ClientMessage::Command(cmd)) => {
@@ -296,20 +282,17 @@ async fn handle_text<H: AgentHost>(
             send(sink, resp).await
         }
         Ok(ClientMessage::Query(q)) => {
-            let agents = state.inner.lock().await.fleet.len() as u32;
-            let kind = match q.kind {
-                QueryKind::DaemonStatus => QueryResultKind::DaemonStatus {
-                    version: state.version.clone(),
-                    agents,
-                },
-            };
+            let result = run_query(state, q.kind).await;
             send(
                 sink,
-                ServerMessage::QueryResult(QueryResult { id: q.id, kind }),
+                ServerMessage::QueryResult(QueryResult {
+                    id: q.id,
+                    kind: result,
+                }),
             )
             .await
         }
-        Ok(ClientMessage::Subscribe(sub)) => subscribe(state, sink, sub, delivered_through).await,
+        Ok(ClientMessage::Subscribe(sub)) => subscribe(state, sink, sub, delivered).await,
         Ok(ClientMessage::Unsubscribe(_)) => Ok(()),
         Err(e) => {
             send(
@@ -323,62 +306,112 @@ async fn handle_text<H: AgentHost>(
     }
 }
 
-/// Snapshot-then-delta: send the current head, replay deltas after the client's cursor, and set the
-/// watermark so the live Hub stream does not re-deliver them (no loss, no dup).
+/// Run a read-model query against the served projections (Phase 2: status + Inbox + goals + beads).
+async fn run_query<H: AgentHost>(state: &Arc<AppState<H>>, kind: QueryKind) -> QueryResultKind {
+    let inner = state.inner.lock().await;
+    match kind {
+        QueryKind::DaemonStatus => QueryResultKind::DaemonStatus {
+            version: state.version.clone(),
+            agents: inner.fleet.len() as u32,
+        },
+        QueryKind::Projects => QueryResultKind::Projects {
+            projects: inner.db.projects().unwrap_or_default(),
+        },
+        QueryKind::Inbox { project } => QueryResultKind::Inbox {
+            needs_you: inner.db.needs_you(&project).unwrap_or(0),
+            items: inner.db.inbox_entries(&project).unwrap_or_default(),
+        },
+        QueryKind::Goals { project } => QueryResultKind::Goals {
+            goals: inner.db.goals(&project).unwrap_or_default(),
+        },
+        QueryKind::Beads { goal } => QueryResultKind::Beads {
+            beads: inner.db.beads(&goal).unwrap_or_default(),
+        },
+    }
+}
+
+/// Snapshot-then-delta: send the current durable head for the topic, replay the events after the
+/// client's cursor (Fleet only — agent output is ephemeral), and set the per-topic watermark.
 async fn subscribe<H: AgentHost>(
     state: &Arc<AppState<H>>,
     sink: &mut Sink,
     sub: Subscribe,
-    delivered_through: &mut Seq,
+    delivered: &mut HashMap<Topic, Seq>,
 ) -> Result<(), axum::Error> {
-    let from = sub.from.unwrap_or(Seq::ZERO);
+    let from = sub.from.unwrap_or(Seq::ZERO).value() as i64;
     let (head, replay) = {
         let inner = state.inner.lock().await;
-        let head = inner.log.latest();
-        let replay: Vec<Delta> = inner
-            .log
-            .since(from)
-            .map(|(seq, event)| Delta {
-                topic: sub.topic.clone(),
-                seq: *seq,
-                event: event.clone(),
-            })
-            .collect();
-        (head, replay)
+        match &sub.topic {
+            Topic::Fleet => {
+                let head = inner
+                    .db
+                    .load_cursor(SYSTEM_PROJECT_ID, "fleet")
+                    .unwrap_or(0);
+                let replay: Vec<Delta> = inner
+                    .db
+                    .read_since(SYSTEM_PROJECT_ID, "fleet", from)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(seq, event)| Delta {
+                        topic: Topic::Fleet,
+                        seq: Seq(seq as u32),
+                        event,
+                    })
+                    .collect();
+                (head as u32, replay)
+            }
+            // Agent output is ephemeral; no durable replay (the pipe-pane log is the durable record).
+            Topic::AgentStream { run } => {
+                (inner.output_seq.get(run).copied().unwrap_or(0), Vec::new())
+            }
+        }
     };
     send(
         sink,
         ServerMessage::Snapshot(Snapshot {
             topic: sub.topic.clone(),
-            seq: head,
+            seq: Seq(head),
         }),
     )
     .await?;
     for delta in replay {
-        *delivered_through = delta.seq;
+        delivered.insert(delta.topic.clone(), delta.seq);
         send(sink, ServerMessage::Delta(delta)).await?;
     }
-    if head > *delivered_through {
-        *delivered_through = head;
+    let entry = delivered.entry(sub.topic).or_insert(Seq::ZERO);
+    if Seq(head) > *entry {
+        *entry = Seq(head);
     }
     Ok(())
 }
 
 async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) -> ServerMessage {
     let mut inner = state.inner.lock().await;
-    if inner.idem.seen(&cmd.idempotency_key).is_some() {
-        // Already applied: replay as a duplicate; the effect does not run again.
+
+    // Durable idempotency pre-check: a re-delivered key (including across a restart) replays its
+    // original disposition with no second effect.
+    if let Some(prev) = inner
+        .db
+        .idempotency_outcome(&cmd.idempotency_key)
+        .unwrap_or(None)
+    {
         return ServerMessage::CommandResult(CommandResult {
             id: cmd.id,
-            outcome: CommandOutcome::Duplicate,
+            outcome: orc_store::seam::replay(prev),
         });
     }
 
     let (outcome, to_stream) = match &cmd.kind {
-        CommandKind::Ping { .. } => (CommandOutcome::Applied, None),
+        CommandKind::Ping { .. } => {
+            let _ = inner
+                .db
+                .record_idempotency(&cmd.idempotency_key, &CommandOutcome::Applied);
+            (CommandOutcome::Applied, None)
+        }
         CommandKind::Launch {
             harness,
             role,
+            inhabits,
             label,
         } => {
             let run_id = RunId::new(format!("run-{}", ulid::Ulid::new()));
@@ -391,25 +424,40 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
             match state.host.launch(&req) {
                 Ok(pane) => {
                     inner.panes.insert(run_id.clone(), pane);
-                    apply_engine(
-                        &state.host,
-                        &mut inner,
+                    // Fold to track fleet health + detect an over-cap dispatch.
+                    let (next, cmds) = fold(
+                        &inner.fleet,
                         EngineEvent::AgentSpawned {
                             run: run_id.clone(),
                             role: *role,
                             harness: *harness,
                         },
                     );
-                    (CommandOutcome::Applied, Some(run_id))
+                    inner.fleet = next;
+                    let over_cap = cmds
+                        .iter()
+                        .any(|c| matches!(c, EngineCommand::Capacity { .. }));
+                    // Persist binding + AgentSpawned (+ Capacity) atomically at spawn; broadcast after.
+                    match inner.db.apply_spawn(
+                        &cmd.idempotency_key,
+                        &run_id,
+                        inhabits,
+                        *role,
+                        *harness,
+                        over_cap,
+                    ) {
+                        Ok(applied) => {
+                            broadcast(&mut inner, applied.deltas);
+                            (applied.outcome, Some(run_id))
+                        }
+                        Err(e) => (rejected_str(e.to_string()), None),
+                    }
                 }
                 Err(e) => (rejected(e), None),
             }
         }
         CommandKind::SendPrompt { run, text } => match inner.panes.get(run).cloned() {
             Some(pane) => {
-                // Write-intent journal: record the prompt *pending* before sending, ack only on
-                // success. A crash between journal and ack leaves it pending → replayed once on boot
-                // (the idempotency key dedups, so it is never delivered twice).
                 let intent = orc_store::WriteIntent {
                     id: cmd.idempotency_key.as_str().to_owned(),
                     run: run.as_str().to_owned(),
@@ -417,38 +465,66 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
                     text: text.clone(),
                 };
                 let _ = inner.db.journal_write(&intent);
-                match state.host.send_prompt(&pane, text) {
+                let outcome = match state.host.send_prompt(&pane, text) {
                     Ok(()) => {
                         let _ = inner.db.ack_write(&intent.id);
-                        (CommandOutcome::Applied, None)
+                        CommandOutcome::Applied
                     }
-                    Err(e) => (rejected(e), None),
-                }
+                    Err(e) => rejected(e),
+                };
+                let _ = inner.db.record_idempotency(&cmd.idempotency_key, &outcome);
+                (outcome, None)
             }
             None => (unknown_run(run), None),
         },
         CommandKind::AnswerPrompt { run, answer } => match inner.panes.get(run).cloned() {
-            Some(pane) => match state.host.answer_prompt(&pane, answer) {
-                Ok(()) => (CommandOutcome::Applied, None),
-                Err(e) => (rejected(e), None),
-            },
+            Some(pane) => {
+                let outcome = match state.host.answer_prompt(&pane, answer) {
+                    Ok(()) => CommandOutcome::Applied,
+                    Err(e) => rejected(e),
+                };
+                let _ = inner.db.record_idempotency(&cmd.idempotency_key, &outcome);
+                (outcome, None)
+            }
             None => (unknown_run(run), None),
         },
         CommandKind::Halt { run } => {
             if inner.panes.contains_key(run) {
-                // Vocabulary triple: Halt (user) → engine `Reap` effect → `AgentReaped` fact.
+                let project = inner.db.run_project(run).unwrap_or(system_project());
                 apply_engine(
                     &state.host,
                     &mut inner,
+                    &project,
                     EngineEvent::HaltRequested { run: run.clone() },
                 );
+                let _ = inner
+                    .db
+                    .record_idempotency(&cmd.idempotency_key, &CommandOutcome::Applied);
                 (CommandOutcome::Applied, None)
             } else {
                 (unknown_run(run), None)
             }
         }
+        // Entity-lifecycle commands: the single-transaction seam (idempotency + write-model + activity
+        // append + live projection committed together).
+        CommandKind::CreateProject { .. }
+        | CommandKind::CreateGoal { .. }
+        | CommandKind::CreateBead { .. }
+        | CommandKind::SetGoalPhase { .. }
+        | CommandKind::AddBeadDependency { .. }
+        | CommandKind::AssignBead { .. }
+        | CommandKind::SetBeadStatus { .. }
+        | CommandKind::EmitCondition { .. }
+        | CommandKind::ResolveCondition { .. } => {
+            match inner.db.apply_command(&cmd.idempotency_key, &cmd.kind) {
+                Ok(applied) => {
+                    broadcast(&mut inner, applied.deltas);
+                    (applied.outcome, None)
+                }
+                Err(e) => (rejected_str(e.to_string()), None),
+            }
+        }
     };
-    inner.idem.record(&cmd.idempotency_key, outcome.clone());
     drop(inner);
 
     if let Some(run) = to_stream {
@@ -460,10 +536,18 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
     })
 }
 
+fn system_project() -> ProjectId {
+    ProjectId::new(SYSTEM_PROJECT_ID)
+}
+
 fn rejected(e: anyhow::Error) -> CommandOutcome {
     CommandOutcome::Rejected {
         reason: e.to_string(),
     }
+}
+
+fn rejected_str(reason: String) -> CommandOutcome {
+    CommandOutcome::Rejected { reason }
 }
 
 fn unknown_run(run: &RunId) -> CommandOutcome {
@@ -472,29 +556,55 @@ fn unknown_run(run: &RunId) -> CommandOutcome {
     }
 }
 
-/// Append an event to the topic log (assigning the monotonic sequence), persist the cursor
-/// synchronously, and fan it out to subscribers.
-fn publish(inner: &mut Inner, event: EventKind) {
-    let seq = inner.log.append(event.clone());
-    let _ = inner.db.save_cursor(TOPIC, seq.value());
+/// Broadcast a batch of committed deltas to subscribers (only after the store transaction committed).
+fn broadcast(inner: &mut Inner, deltas: Vec<AppendedEvent>) {
+    for d in deltas {
+        inner.hub.broadcast(Delta {
+            topic: d.topic,
+            seq: Seq(d.seq as u32),
+            event: d.event,
+        });
+    }
+}
+
+/// Durably append an engine-emitted domain event (applying the store's mechanical condition mappings)
+/// and broadcast every resulting delta. Domain events stream on `Topic::Fleet`.
+fn publish_domain(inner: &mut Inner, project: &ProjectId, event: EventKind) {
+    if let Ok(deltas) = inner.db.record_engine_event(project, &Topic::Fleet, &event) {
+        broadcast(inner, deltas);
+    }
+}
+
+/// Broadcast a chunk of agent terminal output on its ephemeral per-run stream (never persisted).
+fn publish_output(inner: &mut Inner, run: &RunId, chunk: String) {
+    let seq = inner.output_seq.entry(run.clone()).or_insert(0);
+    *seq += 1;
+    let seq = Seq(*seq);
     inner.hub.broadcast(Delta {
-        topic: Topic::Fleet,
+        topic: Topic::AgentStream { run: run.clone() },
         seq,
-        event,
+        event: EventKind::AgentOutput {
+            run: run.clone(),
+            chunk,
+        },
     });
 }
 
-/// Run an engine event through the pure fold and perform the effects it emits — publishing wire
-/// events and executing the engine-internal `Respawn`/`Reap` effects through the port (the api owns
-/// no tmux/process effects; it only routes the engine's commands to the host).
-fn apply_engine<H: AgentHost>(host: &H, inner: &mut Inner, event: EngineEvent) {
+/// Run an engine event through the pure fold and perform the effects it emits: publishing domain
+/// events durably, executing `Respawn`/`Reap` through the host, and mapping the `Capacity` effect to a
+/// `Capacity` condition (the mechanical mapping). The api owns no tmux/process effects.
+fn apply_engine<H: AgentHost>(
+    host: &H,
+    inner: &mut Inner,
+    project: &ProjectId,
+    event: EngineEvent,
+) {
     let (next, commands) = fold(&inner.fleet, event);
     inner.fleet = next;
     for cmd in commands {
         match cmd {
-            EngineCommand::Publish(event) => publish(inner, event),
+            EngineCommand::Publish(event) => publish_domain(inner, project, event),
             EngineCommand::Respawn { run } => {
-                // Auto-respawn in the existing worktree; track the new pane for this run.
                 if let Some(pane) = inner.panes.get(&run).cloned() {
                     if let Ok(new_pane) = host.respawn(&pane) {
                         inner.panes.insert(run, new_pane);
@@ -507,16 +617,28 @@ fn apply_engine<H: AgentHost>(host: &H, inner: &mut Inner, event: EngineEvent) {
                 }
                 inner.panes.remove(&run);
             }
-            EngineCommand::Capacity { .. } => {
-                // An informational throttle; routing it into the Inbox is the orchestration/UI phase.
+            EngineCommand::Capacity { run } => {
+                // The mechanical Capacity mapping: surface a Capacity condition on the run's entity.
+                let on = inner
+                    .db
+                    .run_entity(&run)
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| EntityRef::Project(project.clone()));
+                if let Ok(deltas) =
+                    inner
+                        .db
+                        .emit_condition(project, ConditionKind::Capacity, &on, None)
+                {
+                    broadcast(inner, deltas);
+                }
             }
         }
     }
 }
 
-/// Supervise one agent: stream its output and fold its liveness facts through the `HealthPolicy`
-/// until it dies or is reaped. Re-reads the run's current pane each tick so a respawn (which gives the
-/// run a new pane) and a reap (which removes it) are both followed correctly.
+/// Supervise one agent: stream its output and fold its liveness facts through the `HealthPolicy` until
+/// it dies or is reaped. Re-reads the run's current pane each tick so respawn/reap are followed.
 async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
     let mut last = String::new();
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
@@ -524,33 +646,26 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
     loop {
         ticker.tick().await;
         let now_ms = start.elapsed().as_millis() as u64;
-        // The run's current pane (changes across a respawn; gone after a reap).
         let pane = { state.inner.lock().await.panes.get(&run_id).cloned() };
         let Some(pane) = pane else { break };
 
-        // Stream output deltas.
         let frame = state.host.capture(&pane).unwrap_or_default();
         if frame != last && !frame.is_empty() {
             last = frame.clone();
             let mut inner = state.inner.lock().await;
-            publish(
-                &mut inner,
-                EventKind::AgentOutput {
-                    run: run_id.clone(),
-                    chunk: frame,
-                },
-            );
+            publish_output(&mut inner, &run_id, frame);
         }
 
-        // Fold the raw liveness fact through the engine's HealthPolicy.
         let fact = state
             .host
             .liveness(&pane)
             .unwrap_or(LivenessFact::Heartbeat);
         let mut inner = state.inner.lock().await;
+        let project = inner.db.run_project(&run_id).unwrap_or(system_project());
         apply_engine(
             &state.host,
             &mut inner,
+            &project,
             EngineEvent::Liveness {
                 run: run_id.clone(),
                 fact,
