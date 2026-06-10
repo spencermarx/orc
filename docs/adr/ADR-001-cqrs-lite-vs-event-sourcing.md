@@ -1,7 +1,9 @@
 # ADR-001: CQRS-lite vs full event sourcing
 
-- **Status:** Proposed
-- **Source of truth:** the `store` capability spec (lands in Phase 2)
+- **Status:** Accepted (implemented in Phase 2)
+- **Source of truth:** the [`state-store`](../../openspec/specs/state-store/spec.md),
+  [`command-seam`](../../openspec/specs/command-seam/spec.md), and
+  [`read-projections`](../../openspec/specs/read-projections/spec.md) capability specs
 - **Supplements:** [high-level plan §5.3](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
 
 ## Context

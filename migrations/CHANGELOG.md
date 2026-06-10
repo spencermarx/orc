@@ -52,3 +52,101 @@ daemon stores all state in SQLite from a clean slate.
   using a per-topic monotonic sequence number as a resume cursor.
 
 No schema or wire migrations precede this baseline. Subsequent phases append their migrations below.
+
+---
+
+## Phase 2 — State engine + domain persistence (`SCHEMA_VERSION` 1 → 2)
+
+Phase 2 turns the minimal Phase-0/1 store (a resume cursor + the write-intent journal) into the CQRS-lite
+state engine: a normalized write model, an append-only activity/outbox log, read projections, condition
+emission + the Inbox queue, the git branch topology, and SQLite work-tracking. Migrations are now applied
+by a **versioned-step runner** (ordered steps, each in one transaction, able to alter/backfill) rather than
+the Phase-0 single `CREATE IF NOT EXISTS` batch.
+
+### SCHEMA MIGRATIONS (applied automatically on daemon boot)
+
+#### `workspace` / `project` / `goal` / `bead` / `bead_dependency` / `bead_review` / `condition` — Additive
+
+**What:** The normalized write model (the system of record), every project-scoped table carrying a
+`project_id` foreign key. `bead_review` holds the **authoritative** `(round, domain_status, run_state)` —
+the review-round counter is a column, never a projection artifact (the §25 safety net reads it directly).
+`condition` stores open conditions with their resolution key `(auto_resolve_on, on_kind, on_id)` + an
+`open|resolved` state; `RESOLVED` is a log entry, never a row/filter. **Why:** populate + persist the
+already-deployed domain model. **Power-loss:** forward-only `CREATE`; no data transform.
+
+#### `activity_log` — Additive
+
+**What:** The append-only War Log + WS delta source — a single per-project total order (`log_seq`, i64)
+with a per-`(project, topic)` `seq` (i64, unique) derived from it that is the durable resume cursor.
+Retained in full (no compaction in Phase 2). **Terminal/stream bytes are never stored here** (they live in
+the Phase-1 `pipe-pane` logs); only typed domain events. **Why:** a single total order makes cross-topic
+projections (the Inbox) and "rebuild == incremental" well-defined.
+
+#### `topic_cursor` — Backfilled
+
+**What:** Rebuilt project-scoped: `(project_id, topic)` primary key, `seq` as i64. Existing v1 cursor rows
+are backfilled under the reserved **system project** (`proj-system`). **Why:** multi-project isolation +
+no `u32` wrap on the unbounded log. **Power-loss:** the v1→v2 step copies rows in one transaction.
+
+#### `idempotency` / `run_binding` / `merge_intent` / `projection_version` / `inbox` — Additive
+
+**What:** Durable command idempotency `(idempotency_key PRIMARY KEY, command_outcome, applied_at)` (full
+retention, no TTL); the run→entity binding persisted atomically at spawn; the reconcilable git↔SQLite merge
+journal (keyed on `bead_id` + the expected post-merge sha); read-model/**projection** versions tracked
+**separately** from the write-schema version; the live Inbox queue projection. **Why:** "synchronous
+read-after-write" + "committed idempotency" + the cross-system merge reconcile become real.
+
+#### Seed: the system workspace/project
+
+**What:** `ws-system` / `proj-system` are seeded so fleet-level + un-orchestrated (Phase-1) activity has a
+project to anchor to. Orchestrated projects are created via `CreateProject`.
+
+### WIRE-PROTOCOL CHANGES (regenerated from the domain model via ts-rs)
+
+#### `CommandKind` — Breaking (`Launch`) + Compatible (additions)
+
+**What:** Nine entity-lifecycle commands added (`CreateProject`/`CreateGoal`/`CreateBead`/`SetGoalPhase`/
+`AddBeadDependency`/`AssignBead`/`SetBeadStatus`/`EmitCondition`/`ResolveCondition`). `Launch` now carries
+the **`inhabits: EntityRef`** the run inhabits (bound atomically at spawn — no unbound window). **Client
+impact:** clients constructing `Launch` must supply the inhabited entity (a fleet run inhabits the system
+project). Each variant has its companion `CommandTag`.
+
+#### `EventKind` — Compatible
+
+**What:** Nine activity events added (`ProjectCreated`/`GoalCreated`/`BeadCreated`/`GoalPhaseSet`/
+`BeadDependencyAdded`/`BeadAssigned`/`BeadStatusSet`/`ConditionEmitted`/`ConditionResolved`), each tagged.
+`ConditionResolved` is the `RESOLVED` log entry, naming the resolution key `(trigger, on)`.
+
+#### `QueryKind` / `QueryResultKind` — Compatible
+
+**What:** Read-model snapshot queries added (`Projects`/`Inbox`/`Goals`/`Beads`) returning `ProjectView`/
+`GoalView`/`BeadView`/`InboxEntry`; these enums gained their **first** `QueryTag`/`QueryResultTag` companions
+(mirroring the `CommandTag`/`EventTag` convention). **Resume:** agent terminal output now streams on the
+ephemeral `AgentStream` topic (not persisted); durable domain deltas stream on `Fleet` and resume from the
+activity log.
+
+### OPERATIONAL CHANGES
+
+#### Command seam — direct cutover
+
+**What:** The walking-skeleton in-memory topic log + idempotency registry are **removed**. Every command
+runs in one SQLite transaction (durable idempotency → write-model → activity-log append → live projection →
+commit), broadcasting only after commit; the durable `activity_log` is the source of sequence + history.
+**Action:** none — greenfield, no on-disk data.
+
+#### Boot order + backup
+
+**What:** Boot is **migrate-write → integrity-check (fail-fast on corruption) → migrate/rebuild read
+projections → reconcile (git merges) → resume**. A corrupt database **halts boot with a typed error**
+rather than serving. A WAL-safe **backup** entry point (`VACUUM INTO`) produces a consistent snapshot while
+the daemon runs.
+
+#### `synchronous=NORMAL` power-loss window — documented
+
+The store runs WAL + `synchronous=NORMAL`. The trade-off: on an **OS crash or power loss**, the **last
+committed transaction(s) since the most recent WAL checkpoint may be lost**, but the database is **never
+corrupted** (WAL framing + the boot integrity-check guarantee a consistent open). A normal process exit or
+daemon restart loses nothing (the WAL is intact). Operators wanting a zero-loss window can raise
+`synchronous=FULL` at a per-commit fsync cost; Phase 2 keeps `NORMAL` as the default (the activity log +
+the Phase-1 write-intent journal + the git↔SQLite merge reconcile recover any interrupted operation on the
+next boot). Take periodic backups via the WAL-safe backup entry point for point-in-time recovery.

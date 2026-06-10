@@ -1,7 +1,7 @@
 # ADR-002: Work-tracking in SQLite vs Dolt
 
-- **Status:** Proposed
-- **Source of truth:** the `store` capability spec (lands in Phase 2)
+- **Status:** Accepted (implemented in Phase 2)
+- **Source of truth:** the [`work-tracking`](../../openspec/specs/work-tracking/spec.md) capability spec
 - **Supplements:** [high-level plan §5.3](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
 
 ## Context

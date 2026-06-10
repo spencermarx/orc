@@ -48,6 +48,6 @@
 - [x] 6.4 Regenerate TS via `ts-rs`; **drift + round-trip + `never`-default** gates green (both directions); snapshot-then-delta resume holds **across restart**.
 
 ## 7. Validation
-- [ ] 7.1 `openspec validate add-rewrite-phase-2-state-engine --strict` passes.
-- [ ] 7.2 `cargo fmt --check` + `clippy -D warnings` clean; all Rust + TS lanes + the wire-drift + `no-v1-survivors` gates green.
-- [ ] 7.3 Update `migrations/CHANGELOG.md` (schema v2 + power-loss note) and the ADRs touched (ADR-001 CQRS-lite, ADR-002 work-tracking, ADR-011 sequence/versioning) → link the now-deployed Phase-2 specs.
+- [x] 7.1 `openspec validate add-rewrite-phase-2-state-engine --strict` passes.
+- [x] 7.2 `cargo fmt --check` + `clippy -D warnings` clean; all Rust + TS lanes + the wire-drift + `no-v1-survivors` gates green.
+- [x] 7.3 Update `migrations/CHANGELOG.md` (schema v2 + power-loss note) and the ADRs touched (ADR-001 CQRS-lite, ADR-002 work-tracking, ADR-011 sequence/versioning) → link the now-deployed Phase-2 specs.
