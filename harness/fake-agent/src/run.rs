@@ -101,12 +101,21 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
                     &format!("QUESTION: {text}"),
                 );
             }
-            Step::AwaitKeys { pattern } => loop {
-                let line = read_line();
-                if line.contains(pattern) {
-                    break;
+            Step::AwaitKeys { pattern } => {
+                // Read whole *submissions* — a bracketed paste is buffered as one block and submitted
+                // only on the trailing Enter, so a multi-line prompt never submits line-by-line.
+                let _ = writeln!(out, "fake-agent ready for input");
+                let _ = out.flush();
+                loop {
+                    match read_submission() {
+                        Some(s) if s.contains(pattern) => break,
+                        Some(_) => continue,
+                        None => break,
+                    }
                 }
-            },
+                let _ = writeln!(out, "received submission");
+                let _ = out.flush();
+            }
             Step::Idle { ms } => match ms {
                 Some(ms) => std::thread::sleep(Duration::from_millis(*ms)),
                 None => park_forever(),
@@ -240,6 +249,41 @@ fn read_line() -> String {
     let mut line = String::new();
     let _ = std::io::stdin().lock().read_line(&mut line);
     line.replace("\u{1b}[200~", "").replace("\u{1b}[201~", "")
+}
+
+/// Read one *submission* from the PTY. A **bracketed paste** (`ESC[200~ … ESC[201~`) is accumulated
+/// as a single block across its interior newlines and returned only once the closing `201~` line is
+/// terminated — which, with `paste-buffer -p` + a separate `send-keys Enter`, happens on the
+/// **explicit submit keystroke**. So a multi-line prompt never submits line-by-line. A plain typed
+/// line (no markers) is a submission on its own Enter. Returns `None` on EOF.
+fn read_submission() -> Option<String> {
+    let stdin = std::io::stdin();
+    let mut guard = stdin.lock();
+    let mut acc = String::new();
+    let mut in_paste = false;
+    loop {
+        let mut line = String::new();
+        if guard.read_line(&mut line).unwrap_or(0) == 0 {
+            return (in_paste || !acc.is_empty()).then_some(acc);
+        }
+        let has_start = line.contains("\u{1b}[200~");
+        let has_end = line.contains("\u{1b}[201~");
+        let cleaned = line.replace("\u{1b}[200~", "").replace("\u{1b}[201~", "");
+        if has_start {
+            in_paste = true;
+        }
+        if in_paste {
+            acc.push_str(&cleaned);
+            if has_end {
+                // The paste block is complete; its closing line was terminated by the explicit submit.
+                return Some(acc.trim_end().to_string());
+            }
+            // Otherwise keep accumulating across interior newlines — no premature submit.
+        } else {
+            // A plain typed line submits on its own Enter.
+            return Some(cleaned.trim_end().to_string());
+        }
+    }
 }
 
 fn json_line(kind: &str, text: &str) -> String {

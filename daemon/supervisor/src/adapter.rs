@@ -92,6 +92,11 @@ pub trait HarnessAdapter: Send + Sync {
     /// to a human (an answer/kind outside the recorded grammar is never blindly keyed).
     fn answer_keys(&self, kind: AwaitingKind, answer: &PromptAnswer) -> Option<Vec<String>>;
 
+    /// The explicit submit keystroke (never bundled with the prompt text). Default `Enter` (`C-m`).
+    fn submit_key(&self) -> &'static str {
+        "Enter"
+    }
+
     /// The committed cassette backing this adapter, if recorded.
     fn cassette(&self) -> Option<&Cassette>;
 

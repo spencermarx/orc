@@ -356,10 +356,25 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
             }
         }
         CommandKind::SendPrompt { run, text } => match inner.panes.get(run).cloned() {
-            Some(pane) => match state.host.send_prompt(&pane, text) {
-                Ok(()) => (CommandOutcome::Applied, None),
-                Err(e) => (rejected(e), None),
-            },
+            Some(pane) => {
+                // Write-intent journal: record the prompt *pending* before sending, ack only on
+                // success. A crash between journal and ack leaves it pending → replayed once on boot
+                // (the idempotency key dedups, so it is never delivered twice).
+                let intent = orc_store::WriteIntent {
+                    id: cmd.idempotency_key.as_str().to_owned(),
+                    run: run.as_str().to_owned(),
+                    pane: pane.clone(),
+                    text: text.clone(),
+                };
+                let _ = inner.db.journal_write(&intent);
+                match state.host.send_prompt(&pane, text) {
+                    Ok(()) => {
+                        let _ = inner.db.ack_write(&intent.id);
+                        (CommandOutcome::Applied, None)
+                    }
+                    Err(e) => (rejected(e), None),
+                }
+            }
             None => (unknown_run(run), None),
         },
         CommandKind::AnswerPrompt { run, answer } => match inner.panes.get(run).cloned() {

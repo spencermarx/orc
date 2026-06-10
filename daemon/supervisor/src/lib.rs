@@ -15,6 +15,7 @@ pub mod lifecycle;
 pub mod observation;
 pub mod reaper;
 pub mod tmux;
+pub mod write;
 
 pub use adapter::{
     adapter_for, adapters, fidelity_matrix, Adapter, AdapterLaunch, CostSource, HarnessAdapter,
@@ -28,3 +29,4 @@ pub use observation::{
 };
 pub use reaper::{orphans, pane_is_gone, reconcile_orphans, teardown, OrphanDisposition};
 pub use tmux::{PaneInfo, TmuxServer};
+pub use write::{answer_prompt, buffer_name, deliver_prompt, AnswerOutcome, WriteQueue};

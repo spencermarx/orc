@@ -79,6 +79,56 @@ impl TmuxServer {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     }
 
+    /// Run a tmux command feeding `stdin_data` to its stdin (for `load-buffer -`, which reads the
+    /// buffer from stdin — no argv-length or shell-escaping limit on the prompt body).
+    fn run_with_stdin(&self, args: &[&str], stdin_data: &[u8]) -> Result<()> {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = self
+            .cmd()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("tmux {args:?} (is tmux installed?)"))?;
+        child
+            .stdin
+            .take()
+            .context("tmux stdin")?
+            .write_all(stdin_data)?;
+        let out = child.wait_with_output()?;
+        if !out.status.success() {
+            bail!(
+                "tmux {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Ok(())
+    }
+
+    /// Load `text` into a **named** paste buffer from stdin (`load-buffer -b <name> -`). The named
+    /// buffer is per-pane so concurrent deliveries to different panes never collide on the anonymous
+    /// buffer stack; stdin delivery imposes no argv/escaping limit on the prompt body.
+    pub fn load_buffer(&self, name: &str, text: &str) -> Result<()> {
+        self.run_with_stdin(&["load-buffer", "-b", name, "-"], text.as_bytes())
+    }
+
+    /// Bracketed-paste a named buffer into a pane (`paste-buffer -p -d`): with `-p` tmux wraps the
+    /// block in paste markers **only if the app requested bracketed-paste mode** (2004), so the whole
+    /// multi-line block is delivered atomically; `-d` deletes the buffer after. Submission is a
+    /// separate keystroke — never bundled here.
+    pub fn paste_buffer_bracketed(&self, pane_id: &str, name: &str) -> Result<()> {
+        self.run(&["paste-buffer", "-p", "-d", "-b", name, "-t", pane_id])
+            .map(|_| ())
+    }
+
+    /// Send a single key by name (e.g. `Enter`/`C-m`) — the explicit, separate submit keystroke.
+    pub fn send_key(&self, pane_id: &str, key: &str) -> Result<()> {
+        self.run(&["send-keys", "-t", pane_id, key]).map(|_| ())
+    }
+
     /// The name of the holder session that keeps the server alive across agent deaths.
     const HOLDER: &'static str = "orc-holder";
 

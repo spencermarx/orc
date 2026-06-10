@@ -16,6 +16,16 @@ use thiserror::Error;
 /// The current schema version applied by [`Db::migrate`].
 pub const SCHEMA_VERSION: i64 = 1;
 
+/// A journaled prompt-delivery intent (Phase-1 §6). Recorded pending before the prompt is sent and
+/// acked only on observed consumption, so a crash mid-write replays it exactly once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteIntent {
+    pub id: String,
+    pub run: String,
+    pub pane: String,
+    pub text: String,
+}
+
 #[derive(Debug, Error)]
 pub enum StoreError {
     #[error("sqlite error: {0}")]
@@ -59,6 +69,16 @@ impl Db {
              CREATE TABLE IF NOT EXISTS topic_cursor (
                  topic TEXT PRIMARY KEY,
                  seq   INTEGER NOT NULL
+             );
+             -- The write-intent journal (Phase-1 §6): a prompt is journaled 'pending' before it is
+             -- sent and marked 'consumed' only on observed consumption, so a crash mid-write neither
+             -- drops nor duplicates it. The PRIMARY KEY makes journaling idempotent (replay-once).
+             CREATE TABLE IF NOT EXISTS write_intent (
+                 id    TEXT PRIMARY KEY,
+                 run   TEXT NOT NULL,
+                 pane  TEXT NOT NULL,
+                 text  TEXT NOT NULL,
+                 consumed INTEGER NOT NULL DEFAULT 0
              );",
         )?;
         self.conn.execute(
@@ -66,6 +86,43 @@ impl Db {
             [SCHEMA_VERSION],
         )?;
         Ok(())
+    }
+
+    /// Journal a write intent as **pending** (idempotent on `id` — re-journaling the same id is a
+    /// no-op, so a retried send never duplicates the prompt).
+    pub fn journal_write(&self, intent: &WriteIntent) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO write_intent (id, run, pane, text, consumed)
+             VALUES (?1, ?2, ?3, ?4, 0)",
+            rusqlite::params![intent.id, intent.run, intent.pane, intent.text],
+        )?;
+        Ok(())
+    }
+
+    /// Mark a write intent **consumed** — called only on *observed* consumption, so it is never
+    /// replayed after a restart.
+    pub fn ack_write(&self, id: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE write_intent SET consumed = 1 WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
+    /// The still-pending (un-acked) write intents — the set re-delivered exactly once on restart.
+    pub fn pending_writes(&self) -> Result<Vec<WriteIntent>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, run, pane, text FROM write_intent WHERE consumed = 0 ORDER BY rowid",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(WriteIntent {
+                    id: r.get(0)?,
+                    run: r.get(1)?,
+                    pane: r.get(2)?,
+                    text: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     /// The highest applied schema version.
@@ -117,6 +174,36 @@ mod tests {
         // Idempotent.
         db.migrate().unwrap();
         assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn write_intent_journal_replays_exactly_once_across_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orc.sqlite");
+        let intent = WriteIntent {
+            id: "w1".into(),
+            run: "r1".into(),
+            pane: "%1".into(),
+            text: "do the thing".into(),
+        };
+        {
+            let db = Db::open(&path).unwrap();
+            db.journal_write(&intent).unwrap();
+            // Idempotent: re-journaling the same id does not duplicate it.
+            db.journal_write(&intent).unwrap();
+            assert_eq!(db.pending_writes().unwrap(), vec![intent.clone()]);
+        }
+        // "Crash" before ack → on restart the intent is still pending (replay-once).
+        {
+            let db = Db::open(&path).unwrap();
+            let pending = db.pending_writes().unwrap();
+            assert_eq!(pending, vec![intent.clone()]);
+            // Deliver + observe consumption → ack.
+            db.ack_write(&intent.id).unwrap();
+        }
+        // After ack, a restart replays nothing (not delivered twice).
+        let db = Db::open(&path).unwrap();
+        assert!(db.pending_writes().unwrap().is_empty());
     }
 
     #[test]

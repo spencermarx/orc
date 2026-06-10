@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
 
+use std::time::Duration;
+
 use orc_api::{serve, AgentHost, LaunchRequest, RunningServer, ServeConfig};
 use orc_protocol::domain::{
     arbitrate, AgentObservation, AgentRole, ObservationSource, PromptAnswer, RunId,
@@ -15,8 +17,11 @@ use orc_protocol::domain::{
 use orc_store::Db;
 use orc_supervisor::{
     adapter_for, harness_from_token, launch, normalize, observe_transcript_file, AdapterLaunch,
-    AgentLaunch, HarnessAdapter, TmuxServer,
+    AgentLaunch, AnswerOutcome, HarnessAdapter, TmuxServer, WriteQueue,
 };
+
+/// How long the write path waits for readiness / post-answer verification (a deadline, not a sleep).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A tmux-backed [`AgentHost`]: launches each harness's interactive CLI (or the `fake-agent`) into a
 /// pane via its adapter, drives it, and observes it — the only place tmux/process effects live.
@@ -29,6 +34,8 @@ pub struct TmuxAgentHost {
     /// Where per-run durable signals live: the `pipe-pane` raw log (`<run>.log`) opened at pane birth
     /// and the structured transcript (`<run>.jsonl`). `None` disables them (the holder-cwd case).
     transcripts_dir: Option<PathBuf>,
+    /// The per-pane single-writer queue — the daemon and the human composer serialize on one PTY.
+    writes: WriteQueue,
 }
 
 impl TmuxAgentHost {
@@ -38,6 +45,7 @@ impl TmuxAgentHost {
             agent_bin,
             workdir: None,
             transcripts_dir: None,
+            writes: WriteQueue::new(),
         }
     }
 
@@ -175,24 +183,47 @@ impl AgentHost for TmuxAgentHost {
     }
 
     fn send_prompt(&self, pane_id: &str, text: &str) -> Result<()> {
-        // First cut: literal text + a separate submit key. The disciplined named-buffer bracketed
-        // paste + readiness gate + single-writer queue is the agent-write-path capability (§6).
-        self.tmux.send_text(pane_id, text)?;
-        self.tmux.send_enter(pane_id)
+        // Disciplined delivery: serialize on the pane's single-writer queue, gate on readiness (the
+        // pane is alive and not mid-turn), then named-buffer bracketed paste + separate submit.
+        let adapter = self.adapter_for_pane(pane_id)?;
+        let submit = adapter.submit_key();
+        let ready = || {
+            !matches!(
+                self.observe(pane_id).ok().flatten(),
+                Some(AgentObservation::Producing)
+            ) && self.tmux.pane_is_dead(pane_id).map(|d| !d).unwrap_or(false)
+        };
+        self.writes
+            .deliver(&self.tmux, pane_id, text, submit, ready, WRITE_TIMEOUT)
     }
 
     fn answer_prompt(&self, pane_id: &str, answer: &PromptAnswer) -> Result<()> {
-        // First cut: a direct answer→keystroke mapping. The recorded-grammar mapping with
-        // post-answer verification and fail-safe-to-human is the write-path capability (§6).
-        match answer {
-            PromptAnswer::Approve => self.tmux.send_text(pane_id, "y")?,
-            PromptAnswer::Deny => self.tmux.send_text(pane_id, "n")?,
-            PromptAnswer::Choice { index } => {
-                self.tmux.send_text(pane_id, &(index + 1).to_string())?
-            }
-            PromptAnswer::Text { text } => self.tmux.send_text(pane_id, text)?,
+        // The prompt kind is observed from the pane; the answer is mapped via the harness's recorded
+        // grammar, verified after the fact, and fails safe to a human for anything uncovered.
+        let adapter = self.adapter_for_pane(pane_id)?;
+        let kind = match self
+            .observe(pane_id)?
+            .ok_or_else(|| anyhow!("no observation"))?
+        {
+            AgentObservation::AwaitingInput { kind } => kind,
+            other => anyhow::bail!("answer_prompt: pane is not awaiting input ({other:?})"),
+        };
+        match orc_supervisor::answer_prompt(
+            &self.tmux,
+            &adapter,
+            pane_id,
+            kind,
+            answer,
+            WRITE_TIMEOUT,
+        )? {
+            AnswerOutcome::Verified => Ok(()),
+            AnswerOutcome::Unverified => Err(anyhow!(
+                "answer sent but not verified against the pane state"
+            )),
+            AnswerOutcome::FailSafe => Err(anyhow!(
+                "prompt outside the recorded grammar — failed safe to a human (no key pressed)"
+            )),
         }
-        self.tmux.send_enter(pane_id)
     }
 
     fn respawn(&self, pane_id: &str) -> Result<String> {
