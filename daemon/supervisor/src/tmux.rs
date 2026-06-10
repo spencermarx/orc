@@ -118,32 +118,53 @@ impl TmuxServer {
     }
 
     /// Launch a program in a fresh pane (a window in the holder server), stamping the durable
-    /// `@orc_*` identity cache. Returns the tmux `pane_id`.
+    /// `@orc_*` identity cache. The interactive agent runs with `cwd` as its working directory (its
+    /// git worktree). Returns the tmux `pane_id`.
     pub fn spawn_pane(
         &self,
         run_id: &str,
         role: &str,
         harness: &str,
+        cwd: Option<&str>,
         program: &str,
         args: &[&str],
     ) -> Result<String> {
         self.ensure_started()?;
-        let mut spawn = vec![
-            "new-window",
-            "-t",
-            Self::HOLDER,
-            "-P",
-            "-F",
-            "#{pane_id}",
-            "--",
-            program,
-        ];
+        let mut spawn = vec!["new-window", "-t", Self::HOLDER, "-P", "-F", "#{pane_id}"];
+        if let Some(dir) = cwd {
+            spawn.push("-c");
+            spawn.push(dir);
+        }
+        spawn.push("--");
+        spawn.push(program);
         spawn.extend_from_slice(args);
         let pane_id = self.run(&spawn)?.trim().to_owned();
         self.set_pane_opt(&pane_id, "@orc_run_id", run_id)?;
         self.set_pane_opt(&pane_id, "@orc_role", role)?;
         self.set_pane_opt(&pane_id, "@orc_harness", harness)?;
         Ok(pane_id)
+    }
+
+    /// The pane's current working directory (`#{pane_current_path}`) — proves an interactive agent was
+    /// launched in its worktree.
+    pub fn pane_current_path(&self, pane_id: &str) -> Result<String> {
+        Ok(self
+            .run(&[
+                "display-message",
+                "-p",
+                "-t",
+                pane_id,
+                "#{pane_current_path}",
+            ])?
+            .trim()
+            .to_owned())
+    }
+
+    /// The pane window's last-activity epoch (`#{window_activity}`, seconds) — the watchdog heartbeat
+    /// source. Advances when the pane produces output.
+    pub fn window_activity(&self, pane_id: &str) -> Result<u64> {
+        let v = self.run(&["display-message", "-p", "-t", pane_id, "#{window_activity}"])?;
+        Ok(v.trim().parse().unwrap_or(0))
     }
 
     pub fn set_pane_opt(&self, pane_id: &str, name: &str, value: &str) -> Result<()> {
@@ -226,6 +247,31 @@ impl TmuxServer {
             .unwrap_or(true))
     }
 
+    /// Whether the pane still exists at all (alive or `remain-on-exit` dead). False once it is gone.
+    pub fn has_pane(&self, pane_id: &str) -> Result<bool> {
+        Ok(self.list_panes()?.iter().any(|p| p.pane_id == pane_id))
+    }
+
+    /// The exit status of a dead pane (`#{pane_dead_status}`); 0 if the pane is still alive.
+    pub fn pane_dead_status(&self, pane_id: &str) -> Result<i32> {
+        let v = self.run(&[
+            "display-message",
+            "-p",
+            "-t",
+            pane_id,
+            "#{pane_dead_status}",
+        ])?;
+        Ok(v.trim().parse().unwrap_or(0))
+    }
+
+    /// The full [`PaneInfo`] (identity cache included) for a pane id.
+    pub fn pane_info(&self, pane_id: &str) -> Result<Option<PaneInfo>> {
+        Ok(self
+            .list_panes()?
+            .into_iter()
+            .find(|p| p.pane_id == pane_id))
+    }
+
     pub fn kill_pane(&self, pane_id: &str) -> Result<()> {
         self.run(&["kill-pane", "-t", pane_id]).map(|_| ())
     }
@@ -257,7 +303,7 @@ mod tests {
         let g = server();
         let s = &g.0;
         let pane = s
-            .spawn_pane("run-xyz", "engineer", "fake", "sleep", &["30"])
+            .spawn_pane("run-xyz", "engineer", "fake", None, "sleep", &["30"])
             .unwrap();
 
         // The pane is discoverable and carries its durable identity.
@@ -282,7 +328,7 @@ mod tests {
         let s = &g.0;
         // A program that exits immediately; remain-on-exit keeps the pane.
         let pane = s
-            .spawn_pane("run-dead", "engineer", "fake", "true", &[])
+            .spawn_pane("run-dead", "engineer", "fake", None, "true", &[])
             .unwrap();
         // Poll until tmux marks it dead (no sleeps — bounded spin).
         let mut dead = false;

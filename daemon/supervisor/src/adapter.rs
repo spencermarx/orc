@@ -26,8 +26,10 @@ const HEADLESS_FLAGS: &[&str] = &["-p", "--print", "--prompt", "--headless"];
 
 /// What the supervisor needs to launch one agent interactively. The worktree is the spawn **cwd**
 /// (not an argv element); persona/session-id flow into the argv where the harness supports them.
+/// All three are optional: Phase 1 has no orchestration-assigned worktree/persona yet, and a session
+/// id is minted only for harnesses that accept one.
 pub struct AdapterLaunch<'a> {
-    pub worktree: &'a Path,
+    pub worktree: Option<&'a Path>,
     pub persona: Option<&'a str>,
     pub session_id: Option<&'a str>,
     pub label: &'a str,
@@ -290,6 +292,18 @@ fn is_submit_key(key: &str) -> bool {
     matches!(key, "Enter" | "C-m" | "\r" | "\n")
 }
 
+/// The adapter for a harness (`fake` carries the `fake-agent` bin path). Used by the supervisor to
+/// resolve a pane's harness — read from its `@orc_harness` cache — back to its adapter.
+pub fn adapter_for(harness: Harness, fake_bin: impl Into<String>) -> Adapter {
+    match harness {
+        Harness::Claude => Adapter::claude(),
+        Harness::Codex => Adapter::codex(),
+        Harness::Gemini => Adapter::gemini(),
+        Harness::OpenCode => Adapter::opencode(),
+        Harness::Fake => Adapter::fake(fake_bin),
+    }
+}
+
 /// The Phase-1 supported set — one adapter per harness. `fake` carries the `fake-agent` bin path.
 pub fn adapters(fake_bin: impl Into<String>) -> Vec<Adapter> {
     vec![
@@ -313,7 +327,7 @@ mod tests {
 
     fn launch() -> AdapterLaunch<'static> {
         AdapterLaunch {
-            worktree: Path::new("/tmp/wt"),
+            worktree: Some(Path::new("/tmp/wt")),
             persona: Some("you are an engineer"),
             session_id: Some("11111111-1111-1111-1111-111111111111"),
             label: "build",

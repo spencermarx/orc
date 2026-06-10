@@ -6,38 +6,93 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 
 use orc_api::{serve, AgentHost, LaunchRequest, RunningServer, ServeConfig};
-use orc_protocol::domain::{PromptAnswer, RunId};
+use orc_protocol::domain::{AgentObservation, AgentRole, PromptAnswer, RunId};
 use orc_store::Db;
-use orc_supervisor::{launch, AgentLaunch, TmuxServer};
+use orc_supervisor::{
+    adapter_for, harness_from_token, launch, AdapterLaunch, AgentLaunch, HarnessAdapter, TmuxServer,
+};
 
-/// A tmux-backed [`AgentHost`]: launches `fake-agent` (or, later, a real CLI) into a pane and
-/// observes it through tmux.
+/// A tmux-backed [`AgentHost`]: launches each harness's interactive CLI (or the `fake-agent`) into a
+/// pane via its adapter, drives it, and observes it — the only place tmux/process effects live.
 pub struct TmuxAgentHost {
     tmux: TmuxServer,
     agent_bin: PathBuf,
+    /// The default worktree for Phase-1 launches (orchestration assigns per-bead worktrees in later
+    /// phases). `None` launches in the holder's cwd.
+    workdir: Option<PathBuf>,
 }
 
 impl TmuxAgentHost {
     pub fn new(tmux: TmuxServer, agent_bin: PathBuf) -> Self {
-        Self { tmux, agent_bin }
+        Self {
+            tmux,
+            agent_bin,
+            workdir: None,
+        }
+    }
+
+    /// Launch interactively in `workdir` (the agent's git worktree as cwd).
+    pub fn with_workdir(mut self, workdir: Option<PathBuf>) -> Self {
+        self.workdir = workdir;
+        self
+    }
+
+    fn fake_bin(&self) -> String {
+        self.agent_bin.to_string_lossy().into_owned()
+    }
+
+    /// Resolve a pane's adapter from its durable `@orc_harness` identity cache.
+    fn adapter_for_pane(&self, pane_id: &str) -> Result<orc_supervisor::Adapter> {
+        let token = self
+            .tmux
+            .get_pane_opt(pane_id, "@orc_harness")?
+            .ok_or_else(|| anyhow!("pane {pane_id} carries no @orc_harness"))?;
+        let harness =
+            harness_from_token(&token).ok_or_else(|| anyhow!("unknown harness token {token}"))?;
+        Ok(adapter_for(harness, self.fake_bin()))
+    }
+
+    /// Build an interactive launch for a run via its harness adapter: persona (none yet in Phase 1),
+    /// a minted session id where the harness supports one, and the worktree as cwd.
+    fn interactive_launch(
+        &self,
+        run_id: RunId,
+        role: AgentRole,
+        adapter: &dyn HarnessAdapter,
+        label: &str,
+    ) -> AgentLaunch {
+        let session_id = adapter.fidelity().mints_session_id.then(mint_session_id);
+        let spec = AdapterLaunch {
+            worktree: self.workdir.as_deref(),
+            persona: None,
+            session_id: session_id.as_deref(),
+            label,
+        };
+        AgentLaunch::interactive(adapter, run_id, role, &spec)
     }
 }
 
 impl AgentHost for TmuxAgentHost {
     fn launch(&self, req: &LaunchRequest) -> Result<String> {
-        // Phase 1 §1: the host launches its configured binary (the `fake-agent` in tests); §4 sources
-        // the per-harness argv from the adapter. The requested harness/role flow into the spawn event.
-        let spec = AgentLaunch {
-            run_id: RunId::new(&req.run_id),
-            role: req.role,
-            harness: req.harness,
-            program: self.agent_bin.to_string_lossy().into_owned(),
-            args: vec!["--label".into(), req.label.clone()],
-        };
+        let adapter = adapter_for(req.harness, self.fake_bin());
+        let spec = self.interactive_launch(RunId::new(&req.run_id), req.role, &adapter, &req.label);
         launch(&self.tmux, &spec)
+    }
+
+    fn observe(&self, pane_id: &str) -> Result<Option<AgentObservation>> {
+        // A `remain-on-exit` death is the most authoritative fact — a crash is never mistaken for live.
+        if self.tmux.pane_is_dead(pane_id)? {
+            let status = self.tmux.pane_dead_status(pane_id)?;
+            return Ok(Some(AgentObservation::Exited { status }));
+        }
+        // Otherwise resolve the harness from the pane cache and classify its current frame. (The
+        // structured substrate + control-mode stream + hysteresis are the agent-observation layer.)
+        let adapter = self.adapter_for_pane(pane_id)?;
+        let frame = self.tmux.capture_pane(pane_id)?;
+        Ok(adapter.classify_capture(&frame))
     }
 
     fn capture(&self, pane_id: &str) -> Result<String> {
@@ -69,8 +124,39 @@ impl AgentHost for TmuxAgentHost {
         self.tmux.send_enter(pane_id)
     }
 
+    fn respawn(&self, pane_id: &str) -> Result<String> {
+        // Preserve identity + worktree: read them from the old pane's cache/cwd, kill it, and relaunch
+        // the same run in the same worktree via its adapter.
+        let info = self
+            .tmux
+            .pane_info(pane_id)?
+            .ok_or_else(|| anyhow!("respawn: pane {pane_id} not found"))?;
+        let run = info
+            .run_id
+            .clone()
+            .ok_or_else(|| anyhow!("respawn: pane has no run id"))?;
+        let role = info
+            .role
+            .as_deref()
+            .and_then(AgentRole::from_label)
+            .ok_or_else(|| anyhow!("respawn: pane has no valid role"))?;
+        let cwd = self.tmux.pane_current_path(pane_id).ok().map(PathBuf::from);
+        let adapter = self.adapter_for_pane(pane_id)?;
+
+        self.tmux.kill_pane(pane_id)?;
+        let session_id = adapter.fidelity().mints_session_id.then(mint_session_id);
+        let spec = AdapterLaunch {
+            worktree: cwd.as_deref().or(self.workdir.as_deref()),
+            persona: None,
+            session_id: session_id.as_deref(),
+            label: "respawn",
+        };
+        let relaunch = AgentLaunch::interactive(&adapter, RunId::new(run), role, &spec);
+        launch(&self.tmux, &relaunch)
+    }
+
     fn reap(&self, pane_id: &str) -> Result<()> {
-        self.tmux.kill_pane(pane_id)
+        orc_supervisor::teardown(&self.tmux, pane_id)
     }
 
     fn reconcile(&self) -> Result<Vec<(String, bool)>> {
@@ -84,6 +170,16 @@ impl AgentHost for TmuxAgentHost {
             .filter_map(|p| p.run_id.map(|r| (r, p.dead)))
             .collect())
     }
+}
+
+/// Mint a fresh session id in UUID shape (the form `claude --session-id` expects), derived from a
+/// time-ordered ULID so it is unique without an extra dependency.
+fn mint_session_id() -> String {
+    let b = ulid::Ulid::new().to_bytes();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
 }
 
 /// Daemon configuration, resolved from the environment.

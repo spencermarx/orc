@@ -23,7 +23,9 @@ use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 
 use orc_engine::{fold, EngineCommand, EngineEvent, FleetState};
-use orc_protocol::domain::{CommandKind, EventKind, PromptAnswer, RunId, RunState};
+use orc_protocol::domain::{
+    AgentObservation, CommandKind, EventKind, PromptAnswer, RunId, RunState,
+};
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
     QueryResultKind, Seq, ServerMessage, Snapshot, Subscribe, Topic, WireError,
@@ -53,6 +55,9 @@ pub struct LaunchRequest {
 pub trait AgentHost: Send + Sync + 'static {
     /// Launch an agent run interactively, returning its tmux pane id.
     fn launch(&self, req: &LaunchRequest) -> Result<String>;
+    /// One-step typed observation of a pane (the supervisor resolves the harness from the pane's
+    /// identity cache and yields the adapter's `AgentObservation`). `None` if nothing is observable.
+    fn observe(&self, pane_id: &str) -> Result<Option<AgentObservation>>;
     /// Capture a pane's current visible content.
     fn capture(&self, pane_id: &str) -> Result<String>;
     /// Whether the pane's process is still alive.
@@ -61,6 +66,9 @@ pub trait AgentHost: Send + Sync + 'static {
     fn send_prompt(&self, pane_id: &str, text: &str) -> Result<()>;
     /// Answer a running agent's permission/question prompt with a typed answer.
     fn answer_prompt(&self, pane_id: &str, answer: &PromptAnswer) -> Result<()>;
+    /// Auto-respawn a stalled agent **in its existing worktree** (an engine effect): returns the new
+    /// pane id. The agent's identity (run/role/harness) and cwd are preserved.
+    fn respawn(&self, pane_id: &str) -> Result<String>;
     /// Reap a running agent (the terminal effect of a user `Halt`): tear its pane down.
     fn reap(&self, pane_id: &str) -> Result<()>;
     /// `(run_id, dead)` for every agent pane currently in the fleet — the boot reconcile sweep.

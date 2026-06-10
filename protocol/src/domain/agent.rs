@@ -56,6 +56,12 @@ impl AgentRole {
         }
     }
 
+    /// Parse a role back from its stable label (the inverse of [`AgentRole::label`]) — used to rebuild
+    /// an agent's identity from its durable `@orc_role` pane cache on respawn/reconcile.
+    pub fn from_label(label: &str) -> Option<AgentRole> {
+        AgentRole::ALL.into_iter().find(|r| r.label() == label)
+    }
+
     /// Ephemeral agents are spawned for a single task and reaped after.
     pub const fn is_ephemeral(self) -> bool {
         match self {

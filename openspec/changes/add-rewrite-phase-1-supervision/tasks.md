@@ -23,10 +23,10 @@
 - [x] 3.3 Author the **behavioral-contract suite** every adapter passes against `fake-agent`; publish the **per-harness fidelity matrix**. *(`adapter_contract.rs`; matrix = `fidelity_matrix()` + `docs/fidelity-matrix.md`.)*
 
 ## 4. agent-supervision (lifecycle + extended port + reaper)
-- [ ] 4.1 Extend `AgentLaunch` + `launch()` for interactive launch: worktree cwd, persona via system-prompt, minted session id where supported; the program/argv come from the adapter (§3). No `-p`.
-- [ ] 4.2 Extend the **`AgentHost` port** to the full contract (typed `AgentLaunch`; `send_prompt`; `answer_prompt`; `observe`; `respawn`; `reap`; richer `reconcile`); implement on `TmuxAgentHost`; keep the api crate effect-free.
-- [ ] 4.3 Implement the typed **pane lifecycle** (spawn→live→idle/awaiting→stalled→respawn→dead→reaped) + a **per-pane watchdog/heartbeat** (from `window_activity`/output deltas).
-- [ ] 4.4 Implement the **orphan/zombie reaper**: teardown leaves no pane or child process; prior-run orphans are detected and reconciled. Real-tmux tests.
+- [x] 4.1 Extend `AgentLaunch` + `launch()` for interactive launch: worktree cwd, persona via system-prompt, minted session id where supported; the program/argv come from the adapter (§3). No `-p`. *(`AgentLaunch::interactive` + `spawn_pane -c <cwd>`; host mints a UUID session id where the adapter supports one.)*
+- [x] 4.2 Extend the **`AgentHost` port** to the full contract (typed `AgentLaunch`; `send_prompt`; `answer_prompt`; `observe`; `respawn`; `reap`; richer `reconcile`); implement on `TmuxAgentHost`; keep the api crate effect-free. *(`observe`/`respawn` added; richer reconcile lands in §8.)*
+- [x] 4.3 Implement the typed **pane lifecycle** (spawn→live→idle/awaiting→stalled→respawn→dead→reaped) + a **per-pane watchdog/heartbeat** (from `window_activity`/output deltas). *(`PaneLifecycle` is the supervisor's observable subset — Stalled/Respawn are the engine's words; `Watchdog` turns the activity epoch into OutputDelta/Heartbeat.)*
+- [x] 4.4 Implement the **orphan/zombie reaper**: teardown leaves no pane or child process; prior-run orphans are detected and reconciled. Real-tmux tests.
 
 ## 5. agent-observation (drive-up)
 - [ ] 5.1 Open a durable **`pipe-pane` log at pane birth** (nothing lost while the daemon is down).

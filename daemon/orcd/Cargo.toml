@@ -20,5 +20,6 @@ orc-supervisor = { workspace = true }
 orc-api = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
+ulid = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

@@ -10,10 +10,15 @@
 
 pub mod adapter;
 pub mod launch;
+pub mod lifecycle;
+pub mod reaper;
 pub mod tmux;
 
 pub use adapter::{
-    adapters, fidelity_matrix, Adapter, AdapterLaunch, CostSource, HarnessAdapter, SpawnCommand,
+    adapter_for, adapters, fidelity_matrix, Adapter, AdapterLaunch, CostSource, HarnessAdapter,
+    SpawnCommand,
 };
-pub use launch::{harness_token, launch, AgentLaunch};
+pub use launch::{harness_from_token, harness_token, launch, AgentLaunch};
+pub use lifecycle::{fact_for, PaneLifecycle, Watchdog};
+pub use reaper::{orphans, pane_is_gone, reconcile_orphans, teardown, OrphanDisposition};
 pub use tmux::{PaneInfo, TmuxServer};
