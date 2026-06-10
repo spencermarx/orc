@@ -25,7 +25,8 @@ pub use control::{ControlClient, ControlEvent};
 pub use launch::{harness_from_token, harness_token, launch, AgentLaunch};
 pub use lifecycle::{fact_for, PaneLifecycle, Watchdog};
 pub use observation::{
-    content_hash, normalize, observe_transcript, observe_transcript_file, Hysteresis,
+    content_hash, normalize, observe_transcript, observe_transcript_file, observe_worker_signal,
+    observe_worker_signal_file, Hysteresis,
 };
 pub use reaper::{orphans, pane_is_gone, reconcile_orphans, teardown, OrphanDisposition};
 pub use tmux::{PaneInfo, TmuxServer};

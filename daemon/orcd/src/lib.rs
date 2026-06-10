@@ -200,6 +200,20 @@ impl AgentHost for TmuxAgentHost {
         })
     }
 
+    fn worker_signal(&self, pane_id: &str) -> Result<Option<orc_protocol::domain::WorkerSignal>> {
+        // The domain channel rides the same structured substrate as liveness but is classified
+        // separately. A capture-fallback harness has no structured channel → no signal (fail-safe to
+        // a human via the liveness path); a domain verdict is never scraped from the screen.
+        let adapter = self.adapter_for_pane(pane_id)?;
+        if adapter.observation_source() != ObservationSource::Structured {
+            return Ok(None);
+        }
+        Ok(self
+            .transcript_for_pane(pane_id)
+            .as_deref()
+            .and_then(orc_supervisor::observe_worker_signal_file))
+    }
+
     fn capture(&self, pane_id: &str) -> Result<String> {
         self.tmux.capture_pane(pane_id)
     }

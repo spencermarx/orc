@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use orc_cassette::{AwaitingKind, Cassette, GrammarRule};
+use orc_protocol::domain::WorkerSignal;
 
 use crate::script::{Script, Step};
 
@@ -65,6 +66,13 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
                 let _ = writeln!(out, "{text}");
                 let _ = out.flush();
                 emit_transcript_line(opts, &transcript_cursor, text);
+            }
+            Step::Signal { signal } => {
+                // The structured worker-signal channel: a `{"type":"worker_signal",…}` transcript line
+                // (distinct from liveness output). The supervisor classifies it into a `WorkerSignal`.
+                let _ = writeln!(out, "[signal] {:?}", signal.tag());
+                let _ = out.flush();
+                transcript_append(opts, &worker_signal_line(signal));
             }
             Step::Spinner { ticks } => {
                 let frames = cassette_working(opts);
@@ -287,6 +295,20 @@ fn read_submission() -> Option<String> {
             return Some(cleaned.trim_end().to_string());
         }
     }
+}
+
+/// Build the structured worker-signal transcript line: the `WorkerSignal`'s own JSON (tagged on
+/// `signal`) with a `"type":"worker_signal"` marker injected so the supervisor's worker-signal
+/// classifier (not the liveness classifier) picks it up.
+fn worker_signal_line(signal: &WorkerSignal) -> String {
+    let mut v = serde_json::to_value(signal).unwrap_or_else(|_| serde_json::json!({}));
+    if let serde_json::Value::Object(map) = &mut v {
+        map.insert(
+            "type".into(),
+            serde_json::Value::String("worker_signal".into()),
+        );
+    }
+    serde_json::to_string(&v).unwrap_or_else(|_| r#"{"type":"worker_signal"}"#.into())
 }
 
 fn json_line(kind: &str, text: &str) -> String {

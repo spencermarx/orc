@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp};
 use orc_protocol::domain::{
     AgentObservation, CommandKind, ConditionKind, EntityRef, EventKind, IdempotencyKey,
-    LivenessFact, ProjectId, PromptAnswer, RunId, RunState,
+    LivenessFact, ProjectId, PromptAnswer, RunId, RunState, WorkerSignal,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
@@ -66,6 +66,10 @@ pub trait AgentHost: Send + Sync + 'static {
     fn observe(&self, pane_id: &str) -> Result<Option<AgentObservation>>;
     /// The raw [`LivenessFact`] for a pane — the only health signal the api feeds the engine.
     fn liveness(&self, pane_id: &str) -> Result<LivenessFact>;
+    /// The latest structured **worker signal** observed from a pane — the domain channel, distinct from
+    /// liveness (it carries the worker's *asserted intent*, fed to the orchestration fold). `None` for a
+    /// harness with no structured channel — a domain verdict is never fabricated from a screen scrape.
+    fn worker_signal(&self, pane_id: &str) -> Result<Option<WorkerSignal>>;
     /// Capture a pane's current visible content.
     fn capture(&self, pane_id: &str) -> Result<String>;
     /// Whether the pane's process is still alive.
@@ -726,6 +730,7 @@ fn apply_git(_inner: &mut Inner, _op: GitOp) {
 /// it dies or is reaped. Re-reads the run's current pane each tick so respawn/reap are followed.
 async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
     let mut last = String::new();
+    let mut last_signal: Option<WorkerSignal> = None;
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     let start = tokio::time::Instant::now();
     loop {
@@ -745,6 +750,9 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
             .host
             .liveness(&pane)
             .unwrap_or(LivenessFact::Heartbeat);
+        // The domain channel: a structured worker signal (distinct from liveness), fed to the
+        // orchestration fold only when it *changes* (the same edge-trigger as the output frame).
+        let signal = state.host.worker_signal(&pane).ok().flatten();
         let mut inner = state.inner.lock().await;
         let project = inner.db.run_project(&run_id).unwrap_or(system_project());
         apply_engine_at(
@@ -758,7 +766,40 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
             },
             now_ms,
         );
+        if let Some(signal) = signal {
+            if last_signal.as_ref() != Some(&signal) {
+                last_signal = Some(signal.clone());
+                if let Ok(Some(on)) = inner.db.run_entity(&run_id) {
+                    apply_engine_at(
+                        &state.host,
+                        &mut inner,
+                        &project,
+                        EngineEvent::Worker {
+                            run: run_id.clone(),
+                            on,
+                            signal,
+                            now_ms,
+                        },
+                        now_ms,
+                    );
+                }
+            }
+        }
+        // A Dead worker escalates through the orchestration safety net (worktree preserved).
         if matches!(inner.engine.run_state(&run_id), Some(RunState::Dead)) {
+            if let Ok(Some(on)) = inner.db.run_entity(&run_id) {
+                apply_engine_at(
+                    &state.host,
+                    &mut inner,
+                    &project,
+                    EngineEvent::AgentDead {
+                        run: run_id.clone(),
+                        on,
+                        now_ms,
+                    },
+                    now_ms,
+                );
+            }
             break;
         }
     }

@@ -124,6 +124,45 @@ fn claude_observed_from_transcript_not_screen_scraping() {
 }
 
 #[test]
+fn worker_signal_sourced_from_the_real_fake_agent_transcript() {
+    // End-to-end (real tmux + the real fake-agent binary): a `signal` step writes the structured
+    // worker-signal transcript line, and the supervisor classifies it back into the typed WorkerSignal
+    // — the keystone up-channel that feeds the orchestration fold (no screen-scraping a domain verdict).
+    use orc_protocol::domain::WorkerSignal;
+    let fx = TmuxFixture::new();
+    let server = fx.server();
+    let dir = tempfile::tempdir().unwrap();
+    let transcript = dir.path().join("r-signal.jsonl");
+
+    let (_pane, _f) = launch_scripted(
+        server,
+        "r-signal",
+        r#"[{"step":"output","text":"working on it"},{"step":"signal","signal":{"signal":"NeedsReview"}},{"step":"idle"}]"#,
+        &[
+            "--profile",
+            "claude",
+            "--transcript",
+            &transcript.to_string_lossy(),
+        ],
+    );
+
+    assert!(
+        wait_until(
+            || orc_supervisor::observe_worker_signal_file(&transcript)
+                == Some(WorkerSignal::NeedsReview),
+            T
+        ),
+        "the worker signal must be sourced from the structured transcript"
+    );
+    // The two channels stay distinct: the liveness classifier never reads the worker-signal line as a
+    // health observation (its last decisive liveness event is the assistant turn → Producing).
+    assert_eq!(
+        orc_supervisor::observe_transcript_file(&transcript),
+        Some(AgentObservation::Producing)
+    );
+}
+
+#[test]
 fn ticking_counter_does_not_flap_liveness() {
     // A spinning agent stays Working without churn: across spinner ticks the normalized frame's hash is
     // stable and the classification stays Producing; a genuinely idle frame is still distinguished.

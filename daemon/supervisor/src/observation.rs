@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use orc_protocol::domain::{AgentObservation, AwaitingKind};
+use orc_protocol::domain::{AgentObservation, AwaitingKind, WorkerSignal};
 
 /// Glyphs that spin/tick and must not be read as real activity. **Unambiguous** glyphs only — braille
 /// and block rotators. ASCII spinners are deliberately excluded because they collide with real text
@@ -60,6 +60,34 @@ pub fn observe_transcript(jsonl: &str) -> Option<AgentObservation> {
 pub fn observe_transcript_file(path: &Path) -> Option<AgentObservation> {
     let src = std::fs::read_to_string(path).ok()?;
     observe_transcript(&src)
+}
+
+/// Derive a worker's **domain signal** from a structured transcript — the channel distinct from
+/// liveness (ADR-006: the supervisor reports facts; this is the worker's *asserted intent*, not a
+/// health observation). The **last** worker-signal line decides. Only Claude/`fake` structured
+/// harnesses emit these; capture-fallback harnesses produce none, so a domain verdict is **never**
+/// fabricated from a screen scrape — the worker stays on the liveness path (fail-safe-to-human).
+pub fn observe_worker_signal(jsonl: &str) -> Option<WorkerSignal> {
+    jsonl.lines().rev().find_map(classify_worker_signal_line)
+}
+
+/// Read and classify a transcript file for the latest worker signal. `None` if absent/none present.
+pub fn observe_worker_signal_file(path: &Path) -> Option<WorkerSignal> {
+    let src = std::fs::read_to_string(path).ok()?;
+    observe_worker_signal(&src)
+}
+
+/// Classify one transcript line as a `WorkerSignal` — only a `{"type":"worker_signal",…}` line, whose
+/// remaining fields are the tagged `WorkerSignal` itself. A non-worker-signal line yields `None` (so it
+/// never collides with the liveness classifier, which in turn ignores `worker_signal` lines).
+fn classify_worker_signal_line(line: &str) -> Option<WorkerSignal> {
+    let mut v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let obj = v.as_object_mut()?;
+    if obj.get("type")?.as_str()? != "worker_signal" {
+        return None;
+    }
+    obj.remove("type"); // leave the clean, `signal`-tagged WorkerSignal object
+    serde_json::from_value(v).ok()
 }
 
 fn classify_transcript_line(line: &str) -> Option<AgentObservation> {
@@ -198,6 +226,51 @@ mod tests {
 
         assert_eq!(observe_transcript("{\"type\":\"init\"}"), None);
         assert_eq!(observe_transcript(""), None);
+    }
+
+    #[test]
+    fn worker_signals_classify_off_the_structured_channel_and_dont_collide_with_liveness() {
+        // Each WorkerSignal round-trips through the transcript line shape fake-agent emits.
+        let needs = r#"{"type":"worker_signal","signal":"NeedsReview"}"#;
+        assert_eq!(
+            observe_worker_signal(needs),
+            Some(WorkerSignal::NeedsReview)
+        );
+
+        let question = r#"{"type":"worker_signal","signal":"Question","text":"which db?"}"#;
+        assert_eq!(
+            observe_worker_signal(question),
+            Some(WorkerSignal::Question {
+                text: "which db?".into()
+            })
+        );
+
+        let found =
+            r#"{"type":"worker_signal","signal":"Found","kind":"OutOfScope","detail":"auth"}"#;
+        assert_eq!(
+            observe_worker_signal(found),
+            Some(WorkerSignal::Found {
+                kind: orc_protocol::domain::FoundKind::OutOfScope,
+                detail: "auth".into(),
+            })
+        );
+
+        // The last worker-signal line wins.
+        let many = format!(
+            "{}\n{}",
+            r#"{"type":"worker_signal","signal":"Working"}"#,
+            r#"{"type":"worker_signal","signal":"Completed"}"#
+        );
+        assert_eq!(observe_worker_signal(&many), Some(WorkerSignal::Completed));
+
+        // The two channels never collide: a worker-signal line is NOT a liveness observation, and a
+        // liveness line is NOT a worker signal.
+        assert_eq!(observe_transcript(needs), None);
+        assert_eq!(
+            observe_worker_signal(r#"{"type":"assistant","text":"x"}"#),
+            None
+        );
+        assert_eq!(observe_worker_signal(r#"{"type":"stop"}"#), None);
     }
 
     #[test]

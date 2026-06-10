@@ -234,6 +234,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "orc-cassette",
+ "orc-protocol",
  "serde",
  "serde_json",
 ]
