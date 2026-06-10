@@ -10,7 +10,7 @@ use orc_protocol::domain::{
     ProjectId, WorkspaceId,
 };
 use orc_store::{
-    reconcile_merges, reconcilable_ff_merge, Db, FixedClock, GitError, GitTopology, MergeOutcome,
+    reconcilable_ff_merge, reconcile_merges, Db, FixedClock, GitError, GitTopology, MergeOutcome,
     WorkTracking, SYSTEM_WORKSPACE_ID,
 };
 use tempfile::TempDir;
@@ -123,7 +123,10 @@ fn a_bead_branches_off_the_goal_branch_in_its_own_worktree() {
         git.branch_tip("bead/1").unwrap(),
         git.branch_tip("goal/g").unwrap()
     );
-    assert!(wt.join("README.md").exists(), "a dedicated worktree was provisioned");
+    assert!(
+        wt.join("README.md").exists(),
+        "a dedicated worktree was provisioned"
+    );
 }
 
 #[test]
@@ -139,7 +142,12 @@ fn an_approved_bead_fast_forward_merges_into_the_goal_branch() {
     let bead_tip = git.branch_tip("bead/1").unwrap();
 
     let outcome = git.ff_merge("goal/g", "bead/1").unwrap();
-    assert_eq!(outcome, MergeOutcome::Merged { sha: bead_tip.clone() });
+    assert_eq!(
+        outcome,
+        MergeOutcome::Merged {
+            sha: bead_tip.clone()
+        }
+    );
     assert_eq!(git.branch_tip("goal/g").unwrap(), bead_tip);
 }
 
@@ -181,12 +189,14 @@ fn a_non_fast_forward_fails_fast_and_is_not_force_merged() {
     git.create_goal_branch("goal/g", "main").unwrap();
     // Bead diverges from a goal that independently advanced.
     let wtbead = dir.path().join("wt-bead");
-    git.create_bead_worktree("bead/1", "goal/g", &wtbead).unwrap();
+    git.create_bead_worktree("bead/1", "goal/g", &wtbead)
+        .unwrap();
     std::fs::write(wtbead.join("bead.txt"), "bead\n").unwrap();
     run(&wtbead, &["add", "-A"]);
     commit(&wtbead, "bead");
     let wtgoal = dir.path().join("wt-goal");
-    git.create_bead_worktree("tmp/goal", "goal/g", &wtgoal).unwrap();
+    git.create_bead_worktree("tmp/goal", "goal/g", &wtgoal)
+        .unwrap();
     run(&wtgoal, &["checkout", "-q", "goal/g"]);
     std::fs::write(wtgoal.join("goal.txt"), "goal\n").unwrap();
     run(&wtgoal, &["add", "-A"]);
@@ -293,5 +303,9 @@ fn never_merges_to_main_unasked() {
     // Merging the bead into the goal branch must never touch main.
     git.ff_merge("goal/g", "bead/1").unwrap();
     assert_ne!(git.branch_tip("goal/g").unwrap(), main_before);
-    assert_eq!(git.branch_tip("main").unwrap(), main_before, "main is untouched");
+    assert_eq!(
+        git.branch_tip("main").unwrap(),
+        main_before,
+        "main is untouched"
+    );
 }

@@ -91,7 +91,11 @@ impl GitTopology {
     }
 
     /// Create a goal branch off `base` (the project's main/default branch).
-    pub fn create_goal_branch(&self, goal_branch: &str, base: &str) -> std::result::Result<(), GitError> {
+    pub fn create_goal_branch(
+        &self,
+        goal_branch: &str,
+        base: &str,
+    ) -> std::result::Result<(), GitError> {
         self.git(&["branch", goal_branch, base]).map(|_| ())
     }
 
@@ -192,11 +196,7 @@ impl GitTopology {
 
     /// Rebase a diverged bead branch (checked out in `worktree`) onto the goal branch — a callable
     /// primitive. Aborts and surfaces a `Conflict` if the replay does not apply cleanly.
-    pub fn rebase(
-        &self,
-        worktree: &Path,
-        goal_branch: &str,
-    ) -> std::result::Result<(), GitError> {
+    pub fn rebase(&self, worktree: &Path, goal_branch: &str) -> std::result::Result<(), GitError> {
         let out = Command::new("git")
             .args(["rebase", goal_branch])
             .current_dir(worktree)
@@ -359,8 +359,8 @@ pub fn reconcile_merges(db: &mut Db, git: &GitTopology) -> Result<usize> {
         let bead = BeadId::new(intent.bead_id.clone());
         let goal_tip = git.branch_tip(&intent.goal_branch)?;
         // The interrupted git op already landed iff the goal contains the expected sha.
-        let landed = goal_tip == intent.expected_sha
-            || git.is_ancestor(&intent.expected_sha, &goal_tip)?;
+        let landed =
+            goal_tip == intent.expected_sha || git.is_ancestor(&intent.expected_sha, &goal_tip)?;
         if landed {
             db.record_merged(&intent.id, &bead, &intent.expected_sha)?;
             reconciled += 1;
