@@ -55,6 +55,6 @@
 - [x] 8.4 **Transcript-gap recovery**: output produced during downtime is recovered from the durable log on reconnect. *(the tmux-side `pipe-pane` log outlives the daemon; test recovers downtime output.)*
 
 ## 9. Validation
-- [ ] 9.1 `openspec validate add-rewrite-phase-1-supervision --strict` passes.
-- [ ] 9.2 `cargo fmt --check` + `clippy -D warnings` clean; all Rust + TS lanes + the wire-drift gate green.
-- [ ] 9.3 Update/add ADRs touched by Phase 1 (ADR-006 health split — link the new specs) and record the per-harness fidelity matrix in `./docs/`.
+- [x] 9.1 `openspec validate add-rewrite-phase-1-supervision --strict` passes.
+- [x] 9.2 `cargo fmt --check` + `clippy -D warnings` clean; all Rust + TS lanes + the wire-drift gate green. *(Phase-0's `LaunchFakeAgent` UI call was cut over to `Launch` — direct cutover into the app.)*
+- [x] 9.3 Update/add ADRs touched by Phase 1 (ADR-006 health split — link the new specs) and record the per-harness fidelity matrix in `./docs/`. *(ADR-006 + ADR-013 repointed to the Phase-1 specs; `docs/fidelity-matrix.md` published.)*

@@ -1,5 +1,5 @@
 // The hook layer: bridges the WS gateway to React state and drives the walking-skeleton flow
-// (subscribe → idempotent ping → launch a fake-agent → render its streamed output). No rendering
+// (subscribe → idempotent ping → launch an agent → render its streamed output). No rendering
 // here; no raw wire shapes above the gateway.
 
 import { useEffect, useState } from "react";
@@ -34,7 +34,7 @@ export function useDaemon(url: string): DaemonView {
         data: {
           id: "ui-launch",
           idempotency_key: "ui-launch",
-          kind: { command: "LaunchFakeAgent", label: "ui" },
+          kind: { command: "Launch", harness: "Fake", role: "Engineer", label: "ui" },
         },
       });
     });
