@@ -43,6 +43,7 @@ pub use state_matrix::{
 };
 pub use status::{DomainStatus, DomainStatusKind};
 pub use supervised_worker::{
-    supervised_worker_for, SupervisedWorker, SupervisionTier, SupervisorDirective, WorkerSignal,
+    supervised_worker_for, FoundKind, SupervisedWorker, SupervisionTier, SupervisorDirective,
+    WorkerSignal, WorkerSignalTag,
 };
 pub use view::{BeadView, GoalView, InboxEntry, ProjectView};

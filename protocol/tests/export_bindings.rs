@@ -13,6 +13,7 @@ use orc_protocol::domain::{
     Agent, AgentObservation, AutoResolveTrigger, AutonomyPosture, CommandTag, Condition,
     DomainStatus, DomainStatusKind, Entity, EventTag, FidelityMatrix, LifecycleRail, LivenessFact,
     NeedsYou, NodeState, Routing, SupervisedWorker, SupervisorDirective, WorkerSignal,
+    WorkerSignalTag,
 };
 use orc_protocol::wire::{ClientMessage, QueryResultTag, QueryTag, ServerMessage};
 
@@ -31,6 +32,8 @@ fn export_bindings() {
     LifecycleRail::export_all_to(&dir).unwrap();
     SupervisedWorker::export_all_to(&dir).unwrap();
     WorkerSignal::export_all_to(&dir).unwrap();
+    // `WorkerSignalTag` mirrors Command/Event tags; `FoundKind` lands transitively via `WorkerSignal`.
+    WorkerSignalTag::export_all_to(&dir).unwrap();
     SupervisorDirective::export_all_to(&dir).unwrap();
     NodeState::export_all_to(&dir).unwrap();
     DomainStatus::export_all_to(&dir).unwrap();

@@ -3,8 +3,8 @@
 
 use orc_protocol::domain::{
     is_legal, legal_combinations, AgentRole, AwaitingKind, CommandTag, ConditionKind, DomainStatus,
-    DomainStatusKind, EventTag, Harness, LifecyclePhase, ObservationSource, RunState,
-    SupervisionTier, CONDITION_KINDS, LIFECYCLE_PHASES,
+    DomainStatusKind, EventTag, FoundKind, Harness, LifecyclePhase, ObservationSource, RunState,
+    SupervisionTier, WorkerSignalTag, CONDITION_KINDS, LIFECYCLE_PHASES,
 };
 
 #[test]
@@ -21,6 +21,8 @@ fn all_arrays_are_complete() {
     assert_eq!(EventTag::ALL.len(), 16);
     assert_eq!(AwaitingKind::ALL.len(), 4);
     assert_eq!(ObservationSource::ALL.len(), 2);
+    assert_eq!(WorkerSignalTag::ALL.len(), 6);
+    assert_eq!(FoundKind::ALL.len(), 2);
 }
 
 #[test]
@@ -52,6 +54,7 @@ fn tagged_unions_never_default_on_unknown_tags() {
     assert!(serde_json::from_str::<ConditionKind>("\"Nope\"").is_err());
     assert!(serde_json::from_str::<LifecyclePhase>("\"Yesterday\"").is_err());
     assert!(serde_json::from_str::<AgentRole>("\"Wizard\"").is_err());
+    assert!(serde_json::from_str::<orc_protocol::domain::WorkerSignal>(r#"{"signal":"Nope"}"#).is_err());
 }
 
 fn sample_status(kind: DomainStatusKind) -> DomainStatus {
