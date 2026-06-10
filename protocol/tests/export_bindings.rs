@@ -10,9 +10,9 @@ use std::path::Path;
 use ts_rs::TS;
 
 use orc_protocol::domain::{
-    Agent, AutoResolveTrigger, AutonomyPosture, CommandTag, Condition, DomainStatus,
-    DomainStatusKind, Entity, EventTag, LifecycleRail, NeedsYou, NodeState, Routing,
-    SupervisedWorker, SupervisorDirective, WorkerSignal,
+    Agent, AgentObservation, AutoResolveTrigger, AutonomyPosture, CommandTag, Condition,
+    DomainStatus, DomainStatusKind, Entity, EventTag, FidelityMatrix, LifecycleRail, LivenessFact,
+    NeedsYou, NodeState, Routing, SupervisedWorker, SupervisorDirective, WorkerSignal,
 };
 use orc_protocol::wire::{ClientMessage, ServerMessage};
 
@@ -37,6 +37,12 @@ fn export_bindings() {
     DomainStatusKind::export_all_to(&dir).unwrap();
     CommandTag::export_all_to(&dir).unwrap();
     EventTag::export_all_to(&dir).unwrap();
+    // Supervision types (ADR-006): engine-internal, not reachable from the wire envelope, so they
+    // are explicit export roots. Their transitive deps (AwaitingKind, ObservationSource,
+    // FidelityEntry) land via `export_all_to`.
+    LivenessFact::export_all_to(&dir).unwrap();
+    AgentObservation::export_all_to(&dir).unwrap();
+    FidelityMatrix::export_all_to(&dir).unwrap();
     NeedsYou::export_all_to(&dir).unwrap();
     AutoResolveTrigger::export_all_to(&dir).unwrap();
     Routing::export_all_to(&dir).unwrap();

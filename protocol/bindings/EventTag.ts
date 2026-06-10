@@ -3,4 +3,4 @@
 /**
  * The unit discriminant of [`EventKind`], for exhaustiveness checks.
  */
-export type EventTag = "DaemonReady" | "AgentSpawned" | "AgentOutput" | "AgentRunStateChanged";
+export type EventTag = "DaemonReady" | "AgentSpawned" | "AgentOutput" | "AgentRunStateChanged" | "AgentAwaitingInput" | "AgentRespawned" | "AgentReaped";

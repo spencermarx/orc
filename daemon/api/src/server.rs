@@ -23,7 +23,7 @@ use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 
 use orc_engine::{fold, EngineCommand, EngineEvent, FleetState};
-use orc_protocol::domain::{AgentRole, CommandKind, EventKind, Harness, RunId, RunState};
+use orc_protocol::domain::{CommandKind, EventKind, PromptAnswer, RunId, RunState};
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
     QueryResultKind, Seq, ServerMessage, Snapshot, Subscribe, Topic, WireError,
@@ -38,15 +38,31 @@ use crate::idempotency::IdempotencyRegistry;
 /// The durable topic the walking skeleton streams over.
 const TOPIC: &str = "fleet";
 
-/// The effect port: launching agents and observing their panes. Implemented by the composition root
-/// (`orcd`) over the tmux supervisor; mockable in tests.
+/// What an agent run is launched as — the harness and role flow into the spawn event and (in the
+/// full Phase-1 port) the adapter argv. The worktree/persona/session-id are resolved supervisor-side.
+pub struct LaunchRequest {
+    pub run_id: String,
+    pub harness: orc_protocol::domain::Harness,
+    pub role: orc_protocol::domain::AgentRole,
+    pub label: String,
+}
+
+/// The effect port: launching agents, driving them, and observing their panes. Implemented by the
+/// composition root (`orcd`) over the tmux supervisor; mockable in tests. The `api` crate drives all
+/// supervision through this port and stays free of tmux/git/process dependencies.
 pub trait AgentHost: Send + Sync + 'static {
-    /// Launch an agent run, returning its tmux pane id.
-    fn launch(&self, run_id: &str, label: &str) -> Result<String>;
+    /// Launch an agent run interactively, returning its tmux pane id.
+    fn launch(&self, req: &LaunchRequest) -> Result<String>;
     /// Capture a pane's current visible content.
     fn capture(&self, pane_id: &str) -> Result<String>;
     /// Whether the pane's process is still alive.
     fn is_alive(&self, pane_id: &str) -> Result<bool>;
+    /// Deliver a prompt to a running agent (readiness-gated; the supervisor owns the write path).
+    fn send_prompt(&self, pane_id: &str, text: &str) -> Result<()>;
+    /// Answer a running agent's permission/question prompt with a typed answer.
+    fn answer_prompt(&self, pane_id: &str, answer: &PromptAnswer) -> Result<()>;
+    /// Reap a running agent (the terminal effect of a user `Halt`): tear its pane down.
+    fn reap(&self, pane_id: &str) -> Result<()>;
     /// `(run_id, dead)` for every agent pane currently in the fleet — the boot reconcile sweep.
     fn reconcile(&self) -> Result<Vec<(String, bool)>>;
 }
@@ -61,6 +77,9 @@ pub struct ServeConfig {
 struct Inner {
     db: Db,
     fleet: FleetState,
+    /// The run → tmux pane id registry, so a `SendPrompt`/`AnswerPrompt`/`Halt` for a run resolves to
+    /// the pane to drive. Populated on launch; the durable-signal rebuild on reconnect is Phase-1 §8.
+    panes: HashMap<RunId, String>,
     hub: Hub,
     log: TopicLog,
     idem: IdempotencyRegistry,
@@ -115,6 +134,7 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
         inner: Mutex::new(Inner {
             db: config.db,
             fleet,
+            panes: HashMap::new(),
             hub: Hub::new(),
             log: TopicLog::new(),
             idem: IdempotencyRegistry::new(),
@@ -299,28 +319,60 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
 
     let (outcome, to_stream) = match &cmd.kind {
         CommandKind::Ping { .. } => (CommandOutcome::Applied, None),
-        CommandKind::LaunchFakeAgent { label } => {
+        CommandKind::Launch {
+            harness,
+            role,
+            label,
+        } => {
             let run_id = RunId::new(format!("run-{}", ulid::Ulid::new()));
-            match state.host.launch(run_id.as_str(), label) {
+            let req = LaunchRequest {
+                run_id: run_id.as_str().to_owned(),
+                harness: *harness,
+                role: *role,
+                label: label.clone(),
+            };
+            match state.host.launch(&req) {
                 Ok(pane) => {
+                    inner.panes.insert(run_id.clone(), pane.clone());
                     apply_engine(
                         &mut inner,
                         EngineEvent::AgentSpawned {
                             run: run_id.clone(),
-                            role: AgentRole::Engineer,
-                            harness: Harness::Fake,
+                            role: *role,
+                            harness: *harness,
                         },
                     );
                     (CommandOutcome::Applied, Some((run_id, pane)))
                 }
-                Err(e) => (
-                    CommandOutcome::Rejected {
-                        reason: e.to_string(),
-                    },
-                    None,
-                ),
+                Err(e) => (rejected(e), None),
             }
         }
+        CommandKind::SendPrompt { run, text } => match inner.panes.get(run).cloned() {
+            Some(pane) => match state.host.send_prompt(&pane, text) {
+                Ok(()) => (CommandOutcome::Applied, None),
+                Err(e) => (rejected(e), None),
+            },
+            None => (unknown_run(run), None),
+        },
+        CommandKind::AnswerPrompt { run, answer } => match inner.panes.get(run).cloned() {
+            Some(pane) => match state.host.answer_prompt(&pane, answer) {
+                Ok(()) => (CommandOutcome::Applied, None),
+                Err(e) => (rejected(e), None),
+            },
+            None => (unknown_run(run), None),
+        },
+        CommandKind::Halt { run } => match inner.panes.get(run).cloned() {
+            Some(pane) => match state.host.reap(&pane) {
+                Ok(()) => {
+                    inner.panes.remove(run);
+                    apply_engine(&mut inner, EngineEvent::AgentExited { run: run.clone() });
+                    publish(&mut inner, EventKind::AgentReaped { run: run.clone() });
+                    (CommandOutcome::Applied, None)
+                }
+                Err(e) => (rejected(e), None),
+            },
+            None => (unknown_run(run), None),
+        },
     };
     inner.idem.record(&cmd.idempotency_key, outcome.clone());
     drop(inner);
@@ -332,6 +384,18 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
         id: cmd.id,
         outcome,
     })
+}
+
+fn rejected(e: anyhow::Error) -> CommandOutcome {
+    CommandOutcome::Rejected {
+        reason: e.to_string(),
+    }
+}
+
+fn unknown_run(run: &RunId) -> CommandOutcome {
+    CommandOutcome::Rejected {
+        reason: format!("unknown run: {run}"),
+    }
 }
 
 /// Append an event to the topic log (assigning the monotonic sequence), persist the cursor

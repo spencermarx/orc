@@ -3,4 +3,4 @@
 /**
  * The unit discriminant of [`CommandKind`], for exhaustiveness checks.
  */
-export type CommandTag = "Ping" | "LaunchFakeAgent";
+export type CommandTag = "Ping" | "Launch" | "SendPrompt" | "AnswerPrompt" | "Halt";

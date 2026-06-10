@@ -1,14 +1,16 @@
-//! Event kinds — what the daemon publishes to subscribers (skeleton-level; expanded in later phases).
+//! Event kinds — what the daemon publishes to subscribers.
 //!
 //! These are the *domain* event payloads; the wire wraps each in a topic delta carrying the
-//! per-topic monotonic sequence (see [`crate::wire`]). Phase 0 ships only what the walking skeleton
-//! needs: daemon readiness, agent spawn, streamed output, and run-state changes.
+//! per-topic monotonic sequence (see [`crate::wire`]). Phase 1 adds the supervision facts:
+//! an agent awaiting input, an auto-respawn, and a reap (the engine-effect side of the vocabulary
+//! triple `Halt` → `Reap` → `AgentReaped`).
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::agent::{AgentRole, Harness};
 use super::ids::RunId;
+use super::liveness::AwaitingKind;
 use super::run_state::RunState;
 
 /// An event payload. Internally tagged on `event` → a TS discriminated union.
@@ -25,8 +27,15 @@ pub enum EventKind {
     },
     /// A chunk of an agent's streamed pane output.
     AgentOutput { run: RunId, chunk: String },
-    /// An agent's liveness state changed (a supervisor observation).
+    /// An agent's liveness state changed (the engine's `HealthPolicy` output).
     AgentRunStateChanged { run: RunId, run_state: RunState },
+    /// An agent is blocked awaiting human input of a particular kind.
+    AgentAwaitingInput { run: RunId, kind: AwaitingKind },
+    /// A stalled agent was auto-respawned in its existing worktree (an engine effect, never a user
+    /// command).
+    AgentRespawned { run: RunId },
+    /// An agent was reaped (the terminal effect of a user `Halt`).
+    AgentReaped { run: RunId },
 }
 
 /// The unit discriminant of [`EventKind`], for exhaustiveness checks.
@@ -36,6 +45,9 @@ pub enum EventTag {
     AgentSpawned,
     AgentOutput,
     AgentRunStateChanged,
+    AgentAwaitingInput,
+    AgentRespawned,
+    AgentReaped,
 }
 
 impl EventKind {
@@ -46,16 +58,22 @@ impl EventKind {
             EventKind::AgentSpawned { .. } => EventTag::AgentSpawned,
             EventKind::AgentOutput { .. } => EventTag::AgentOutput,
             EventKind::AgentRunStateChanged { .. } => EventTag::AgentRunStateChanged,
+            EventKind::AgentAwaitingInput { .. } => EventTag::AgentAwaitingInput,
+            EventKind::AgentRespawned { .. } => EventTag::AgentRespawned,
+            EventKind::AgentReaped { .. } => EventTag::AgentReaped,
         }
     }
 }
 
 impl EventTag {
-    pub const ALL: [EventTag; 4] = [
+    pub const ALL: [EventTag; 7] = [
         EventTag::DaemonReady,
         EventTag::AgentSpawned,
         EventTag::AgentOutput,
         EventTag::AgentRunStateChanged,
+        EventTag::AgentAwaitingInput,
+        EventTag::AgentRespawned,
+        EventTag::AgentReaped,
     ];
 }
 
@@ -63,15 +81,51 @@ impl EventTag {
 mod tests {
     use super::*;
 
+    fn samples() -> Vec<EventKind> {
+        vec![
+            EventKind::DaemonReady {
+                version: "0.0.0".into(),
+            },
+            EventKind::AgentSpawned {
+                run: RunId::new("r1"),
+                role: AgentRole::Engineer,
+                harness: Harness::Fake,
+            },
+            EventKind::AgentOutput {
+                run: RunId::new("r1"),
+                chunk: "hello".into(),
+            },
+            EventKind::AgentRunStateChanged {
+                run: RunId::new("r1"),
+                run_state: RunState::Working,
+            },
+            EventKind::AgentAwaitingInput {
+                run: RunId::new("r1"),
+                kind: AwaitingKind::Permission,
+            },
+            EventKind::AgentRespawned {
+                run: RunId::new("r1"),
+            },
+            EventKind::AgentReaped {
+                run: RunId::new("r1"),
+            },
+        ]
+    }
+
     #[test]
-    fn agent_output_round_trips() {
-        let e = EventKind::AgentOutput {
-            run: RunId::new("r1"),
-            chunk: "hello".into(),
-        };
-        let json = serde_json::to_string(&e).unwrap();
-        assert!(json.contains(r#""event":"AgentOutput""#));
-        assert_eq!(serde_json::from_str::<EventKind>(&json).unwrap(), e);
-        assert_eq!(e.tag(), EventTag::AgentOutput);
+    fn every_event_round_trips_and_tags() {
+        let kinds = samples();
+        assert_eq!(kinds.len(), EventTag::ALL.len());
+        for e in kinds {
+            let json = serde_json::to_string(&e).unwrap();
+            assert!(json.contains(r#""event":"#), "tagged: {json}");
+            assert_eq!(serde_json::from_str::<EventKind>(&json).unwrap(), e);
+            assert!(EventTag::ALL.contains(&e.tag()));
+        }
+    }
+
+    #[test]
+    fn unknown_event_never_defaults() {
+        assert!(serde_json::from_str::<EventKind>(r#"{"event":"Telepathy"}"#).is_err());
     }
 }

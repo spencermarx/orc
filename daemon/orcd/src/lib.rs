@@ -8,8 +8,8 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 
-use orc_api::{serve, AgentHost, RunningServer, ServeConfig};
-use orc_protocol::domain::{AgentRole, Harness, RunId};
+use orc_api::{serve, AgentHost, LaunchRequest, RunningServer, ServeConfig};
+use orc_protocol::domain::{PromptAnswer, RunId};
 use orc_store::Db;
 use orc_supervisor::{launch, AgentLaunch, TmuxServer};
 
@@ -27,13 +27,15 @@ impl TmuxAgentHost {
 }
 
 impl AgentHost for TmuxAgentHost {
-    fn launch(&self, run_id: &str, label: &str) -> Result<String> {
+    fn launch(&self, req: &LaunchRequest) -> Result<String> {
+        // Phase 1 §1: the host launches its configured binary (the `fake-agent` in tests); §4 sources
+        // the per-harness argv from the adapter. The requested harness/role flow into the spawn event.
         let spec = AgentLaunch {
-            run_id: RunId::new(run_id),
-            role: AgentRole::Engineer,
-            harness: Harness::Fake,
+            run_id: RunId::new(&req.run_id),
+            role: req.role,
+            harness: req.harness,
             program: self.agent_bin.to_string_lossy().into_owned(),
-            args: vec!["--label".into(), label.into()],
+            args: vec!["--label".into(), req.label.clone()],
         };
         launch(&self.tmux, &spec)
     }
@@ -44,6 +46,31 @@ impl AgentHost for TmuxAgentHost {
 
     fn is_alive(&self, pane_id: &str) -> Result<bool> {
         Ok(!self.tmux.pane_is_dead(pane_id)?)
+    }
+
+    fn send_prompt(&self, pane_id: &str, text: &str) -> Result<()> {
+        // First cut: literal text + a separate submit key. The disciplined named-buffer bracketed
+        // paste + readiness gate + single-writer queue is the agent-write-path capability (§6).
+        self.tmux.send_text(pane_id, text)?;
+        self.tmux.send_enter(pane_id)
+    }
+
+    fn answer_prompt(&self, pane_id: &str, answer: &PromptAnswer) -> Result<()> {
+        // First cut: a direct answer→keystroke mapping. The recorded-grammar mapping with
+        // post-answer verification and fail-safe-to-human is the write-path capability (§6).
+        match answer {
+            PromptAnswer::Approve => self.tmux.send_text(pane_id, "y")?,
+            PromptAnswer::Deny => self.tmux.send_text(pane_id, "n")?,
+            PromptAnswer::Choice { index } => {
+                self.tmux.send_text(pane_id, &(index + 1).to_string())?
+            }
+            PromptAnswer::Text { text } => self.tmux.send_text(pane_id, text)?,
+        }
+        self.tmux.send_enter(pane_id)
+    }
+
+    fn reap(&self, pane_id: &str) -> Result<()> {
+        self.tmux.kill_pane(pane_id)
     }
 
     fn reconcile(&self) -> Result<Vec<(String, bool)>> {

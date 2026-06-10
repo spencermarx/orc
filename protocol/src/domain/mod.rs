@@ -11,6 +11,8 @@ mod condition;
 mod entity;
 mod event;
 mod ids;
+mod liveness;
+mod observation;
 mod phase;
 mod run_state;
 mod state_matrix;
@@ -18,7 +20,7 @@ mod status;
 mod supervised_worker;
 
 pub use agent::{Agent, AgentRole, EntityRef, Harness};
-pub use command::{CommandKind, CommandTag};
+pub use command::{CommandKind, CommandTag, PromptAnswer};
 pub use condition::{
     AutoResolveTrigger, Condition, ConditionDescriptor, ConditionKind, NeedsYou, Routing,
     CONDITION_KINDS,
@@ -28,6 +30,10 @@ pub use event::{EventKind, EventTag};
 pub use ids::{
     AgentId, BeadId, CommandId, ConditionId, EventId, GoalId, IdempotencyKey, ProjectId, RunId,
     WorkspaceId,
+};
+pub use liveness::{AwaitingKind, LivenessFact};
+pub use observation::{
+    arbitrate, AgentObservation, FidelityEntry, FidelityMatrix, ObservationSource,
 };
 pub use phase::{LifecyclePhase, LifecycleRail, PhaseDescriptor, LIFECYCLE_PHASES};
 pub use run_state::RunState;

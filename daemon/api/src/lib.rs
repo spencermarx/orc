@@ -16,4 +16,4 @@ pub use auth::{bind_addr, AuthConfig, AuthError, BIND_ADDR};
 pub use cursor::TopicLog;
 pub use hub::{ClientId, Hub};
 pub use idempotency::{Applied, IdempotencyRegistry};
-pub use server::{serve, AgentHost, RunningServer, ServeConfig};
+pub use server::{serve, AgentHost, LaunchRequest, RunningServer, ServeConfig};

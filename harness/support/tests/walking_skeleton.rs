@@ -9,7 +9,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use orc_api::{serve, ServeConfig};
 use orc_harness::{fake_agent_bin, TmuxFixture};
-use orc_protocol::domain::{CommandKind, EventKind, IdempotencyKey};
+use orc_protocol::domain::{AgentRole, CommandKind, EventKind, Harness, IdempotencyKey};
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, Query, QueryKind, QueryResultKind, ServerMessage,
     Subscribe, Topic,
@@ -122,7 +122,9 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
         ClientMessage::Command(Command {
             id: "c3".into(),
             idempotency_key: IdempotencyKey::new("k2"),
-            kind: CommandKind::LaunchFakeAgent {
+            kind: CommandKind::Launch {
+                harness: Harness::Fake,
+                role: AgentRole::Engineer,
                 label: "wsk".into(),
             },
         }),

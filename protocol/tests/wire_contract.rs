@@ -3,7 +3,10 @@
 //! Every message kind round-trips (serialize → deserialize → equal), and unknown discriminants are
 //! rejected rather than silently folded into a default arm (the cross-wire `never`-default property).
 
-use orc_protocol::domain::{CommandKind, EventKind, IdempotencyKey, RunId, RunState};
+use orc_protocol::domain::{
+    AgentRole, AwaitingKind, CommandKind, EventKind, Harness, IdempotencyKey, PromptAnswer, RunId,
+    RunState,
+};
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, Query, QueryKind, Seq,
     ServerMessage, Snapshot, Subscribe, Topic, Unsubscribe, WireError,
@@ -15,6 +18,38 @@ fn client_messages() -> Vec<ClientMessage> {
             id: "c1".into(),
             idempotency_key: IdempotencyKey::new("k1"),
             kind: CommandKind::Ping { nonce: "n".into() },
+        }),
+        ClientMessage::Command(Command {
+            id: "c2".into(),
+            idempotency_key: IdempotencyKey::new("k2"),
+            kind: CommandKind::Launch {
+                harness: Harness::Claude,
+                role: AgentRole::Engineer,
+                label: "build".into(),
+            },
+        }),
+        ClientMessage::Command(Command {
+            id: "c3".into(),
+            idempotency_key: IdempotencyKey::new("k3"),
+            kind: CommandKind::SendPrompt {
+                run: RunId::new("r1"),
+                text: "go".into(),
+            },
+        }),
+        ClientMessage::Command(Command {
+            id: "c4".into(),
+            idempotency_key: IdempotencyKey::new("k4"),
+            kind: CommandKind::AnswerPrompt {
+                run: RunId::new("r1"),
+                answer: PromptAnswer::Choice { index: 1 },
+            },
+        }),
+        ClientMessage::Command(Command {
+            id: "c5".into(),
+            idempotency_key: IdempotencyKey::new("k5"),
+            kind: CommandKind::Halt {
+                run: RunId::new("r1"),
+            },
         }),
         ClientMessage::Query(Query {
             id: "q1".into(),
@@ -62,6 +97,28 @@ fn server_messages() -> Vec<ServerMessage> {
             event: EventKind::AgentRunStateChanged {
                 run: RunId::new("r1"),
                 run_state: RunState::Working,
+            },
+        }),
+        ServerMessage::Delta(Delta {
+            topic: Topic::Fleet,
+            seq: Seq(3),
+            event: EventKind::AgentAwaitingInput {
+                run: RunId::new("r1"),
+                kind: AwaitingKind::Permission,
+            },
+        }),
+        ServerMessage::Delta(Delta {
+            topic: Topic::Fleet,
+            seq: Seq(4),
+            event: EventKind::AgentRespawned {
+                run: RunId::new("r1"),
+            },
+        }),
+        ServerMessage::Delta(Delta {
+            topic: Topic::Fleet,
+            seq: Seq(5),
+            event: EventKind::AgentReaped {
+                run: RunId::new("r1"),
             },
         }),
         ServerMessage::Error(WireError::Unauthorized),
