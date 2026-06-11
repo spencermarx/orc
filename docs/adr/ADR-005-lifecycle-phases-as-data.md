@@ -21,5 +21,10 @@ goal by reading the descriptor — **no per-phase branching**. The canonical eig
 composition; a project may omit/reorder the known phases and the engine drives it unchanged (proven by
 `lifecycle-engine`'s default-rail + custom-rail scenarios).
 
+[`complete-live-execution-path`](../../openspec/changes/archive/2026-06-11-complete-live-execution-path/proposal.md) put the descriptors' actions on the **live** path:
+Dispatch provisions the bead's worktree off the goal branch and spawns a real engineer in it through
+the one launch path, and the Plan/Deliver involve gates consult the **per-goal involve overrides**
+carried on `GoalCreated` before the project config default.
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

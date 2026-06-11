@@ -16,5 +16,14 @@ Adopt **CQRS-lite**: a normalized typed write model as the system of record + an
 authoritative columns; full event sourcing is an additive upgrade adopted only when a named trigger
 forces it.
 
+## Realization (live execution path)
+[`complete-live-execution-path`](../../openspec/changes/archive/2026-06-11-complete-live-execution-path/proposal.md) extended the authoritative-column set with the bead's
+**provision record**: branch/worktree are resolved by the one identity rule at provision time and
+**persisted on the bead row in the same transaction** (`NULL` = not-yet-provisioned, a typed state
+that makes merge-before-provision unrepresentable). Every later consumer (launch-cwd, ff-merge/
+rebase, the merge-intent journal, reconcile) reads the **record**, never recomputes — the same
+record-reality discipline as the merge journal. Schema evolution stayed a versioned step
+(`SCHEMA_VERSION` 2 → 3; the project table rebuilt to add the typed `kind` CHECKs).
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

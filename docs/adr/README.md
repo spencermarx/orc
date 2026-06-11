@@ -7,8 +7,8 @@ competing source.
 
 | ADR | Title | Status | Source of truth |
 |-----|-------|--------|-----------------|
-| [001](ADR-001-cqrs-lite-vs-event-sourcing.md) | CQRS-lite vs full event sourcing | Proposed | store capability (Phase 2) |
-| [002](ADR-002-work-tracking-sqlite-vs-dolt.md) | Work-tracking in SQLite vs Dolt | Proposed | store capability (Phase 2) |
+| [001](ADR-001-cqrs-lite-vs-event-sourcing.md) | CQRS-lite vs full event sourcing | **Accepted** | `state-store`/`command-seam`/`read-projections` (Phase 2; record-authoritative provision in the live execution path) |
+| [002](ADR-002-work-tracking-sqlite-vs-dolt.md) | Work-tracking in SQLite vs Dolt | **Accepted** | `work-tracking` (Phase 2; the done definition live since the live execution path) |
 | [003](ADR-003-conditions-as-data.md) | Conditions as data-driven descriptors | Proposed | `domain-model` |
 | [004](ADR-004-parametric-supervised-worker.md) | Parametric supervised-worker protocol | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, both tiers) |
 | [005](ADR-005-lifecycle-phases-as-data.md) | Lifecycle phases as data | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, generic rail) |
@@ -23,4 +23,9 @@ competing source.
 | [014](ADR-014-direct-cutover-no-v1-survivors.md) | Direct-cutover + no-v1-survivors gate | **Accepted** | `clean-slate-cutover` |
 
 Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
-their specs are implemented and verified (see the change `tasks.md` §7).
+their specs are implemented and verified (see the change `tasks.md` §7). Phase 2 accepted ADR-001 and
+ADR-002; Phase 3a accepted ADR-004 and ADR-005. The archived
+[`complete-live-execution-path`](../../openspec/changes/archive/2026-06-11-complete-live-execution-path/proposal.md)
+change **realized ADR-001/002/004/005/013 on the live path** — real tmux spawns through one launch
+path, real git provisioning with the record-authoritative bead identity, and the additive persona at
+launch (each ADR carries its realization note).

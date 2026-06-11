@@ -22,5 +22,15 @@ to one uniform bar with a gated real-CLI verification lane; a harness whose CLI 
 [`docs/fidelity-matrix.md`](../fidelity-matrix.md)). Phase 1 makes this provable: `fake-agent` induces
 each failure mode in real tmux and tests detect + resolve/escalate each.
 
+## Realization (live execution path)
+[`complete-live-execution-path`](../../openspec/changes/archive/2026-06-11-complete-live-execution-path/proposal.md) wired the launch carrier end to end per harness: the
+typed `PersonaRef` selector resolves `{project}/.orc/{stem}.md` > `personas/{stem}.md` and is
+injected **additively** via each harness's system-prompt flag (the `fake` adapter carries it at the
+claude-profile fidelity bar, so injection is pane-observable), the bead's **recorded** worktree is
+the spawn cwd, and the launch-knob carrier awaits config-resolution. The write path's readiness gate
+became **affirmative** (turn-complete or awaiting-input): a just-spawned pane that has not yet drawn
+its prompt is mid-startup, not ready — a paste landing before the CLI's alt-screen init was
+wiped/unread.
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.
