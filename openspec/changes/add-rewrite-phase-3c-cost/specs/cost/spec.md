@@ -14,17 +14,34 @@ per-token interpolation.
 - **THEN** its availability is `Unavailable` (never `$0`) / `Estimated` (flagged) / `Known` respectively
 - **AND** both cost and tokens are retained, and the live aggregate advances on the bounded cadence
 
-### Requirement: Restart-idempotent rollups along the entity hierarchy
+### Requirement: The supervisor emits typed cost facts; cost never opens harness files
+The **supervisor/adapter** (the one owner of per-harness observation) SHALL emit a typed
+**`CostObserved{run, tokens, cost, source}`** fact on the observation channel — for Claude, derived from
+the transcript JSONL it already reads — and **cost subscribes to typed facts only**, never opening a
+harness file itself (no second per-harness substrate reader; cost's dependency footprint stays
+`protocol`-only; harness-agnosticism holds). A harness exposing no cost telemetry yields no fact → the
+`Unavailable` arm (never a fabricated figure).
+
+#### Scenario: Cost consumes the typed fact, not the transcript
+- **WHEN** a Claude run emits usage in its transcript
+- **THEN** the supervisor emits `CostObserved{run, tokens, cost, source}` and cost ingests the typed fact
+  (attributing + rolling up), never reading the transcript itself
+- **AND** a harness with no cost telemetry yields no fact and the run reports `Unavailable`
+
+### Requirement: Persisted, restart-idempotent rollups along the entity hierarchy
 Cost SHALL roll up along the deployed entity FK chain **Run → Bead → Goal → Project → Workspace**
-(`Run`/`AgentId` is the leaf; the chain terminates at **Workspace**, the level the monthly cap enforces),
-**idempotently across restarts** — a re-read transcript never double-counts. The idempotency SHALL bind to
-the deployed primitives: **(persisted)** a per-turn idempotency key + a unique constraint; **(projected)**
-a deterministic fold over the activity log's total order, inheriting `read-projections`' "rebuild ==
-incremental" guarantee and carrying a projection version.
+(`Run`/`AgentId` is the leaf; the chain terminates at **Workspace**, the level the monthly cap enforces)
+in **persisted cost tables** (a versioned-step migration): per-turn figures keyed by a **natural per-turn
+idempotency key with a unique constraint**, plus rollup rows per level. (Board-decided — the "projected"
+alternative is struck: cost facts are not in the activity log, and the log's total order is **per-project**,
+so a deterministic cross-project **workspace** rollup has nothing to fold over; persistence also gives
+boot-time budget evaluation a cheap indexed read before dispatch resumes.) A re-read transcript across a
+restart never double-counts — idempotent by the unique constraint.
 
 #### Scenario: Re-reading a transcript does not double-count
 - **WHEN** a transcript is re-ingested after a daemon restart
-- **THEN** the Run→Bead→Goal→Project→Workspace rollups are unchanged (idempotent)
+- **THEN** the persisted Run→Bead→Goal→Project→Workspace rollups are unchanged (the per-turn unique
+  constraint absorbs the duplicates), and the workspace rollup is well-defined across projects
 
 ### Requirement: Budget caps and the alert threshold
 Budgets SHALL support: a **workspace monthly cap**; **per-project caps** (enforced per project, scoped to
@@ -37,15 +54,20 @@ cap) SHALL be defined so the tighter applicable cap governs.
 - **THEN** an Inbox notice is raised and agents keep running (no pause)
 - **AND** a per-project cap and the workspace monthly cap each enforce independently, the tighter governing
 
-### Requirement: Budget enforcement enters the engine through the safety-net chokepoint
-At a hard cap (100%), cost (the bounded context) SHALL emit a typed **`BudgetExceeded`** fact that the
-**engine ingests** (3a); the engine SHALL then **pause the fleet** (cease new dispatch) and escalate by
-emitting `ESCALATION` — **reusing the existing condition** (no tenth condition kind; the nine-condition
-domain model is unchanged), through the **single** safety-net chokepoint (no second escalation path). The
-hard cap is the **only** way cost influences orchestration state; all other cost figures are inert data
-carrying no status.
+### Requirement: Budget enforcement is the open condition — no second pause state
+At a hard cap (100%), cost SHALL emit a typed **`BudgetExceeded`** fact that the **engine ingests** (3a);
+the engine SHALL escalate through the **single** safety-net chokepoint by emitting `ESCALATION` **carrying
+a typed `cause` (the `SafetyTrigger`)** persisted on the condition row — still the nine condition kinds (no
+tenth), but the trigger survives as **data, not a detail string**. **The open condition IS the pause**:
+there is no separate budget-paused boolean — dispatch consults the query "an open `ESCALATION` with
+`cause=Budget` on the scope" (see the `dispatch` delta), and **resolving the condition is the un-pause**
+(the clear has a definition for free, via the deployed condition-resolution machinery). Because conditions
+are persisted with open/resolved state, the pause **survives a daemon restart by construction**. The hard
+cap is the **only** way cost influences orchestration state; all other cost figures are inert data.
 
-#### Scenario: Hitting the cap pauses the fleet and escalates once
+#### Scenario: The cap escalates once; the open condition pauses; restart cannot un-pause
 - **WHEN** spend reaches a hard cap
-- **THEN** cost emits `BudgetExceeded`, the engine pauses new dispatch and emits a single `ESCALATION`
-  (via the safety-net chokepoint), and no other cost figure carries a status signal
+- **THEN** cost emits `BudgetExceeded`, the engine emits one `ESCALATION{cause: Budget}` on the scope, and
+  dispatch ceases new launches while that condition is open — including **after a daemon restart** (the
+  condition row persists)
+- **AND** resolving the condition is the un-pause (no second state to clear)

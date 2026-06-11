@@ -31,12 +31,17 @@ lifecycle fold — the Plan phase invokes the board. `cost` is `add-rewrite-phas
 - **Extended implementation (under existing requirements — no deployed spec MODIFIED):** the orchestration
   fold's **Plan phase** (from 3a) invokes the board; launches **board-member agent sub-sessions** via the
   Phase-1 supervisor (`Launch{inhabits=goal}`, role `BoardMember`); produces the `plan.md`/`plan.json`
-  companion artifacts + decision points; on Approve emits the Phase-2 decomposition commands. **Owns the
-  emission of `PLAN_REVIEW`** (when planning-involvement is on; auto-resolves on `PlanApproved`) **and
-  `PLAN_INVALIDATED`** (a plan invalidated by new info; auto-resolves on `Replanned`). May add wire
-  variants for board state/deliberation/plan-input mode (companion `*Tag` + `ALL`; `ts-rs` + drift gate).
-- **Depends on:** `add-rewrite-phase-3a-orchestration-core` (the lifecycle fold + the supervisor launch
-  path). **Out of scope:** rendering the co-planning surface (Phase 4–5) — this is the headless board
-  logic + artifacts.
+  companion artifacts + decision points; on Approve emits the Phase-2 decomposition commands (setting each
+  bead's `description`/`acceptance_criteria` — the fields `complete-live-execution-path` adds). It is the
+  **concrete emitter** of the `PLAN_REVIEW` (involve-me on; auto-resolves on `PlanApproved`) and
+  `PLAN_INVALIDATED` (auto-resolves on `Replanned`) seams that the deployed `approval-and-safety`/
+  `lifecycle-engine` specs *anticipate* — a **refinement, not a contradiction** (same descriptors). May add
+  wire variants for board state/deliberation/plan-input mode (companion `*Tag` + `ALL`; `ts-rs` + drift gate).
+- **Depends on:** `add-rewrite-phase-3a-orchestration-core` (the lifecycle fold + supervisor launch path),
+  **`complete-live-execution-path`** (the `CreateBead` description/acceptance fields, the live command
+  path, and the launch seam's `PersonaRef::Named` the member personas ride), and
+  **`add-config-resolution`** (the roster source — the type is defined there; the default roster is the
+  no-config fallback). **Out of scope:** rendering the co-planning surface (Phase 4–5) — this is the
+  headless board logic + artifacts.
 - **Decision (b) — RESOLVED (full multi-agent).** Not a single planner presenting board-styled output:
   the board genuinely runs multiple agent sub-sessions that converge.

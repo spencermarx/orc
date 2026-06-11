@@ -20,14 +20,15 @@ orchestration events) and the Phase-2 entity hierarchy. The board is `add-rewrit
 
 ## Impact
 
-- **New capability (spec):** `cost`.
-- **Extended implementation (under existing requirements — no deployed spec MODIFIED):** the `cost` crate
-  (`daemon/cost` — fleshed from its stub) subscribing to entity/agent events; cost telemetry/availability
-  types + the `BudgetExceeded` fact (companion `*Tag` + `ALL`; `ts-rs` + drift gate); the Phase-2 store
-  gains cost rollup tables (versioned-step migration) if persistence is needed. The **nine-condition domain
-  model is unchanged** — budget escalation **reuses `ESCALATION`** (no tenth condition), so no deployed
-  spec is modified; the engine-side ingestion of `BudgetExceeded` + pause is coordinated with 3a (§1.5,
-  the safety-net chokepoint).
+- **New capability (spec):** `cost`. **Deployed spec extended (ADDED requirement):** `dispatch` (dispatch
+  consults the budget-paused state — how "pause the fleet" is mechanized).
+- **Extended implementation (under existing requirements):** the `cost` crate (`daemon/cost` — fleshed from
+  its stub) reading the **telemetry source** (Claude transcript JSONL, `CostSource::Transcript`); cost
+  telemetry/availability types + the `BudgetExceeded` fact (companion `*Tag` + `ALL`; `ts-rs` + drift gate);
+  the Phase-2 store gains cost rollup tables (versioned-step migration) if persistence is needed. The
+  **nine-condition domain model is unchanged** — budget escalation **reuses `ESCALATION`** (no tenth
+  condition); the engine ingests `BudgetExceeded`, sets a **budget-paused** state, and **dispatch consults
+  it** to cease new launches (coordinated with 3a §1.5, the safety-net chokepoint).
 - **Depends on:** `add-rewrite-phase-3a-orchestration-core` (the orchestration/agent events + the
   `BudgetExceeded` ingestion seam) and the Phase-2 entity hierarchy (the Run→…→Workspace rollup chain).
   **Out of scope:** rendering Usage & cost / the budget meter (Phase 4–5) — this is the headless cost engine.
