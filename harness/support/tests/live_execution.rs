@@ -86,8 +86,16 @@ async fn await_delta<T>(ws: &mut WsStream, mut pick: impl FnMut(&EventKind) -> O
     panic!("expected delta did not arrive");
 }
 
-/// Boot a daemon over a tmux fixture with the fake harness as the orchestration default.
+/// Boot a daemon over a tmux fixture with the fake harness as the orchestration default and a
+/// personas dir carrying a deterministic engineer persona (role-resolved, injected additively).
 async fn boot(fx: &TmuxFixture, dir: &std::path::Path) -> RunningServer {
+    let personas = dir.join("personas");
+    std::fs::create_dir_all(&personas).unwrap();
+    std::fs::write(
+        personas.join("engineer.md"),
+        "You are TEST-PERSONA, the Orc engineer.\n",
+    )
+    .unwrap();
     serve(
         ServeConfig {
             token: "test-token".into(),
@@ -99,7 +107,8 @@ async fn boot(fx: &TmuxFixture, dir: &std::path::Path) -> RunningServer {
                 ..OrchestrationConfig::default()
             },
         },
-        orcd::TmuxAgentHost::new(fx.server().clone(), fake_agent_bin()),
+        orcd::TmuxAgentHost::new(fx.server().clone(), fake_agent_bin())
+            .with_personas_dir(Some(personas)),
         0,
     )
     .await
@@ -317,6 +326,16 @@ async fn a_fold_dispatched_bead_spawns_a_supervised_engineer_via_the_one_path() 
         "the dispatch brief must reach the engineer and be consumed"
     );
 
+    // The role-resolved persona was injected additively at launch (`--append-system-prompt`,
+    // surfaced by the fake's deterministic `[persona]` banner line).
+    assert!(
+        wait_until(
+            || pane_contains(&fx, "[persona] You are TEST-PERSONA"),
+            DEADLINE
+        ),
+        "the engineer must launch with its resolved additive persona"
+    );
+
     server.shutdown().await;
 }
 
@@ -342,6 +361,7 @@ async fn provide_answer_resumes_a_questioning_worker_over_the_wire() {
             role: AgentRole::Engineer,
             inhabits: EntityRef::Bead(bead.clone()),
             label: "engineer for b1".into(),
+            persona: orc_protocol::domain::PersonaRef::Role(AgentRole::Engineer),
         }),
     )
     .await;

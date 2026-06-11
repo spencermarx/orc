@@ -11,6 +11,7 @@
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,8 +29,8 @@ use tokio::task::JoinHandle;
 use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp};
 use orc_protocol::domain::{
     AgentCommand, AgentObservation, AgentRole, CommandKind, ConditionKind, EntityCommand,
-    EntityRef, EventKind, Harness, IdempotencyKey, LivenessFact, ProjectId, PromptAnswer, RunId,
-    RunState, WorkerSignal,
+    EntityRef, EventKind, Harness, IdempotencyKey, LivenessFact, PersonaRef, ProjectId,
+    PromptAnswer, RunId, RunState, WorkerSignal,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
@@ -40,14 +41,40 @@ use orc_store::{AppendedEvent, Db, WorkTracking, SYSTEM_PROJECT_ID};
 use crate::auth::{bind_addr, AuthConfig};
 use crate::hub::Hub;
 
-/// What an agent run is launched as — the harness/role flow into the spawn; the run **inhabits** an
-/// entity, persisted as the run→entity binding at spawn. The worktree/persona/session-id are resolved
-/// supervisor-side.
+/// What an agent run is launched as — **the launch carrier** of the one launch path. The harness/
+/// role flow into the spawn; the run **inhabits** an entity, persisted as the run→entity binding at
+/// spawn. The typed persona selector + the project root feed the host's additive persona resolution;
+/// the cwd is the bead's **recorded** worktree once provisioned; the knobs are the carrier
+/// config-resolution seeds later (defined here, filled by nothing yet). The session id is resolved
+/// host-side at launch.
 pub struct LaunchRequest {
     pub run_id: String,
     pub harness: orc_protocol::domain::Harness,
     pub role: orc_protocol::domain::AgentRole,
     pub label: String,
+    /// The typed persona selector (role-resolved default; `Named` is 3b's seam) — resolved
+    /// `{project}/.orc/{stem}.md` > `{personas}/{stem}.md` and injected **additively** by the host.
+    pub persona: PersonaRef,
+    /// The run's working directory — the bead's recorded worktree when provisioned; `None` falls
+    /// back to the host's default workdir.
+    pub cwd: Option<PathBuf>,
+    /// The project root the persona override resolves under, when known.
+    pub project_root: Option<PathBuf>,
+    /// The launch knobs (yolo/agent flags, template) — seeded later by config-resolution.
+    pub knobs: LaunchKnobs,
+}
+
+/// The launch knobs the carrier accepts — **the seam config-resolution seeds**; nothing fills them
+/// on the live path yet (`Default` everywhere). Defined here so the launch carrier is stable when
+/// the loader lands.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LaunchKnobs {
+    /// Auto-approve permissioned actions (the yolo flag family) — mapped per harness by the adapter.
+    pub yolo: bool,
+    /// Extra harness CLI flags (the adapter validates them against the interactive invariant).
+    pub agent_flags: Vec<String>,
+    /// A named launch template.
+    pub template: Option<String>,
 }
 
 /// One agent re-discovered by the boot reconcile sweep — its run id, its tmux pane, and whether the
@@ -431,6 +458,7 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
                 role,
                 inhabits,
                 label,
+                persona,
             } => launch_run(
                 state,
                 &mut inner,
@@ -439,6 +467,7 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
                 *role,
                 inhabits,
                 label,
+                persona,
                 0,
             ),
             AgentCommand::SendPrompt { run, text } => {
@@ -655,9 +684,12 @@ fn apply_domain<H: AgentHost>(
                 role,
                 inhabits,
                 label,
+                persona,
             } => {
                 let key = fresh_key();
-                let _ = launch_run(state, inner, &key, harness, role, &inhabits, &label, now_ms);
+                let _ = launch_run(
+                    state, inner, &key, harness, role, &inhabits, &label, &persona, now_ms,
+                );
             }
             AgentCommand::SendPrompt { run, text } => {
                 let key = fresh_key();
@@ -705,6 +737,7 @@ fn launch_run<H: AgentHost>(
     role: AgentRole,
     inhabits: &EntityRef,
     label: &str,
+    persona: &PersonaRef,
     now_ms: u64,
 ) -> CommandOutcome {
     let run_id = RunId::new(format!("run-{}", ulid::Ulid::new()));
@@ -713,6 +746,12 @@ fn launch_run<H: AgentHost>(
         harness,
         role,
         label: label.to_owned(),
+        persona: persona.clone(),
+        // §4 of this change resolves these from the model: the bead's RECORDED worktree as the cwd
+        // and the project's repo root for the persona override.
+        cwd: None,
+        project_root: None,
+        knobs: LaunchKnobs::default(),
     };
     let pane = match state.host.launch(&req) {
         Ok(pane) => pane,

@@ -85,6 +85,19 @@ impl From<AgentCommand> for CommandKind {
     }
 }
 
+/// The typed **persona selector** on the launch carrier. `Role` resolves by the run's role —
+/// `{project}/.orc/{role}.md` > `{personas}/{role}.md`, layered **additively** onto the harness's
+/// own config (the deployed control-plane requirement). `Named` selects a specific persona file by
+/// stem through the same resolution order — the stable seam 3b's per-member board disciplines ride.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "persona", content = "value")]
+pub enum PersonaRef {
+    /// Resolve the persona from the agent's role (the default selector).
+    Role(AgentRole),
+    /// Select a specific named persona (e.g. a board member's discipline).
+    Named(String),
+}
+
 // ── The agent-control family ────────────────────────────────────────────────────────────────────────
 
 /// An agent-control command — executed via the supervisor (tmux effects) or routed into the engine
@@ -107,6 +120,8 @@ pub enum AgentCommand {
         inhabits: EntityRef,
         /// A human label for the run.
         label: String,
+        /// The typed persona selector (resolved + injected additively at launch).
+        persona: PersonaRef,
     },
     /// Deliver a prompt to a running agent (readiness-gated bracketed paste + submit).
     SendPrompt { run: RunId, text: String },
@@ -303,6 +318,7 @@ mod tests {
                 role: AgentRole::Engineer,
                 inhabits: EntityRef::Bead(BeadId::new("b1")),
                 label: "build §3".into(),
+                persona: PersonaRef::Role(AgentRole::Engineer),
             },
             AgentCommand::SendPrompt {
                 run: RunId::new("r1"),
@@ -444,6 +460,19 @@ mod tests {
             r#"{"family":"AgentControl","command":"CreateBead"}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn persona_ref_round_trips_and_never_defaults() {
+        for p in [
+            PersonaRef::Role(AgentRole::Engineer),
+            PersonaRef::Named("security".into()),
+        ] {
+            let json = serde_json::to_string(&p).unwrap();
+            assert!(json.contains(r#""persona":"#), "tagged: {json}");
+            assert_eq!(serde_json::from_str::<PersonaRef>(&json).unwrap(), p);
+        }
+        assert!(serde_json::from_str::<PersonaRef>(r#"{"persona":"Vibes","value":"x"}"#).is_err());
     }
 
     #[test]

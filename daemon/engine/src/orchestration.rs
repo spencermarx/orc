@@ -255,6 +255,8 @@ fn launch(
         role,
         inhabits,
         label,
+        // The fold launches by role; 3b's per-member disciplines ride `PersonaRef::Named` later.
+        persona: orc_protocol::domain::PersonaRef::Role(role),
     }))
 }
 

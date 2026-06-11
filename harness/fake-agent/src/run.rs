@@ -37,6 +37,9 @@ pub struct Options {
     pub transcript: Option<PathBuf>,
     /// A recording whose real-derived frames/grammar/transcript replace the built-in fidelity.
     pub cassette: Option<Cassette>,
+    /// The additive system-prompt addendum (`--append-system-prompt`, the claude contract). Surfaced
+    /// deterministically as a `[persona] …` banner line so injection is observable at the pane.
+    pub persona: Option<String>,
 }
 
 /// Run the script to completion (or until it hangs/crashes). Returns the process exit code.
@@ -51,6 +54,11 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
         Profile::Claude => "claude",
     };
     let _ = writeln!(out, "┌─ fake-agent [{}] · profile={profile} ─┐", opts.label);
+    if let Some(persona) = &opts.persona {
+        // Surface the received addendum (first line) so persona injection is pane-observable.
+        let first = persona.lines().next().unwrap_or_default();
+        let _ = writeln!(out, "[persona] {first}");
+    }
     // Real-derived ready frame (the prompt box), so the adapter's ready signature is observable.
     if let Some(cassette) = &opts.cassette {
         let _ = writeln!(out, "{}", cassette.ready.render);

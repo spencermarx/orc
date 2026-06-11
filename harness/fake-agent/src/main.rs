@@ -14,6 +14,7 @@
 //! Usage:
 //!   fake-agent [--label L] [--script PATH] [--profile generic|claude]
 //!              [--transcript PATH] [--cassette PATH] [--no-bracketed-paste]
+//!              [--append-system-prompt TEXT]
 
 mod run;
 mod script;
@@ -38,6 +39,7 @@ fn real_main() -> i32 {
     let mut cassette_path: Option<PathBuf> =
         std::env::var_os("ORC_FAKE_CASSETTE").map(PathBuf::from);
     let mut bracketed_paste = true;
+    let mut persona: Option<String> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -47,6 +49,8 @@ fn real_main() -> i32 {
             "--transcript" => transcript = args.next().map(PathBuf::from),
             "--cassette" => cassette_path = args.next().map(PathBuf::from),
             "--no-bracketed-paste" => bracketed_paste = false,
+            // The additive persona addendum (the claude `--append-system-prompt` contract).
+            "--append-system-prompt" => persona = args.next(),
             "--profile" => {
                 profile = match args.next().as_deref() {
                     Some("claude") => Profile::Claude,
@@ -99,6 +103,7 @@ fn real_main() -> i32 {
             bracketed_paste,
             transcript,
             cassette,
+            persona,
         },
     )
 }

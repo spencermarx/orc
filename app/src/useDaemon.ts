@@ -47,6 +47,7 @@ export function useDaemon(url: string): DaemonView {
             // run→entity at spawn; orchestrated runs inhabit a bead/goal).
             inhabits: { entity: "Project", id: "proj-system" },
             label: "ui",
+            persona: { persona: "Role", value: "Engineer" },
           },
         },
       });

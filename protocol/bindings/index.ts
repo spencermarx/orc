@@ -43,6 +43,7 @@ export type * from "./LivenessFact";
 export type * from "./NeedsYou";
 export type * from "./NodeState";
 export type * from "./ObservationSource";
+export type * from "./PersonaRef";
 export type * from "./ProjectId";
 export type * from "./ProjectView";
 export type * from "./PromptAnswer";

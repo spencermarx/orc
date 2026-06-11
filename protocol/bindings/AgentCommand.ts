@@ -2,6 +2,7 @@
 import type { AgentRole } from "./AgentRole";
 import type { EntityRef } from "./EntityRef";
 import type { Harness } from "./Harness";
+import type { PersonaRef } from "./PersonaRef";
 import type { PromptAnswer } from "./PromptAnswer";
 import type { RunId } from "./RunId";
 
@@ -19,4 +20,8 @@ inhabits: EntityRef,
 /**
  * A human label for the run.
  */
-label: string, } | { "command": "SendPrompt", run: RunId, text: string, } | { "command": "AnswerPrompt", run: RunId, answer: PromptAnswer, } | { "command": "Halt", run: RunId, } | { "command": "Approve", on: EntityRef, } | { "command": "ProvideAnswer", on: EntityRef, text: string, };
+label: string, 
+/**
+ * The typed persona selector (resolved + injected additively at launch).
+ */
+persona: PersonaRef, } | { "command": "SendPrompt", run: RunId, text: string, } | { "command": "AnswerPrompt", run: RunId, answer: PromptAnswer, } | { "command": "Halt", run: RunId, } | { "command": "Approve", on: EntityRef, } | { "command": "ProvideAnswer", on: EntityRef, text: string, };

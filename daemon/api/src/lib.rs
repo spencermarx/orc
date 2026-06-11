@@ -13,4 +13,6 @@ pub mod server;
 
 pub use auth::{bind_addr, AuthConfig, AuthError, BIND_ADDR};
 pub use hub::{ClientId, Hub};
-pub use server::{serve, AgentHost, LaunchRequest, ReconciledAgent, RunningServer, ServeConfig};
+pub use server::{
+    serve, AgentHost, LaunchKnobs, LaunchRequest, ReconciledAgent, RunningServer, ServeConfig,
+};

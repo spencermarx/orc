@@ -13,7 +13,7 @@ use anyhow::{anyhow, Context, Result};
 
 use orc_api::{serve, AgentHost, LaunchRequest, RunningServer, ServeConfig};
 use orc_protocol::domain::{
-    arbitrate, AgentObservation, AgentRole, ObservationSource, PromptAnswer, RunId,
+    arbitrate, AgentObservation, AgentRole, ObservationSource, PersonaRef, PromptAnswer, RunId,
 };
 use orc_store::Db;
 use orc_supervisor::{
@@ -29,9 +29,12 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct TmuxAgentHost {
     tmux: TmuxServer,
     agent_bin: PathBuf,
-    /// The default worktree for Phase-1 launches (orchestration assigns per-bead worktrees in later
-    /// phases). `None` launches in the holder's cwd.
+    /// The default worktree for un-orchestrated launches (a dispatched engineer's cwd is its bead's
+    /// **recorded** worktree, carried on the launch request). `None` launches in the holder's cwd.
     workdir: Option<PathBuf>,
+    /// The default personas directory (`personas/{role}.md`); a project's `.orc/` overrides it.
+    /// `None` disables persona resolution (launches carry no addendum).
+    personas_dir: Option<PathBuf>,
     /// Where per-run durable signals live: the `pipe-pane` raw log (`<run>.log`) opened at pane birth
     /// and the structured transcript (`<run>.jsonl`). `None` disables them (the holder-cwd case).
     transcripts_dir: Option<PathBuf>,
@@ -48,6 +51,7 @@ impl TmuxAgentHost {
             tmux,
             agent_bin,
             workdir: None,
+            personas_dir: None,
             transcripts_dir: None,
             writes: WriteQueue::new(),
             activity: Mutex::new(HashMap::new()),
@@ -58,6 +62,25 @@ impl TmuxAgentHost {
     pub fn with_workdir(mut self, workdir: Option<PathBuf>) -> Self {
         self.workdir = workdir;
         self
+    }
+
+    /// Set the default personas directory (`{personas_dir}/{stem}.md`; a project's `.orc/`
+    /// overrides it per launch).
+    pub fn with_personas_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.personas_dir = dir;
+        self
+    }
+
+    /// Resolve the **additive** persona text for a launch: the first existing candidate in the
+    /// typed resolution order (`{project}/.orc/{stem}.md` > `{personas_dir}/{stem}.md` — the pure
+    /// order lives in `orc_engine::personas`; the existence check + read happen here, at the edge).
+    /// `None` launches with no addendum — the harness's own config still applies.
+    fn resolve_persona(&self, persona: &PersonaRef, project_root: Option<&Path>) -> Option<String> {
+        let dir = self.personas_dir.as_deref()?;
+        orc_engine::personas::persona_candidates(project_root, dir, persona)
+            .into_iter()
+            .find(|p| p.is_file())
+            .and_then(|p| std::fs::read_to_string(p).ok())
     }
 
     /// Set the directory for per-run durable signals (pipe-pane log + transcript JSONL).
@@ -103,8 +126,9 @@ impl TmuxAgentHost {
         Ok(adapter_for(harness, self.fake_bin()))
     }
 
-    /// Build an interactive launch for a run via its harness adapter: persona (none yet in Phase 1),
-    /// a minted session id where the harness supports one, and the worktree as cwd.
+    /// Build an interactive launch for a run via its harness adapter: the resolved **additive**
+    /// persona, a minted session id where the harness supports one, and the worktree as cwd.
+    #[allow(clippy::too_many_arguments)]
     fn interactive_launch(
         &self,
         run_id: RunId,
@@ -112,11 +136,13 @@ impl TmuxAgentHost {
         adapter: &dyn HarnessAdapter,
         label: &str,
         transcript: Option<&Path>,
+        cwd: Option<&Path>,
+        persona: Option<&str>,
     ) -> AgentLaunch {
         let session_id = adapter.fidelity().mints_session_id.then(mint_session_id);
         let spec = AdapterLaunch {
-            worktree: self.workdir.as_deref(),
-            persona: None,
+            worktree: cwd.or(self.workdir.as_deref()),
+            persona,
             session_id: session_id.as_deref(),
             transcript,
             label,
@@ -145,12 +171,17 @@ impl AgentHost for TmuxAgentHost {
                 std::fs::create_dir_all(parent).ok();
             }
         }
+        // The deployed control-plane requirement, wired: resolve the typed persona selector and
+        // inject it additively (where the harness supports a system-prompt flag).
+        let persona = self.resolve_persona(&req.persona, req.project_root.as_deref());
         let spec = self.interactive_launch(
             RunId::new(&req.run_id),
             req.role,
             &adapter,
             &req.label,
             transcript.as_deref(),
+            req.cwd.as_deref(),
+            persona.as_deref(),
         );
         let pane = launch(&self.tmux, &spec)?;
         self.open_durable_log(&req.run_id, &pane)?;
@@ -291,9 +322,12 @@ impl AgentHost for TmuxAgentHost {
         self.tmux.kill_pane(pane_id)?;
         let session_id = adapter.fidelity().mints_session_id.then(mint_session_id);
         let transcript = self.transcript_path(&run);
+        // Re-resolve the role persona for the respawned run; the preserved worktree doubles as the
+        // project root for the `.orc/` override (a worktree checkout carries the project's `.orc/`).
+        let persona = self.resolve_persona(&PersonaRef::Role(role), cwd.as_deref());
         let spec = AdapterLaunch {
             worktree: cwd.as_deref().or(self.workdir.as_deref()),
-            persona: None,
+            persona: persona.as_deref(),
             session_id: session_id.as_deref(),
             transcript: transcript.as_deref(),
             label: "respawn",
@@ -347,6 +381,8 @@ pub struct DaemonConfig {
     pub tmux_socket: String,
     pub agent_bin: PathBuf,
     pub db_path: PathBuf,
+    /// The default personas directory (`ORC_PERSONAS_DIR`, default `personas/`).
+    pub personas_dir: PathBuf,
 }
 
 impl DaemonConfig {
@@ -362,6 +398,9 @@ impl DaemonConfig {
             db_path: env("ORC_DB_PATH")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| ".orc-runtime/orc.sqlite".into()),
+            personas_dir: env("ORC_PERSONAS_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "personas".into()),
         }
     }
 }
@@ -378,7 +417,8 @@ pub async fn run(config: DaemonConfig) -> Result<RunningServer> {
     let host = TmuxAgentHost::new(
         TmuxServer::with_socket(config.tmux_socket),
         config.agent_bin,
-    );
+    )
+    .with_personas_dir(Some(config.personas_dir));
     serve(
         ServeConfig {
             token: config.token,

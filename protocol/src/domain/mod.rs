@@ -23,7 +23,7 @@ mod view;
 pub use agent::{Agent, AgentRole, EntityRef, Harness};
 pub use command::{
     AgentCommand, AgentCommandTag, CommandFamily, CommandKind, EntityCommand, EntityCommandTag,
-    PromptAnswer,
+    PersonaRef, PromptAnswer,
 };
 pub use condition::{
     AutoResolveTrigger, Condition, ConditionDescriptor, ConditionKind, NeedsYou, Routing,

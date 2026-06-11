@@ -192,13 +192,15 @@ impl Adapter {
     }
 
     /// The `fake` adapter over the deterministic `fake-agent` binary at `bin`. Structured (it can emit
-    /// a transcript), always supported (its cassette is recorded from the real binary).
+    /// a transcript), always supported (its cassette is recorded from the real binary). Carries the
+    /// persona via `--append-system-prompt` (the claude-profile fidelity bar), so persona injection
+    /// is exercisable end-to-end with the fake fleet.
     pub fn fake(bin: impl Into<String>) -> Adapter {
         Adapter {
             harness: Harness::Fake,
             program: bin.into(),
             session_id_flag: None,
-            system_prompt_flag: None,
+            system_prompt_flag: Some("--append-system-prompt"),
             profile: Some("claude"),
             transcript_flag: Some("--transcript"),
             observation_source: ObservationSource::Structured,

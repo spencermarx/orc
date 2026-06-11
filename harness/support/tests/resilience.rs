@@ -149,6 +149,7 @@ async fn restart_resumes_observation_exactly_once_and_can_drive_the_agent() {
                     orc_protocol::domain::ProjectId::new(orc_store::SYSTEM_PROJECT_ID),
                 ),
                 label: "resume".into(),
+                persona: orc_protocol::domain::PersonaRef::Role(AgentRole::Engineer),
             }),
         }),
     )

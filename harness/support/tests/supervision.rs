@@ -54,6 +54,10 @@ fn interactive_launch_runs_in_the_worktree_cwd() {
             harness: Harness::Fake,
             role: AgentRole::Engineer,
             label: "build".into(),
+            persona: orc_protocol::domain::PersonaRef::Role(AgentRole::Engineer),
+            cwd: None,
+            project_root: None,
+            knobs: orc_api::LaunchKnobs::default(),
         })
         .expect("interactive launch")
     };
