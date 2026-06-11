@@ -31,7 +31,7 @@
 - [x] 4.4 Real-git integration tests (temp repos): provision → work → ff-merge / rebase-on-divergence → reconcile (the full divergence/conflict matrix may trail the first provision→merge slice).
 
 ## 5. Dispatch brief (fold)
-- [ ] 5.1 `BeadOrch` stores the bead `description`/`acceptance_criteria` (from `BeadCreated`); `compose_brief` composes them with the goal + routed assignment NL hook.
+- [x] 5.1 `BeadOrch` stores the bead `description`/`acceptance_criteria` (from `BeadCreated`); `compose_brief` composes them with the goal + routed assignment NL hook.
 
 ## 6. Validation + M1
 - [ ] 6.1 `openspec validate complete-live-execution-path --strict`; `cargo fmt --check` + `clippy -D warnings`; full Rust suite; `pnpm -r build/lint/test`; wire-drift + `no-v1-survivors` gates green.

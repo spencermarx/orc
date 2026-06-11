@@ -858,4 +858,10 @@ fn nl_hooks_reach_the_engineer_verbatim_in_the_brief() {
     // Both hooks appear verbatim — the engine only chose the moment + recipient, it did not parse them.
     assert!(brief.contains("pnpm install && cp .env.example .env"));
     assert!(brief.contains("follow the repo's commit conventions"));
+    // The brief composes the bead's FULL spec with the goal context (§5 of the live execution path):
+    // title + description + acceptance criteria, never title-only.
+    assert!(brief.contains("Goal: g"));
+    assert!(brief.contains("bead b1"));
+    assert!(brief.contains("description of b1"));
+    assert!(brief.contains("acceptance for b1"));
 }

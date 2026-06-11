@@ -38,6 +38,8 @@ struct ProjectOrch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct GoalOrch {
     project: ProjectId,
+    /// The goal's human name (from `GoalCreated`) — the brief's goal context.
+    name: String,
     phase: LifecyclePhase,
     /// The per-goal involve overrides (from `GoalCreated`); a present field beats the project
     /// config default at its lifecycle moment.
@@ -314,6 +316,7 @@ pub fn activity(
         EventKind::GoalCreated {
             goal,
             project: p,
+            name,
             phase,
             involve,
             ..
@@ -322,6 +325,7 @@ pub fn activity(
                 goal.clone(),
                 GoalOrch {
                     project: p.clone(),
+                    name,
                     phase,
                     involve,
                     run: None,
@@ -385,12 +389,7 @@ pub fn activity(
                         // setup hook routed as the engineer's first action).
                         b.dispatched = true;
                         b.status = DomainStatusKind::Building;
-                        Some((
-                            r,
-                            b.project.clone(),
-                            b.goal.as_str().to_owned(),
-                            b.title.clone(),
-                        ))
+                        Some((r, b.clone()))
                     }
                     None => {
                         b.dispatched = false;
@@ -399,12 +398,17 @@ pub fn activity(
                 }
             };
             match info {
-                Some((r, project, goal_name, title)) => {
-                    let config = config_for(orch, &project);
-                    let brief = compose_brief(&title, &goal_name, &config);
+                Some((r, b)) => {
+                    let goal_name = orch
+                        .goals
+                        .get(&b.goal)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_else(|| b.goal.as_str().to_owned());
+                    let config = config_for(orch, &b.project);
+                    let brief = compose_brief(&b, &goal_name, &config);
                     vec![
                         send_prompt(&r, brief),
-                        set_bead_status(&project, &bead, DomainStatusKind::Building),
+                        set_bead_status(&b.project, &bead, DomainStatusKind::Building),
                     ]
                 }
                 None => vec![],
@@ -1257,16 +1261,30 @@ fn project_of(orch: &OrchestrationState, on: &EntityRef) -> ProjectId {
     }
 }
 
-/// Compose the assignment brief from the bead's fields + the routed NL hooks (worktree-setup first,
-/// then the assignment addendum). Routed verbatim — the engine never parses the hook text.
-fn compose_brief(title: &str, goal: &str, config: &OrchestrationConfig) -> String {
+/// Compose the assignment brief — the bead's full spec (title + description + acceptance
+/// criteria) with the goal context and the routed NL hooks (worktree-setup first, then the
+/// assignment addendum). Routed verbatim — the engine never parses the hook text.
+fn compose_brief(bead: &BeadOrch, goal: &str, config: &OrchestrationConfig) -> String {
     let mut out = String::new();
     if config.worktree_setup.is_set() {
         out.push_str("## Worktree setup (do this first)\n");
         out.push_str(config.worktree_setup.text());
         out.push_str("\n\n");
     }
-    out.push_str(&format!("## Assignment\nGoal: {goal}\nBead: {title}\n"));
+    out.push_str(&format!(
+        "## Assignment\nGoal: {goal}\nBead: {}\n",
+        bead.title
+    ));
+    if !bead.description.trim().is_empty() {
+        out.push_str("\n## Description\n");
+        out.push_str(&bead.description);
+        out.push('\n');
+    }
+    if !bead.acceptance_criteria.trim().is_empty() {
+        out.push_str("\n## Acceptance criteria\n");
+        out.push_str(&bead.acceptance_criteria);
+        out.push('\n');
+    }
     if config.assignment_brief.is_set() {
         out.push_str("\n## Project guidance\n");
         out.push_str(config.assignment_brief.text());
