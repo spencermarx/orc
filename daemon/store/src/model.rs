@@ -29,12 +29,14 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
             project: p,
             workspace,
             name,
-            autonomy,
             repo_path,
             worktree_root,
             default_branch,
         } => {
             // A created project is always the typed 'real' class (the system project is seeded).
+            // The autonomy column starts at the documented default; it is a PROJECTION of resolved
+            // config — the loader's `ProjectConfigResolved` (following creation in the total order)
+            // updates it in the same transaction as its activity append.
             tx.execute(
                 "INSERT INTO project
                    (id, workspace, name, autonomy, kind, repo_path, worktree_root, default_branch)
@@ -43,12 +45,23 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
                     p.as_str(),
                     workspace.as_str(),
                     name,
-                    enc(autonomy)?,
+                    enc(&AutonomyPosture::Interactive)?,
                     enc(&ProjectKind::Real)?,
                     repo_path,
                     worktree_root,
                     default_branch
                 ],
+            )?;
+        }
+        EventKind::ProjectConfigResolved {
+            project: p,
+            posture,
+        } => {
+            // The one home for posture: the column mirrors the resolved config, updated in the SAME
+            // transaction as the resolution's activity append (an honest materialized projection).
+            tx.execute(
+                "UPDATE project SET autonomy = ?2 WHERE id = ?1",
+                params![p.as_str(), enc(posture)?],
             )?;
         }
         EventKind::GoalCreated {

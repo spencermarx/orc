@@ -8,10 +8,15 @@
 //! idempotency is a committed table reached through the store's transactional command seam.
 
 pub mod auth;
+pub mod config;
 pub mod hub;
 pub mod server;
 
 pub use auth::{bind_addr, AuthConfig, AuthError, BIND_ADDR};
+pub use config::{
+    resolve as resolve_config, BoardMember, BudgetConfig, ConfigError, LaunchConfig,
+    ResolvedConfig, RoutedHooks,
+};
 pub use hub::{ClientId, Hub};
 pub use server::{
     serve, AgentHost, LaunchKnobs, LaunchRequest, ReconciledAgent, RunningServer, ServeConfig,

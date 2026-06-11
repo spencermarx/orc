@@ -3,4 +3,4 @@
 /**
  * The unit discriminant of [`EventKind`], for exhaustiveness checks.
  */
-export type EventTag = "DaemonReady" | "AgentSpawned" | "AgentOutput" | "AgentRunStateChanged" | "AgentAwaitingInput" | "AgentRespawned" | "AgentReaped" | "ProjectCreated" | "GoalCreated" | "BeadCreated" | "GoalPhaseSet" | "BeadDependencyAdded" | "BeadAssigned" | "BeadStatusSet" | "ConditionEmitted" | "ConditionResolved";
+export type EventTag = "DaemonReady" | "AgentSpawned" | "AgentOutput" | "AgentRunStateChanged" | "AgentAwaitingInput" | "AgentRespawned" | "AgentReaped" | "ProjectCreated" | "ProjectConfigResolved" | "GoalCreated" | "BeadCreated" | "GoalPhaseSet" | "BeadDependencyAdded" | "BeadAssigned" | "BeadStatusSet" | "ConditionEmitted" | "ConditionResolved";

@@ -5,8 +5,8 @@
 //! exhaustively — that the **single safety-net chokepoint** escalates under every posture × signal.
 
 use orc_engine::{
-    fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp, HealthPolicy, Hook,
-    InvolveGate, MergeAttempt, OrchestrationConfig, OrchestrationState, ReviewVerdict,
+    fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp, Hook, InvolveGate,
+    MergeAttempt, OrchestrationConfig, OrchestrationState, ReviewVerdict,
 };
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionKind, DomainStatusKind,
@@ -247,29 +247,47 @@ fn a_goal_signals_up_to_its_project_orchestrator_like_a_bead_to_its_captain() {
 
 // ── §3 — dispatch under the cap + wave ────────────────────────────────────────────────────────────────
 
+/// Count the engineer launches in a command list.
+fn engineer_launches(cmds: &[EngineCommand]) -> usize {
+    cmds.iter()
+        .filter(|c| {
+            matches!(
+                c,
+                EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::Launch {
+                    role: AgentRole::Engineer,
+                    ..
+                }))
+            )
+        })
+        .count()
+}
+
 #[test]
-fn ready_beads_dispatch_engineers_under_the_cap_and_throttle_over_it() {
-    // Worker cap 2; three ready beads → two engineers launched, the third throttled (CAPACITY).
+fn ready_beads_dispatch_engineers_under_the_per_project_cap_and_throttle_over_it() {
+    // Worker cap 2 from THE PROJECT'S resolved config (no fleet singleton); three ready beads →
+    // two engineers launched, the third throttled (CAPACITY).
     let mut orch = OrchestrationState::default();
-    orch.configure(pid(), cfg());
-    let policy = HealthPolicy {
-        max_workers: 2,
-        ..HealthPolicy::default()
-    };
-    let mut state = EngineState::new(FleetState::with_policy(policy), orch);
+    orch.configure(
+        pid(),
+        OrchestrationConfig {
+            max_workers: 2,
+            ..cfg()
+        },
+    );
+    let mut state = EngineState::new(FleetState::default(), orch);
+    state = fold(
+        &state,
+        act(EventKind::GoalCreated {
+            goal: gid(),
+            project: pid(),
+            name: "g".into(),
+            branch: "goal/g".into(),
+            phase: LifecyclePhase::Dispatch,
+            involve: Default::default(),
+        }),
+    )
+    .0;
     for b in ["b1", "b2", "b3"] {
-        state = fold(
-            &state,
-            act(EventKind::GoalCreated {
-                goal: gid(),
-                project: pid(),
-                name: "g".into(),
-                branch: "goal/g".into(),
-                phase: LifecyclePhase::Dispatch,
-                involve: Default::default(),
-            }),
-        )
-        .0;
         state = fold(
             &state,
             act(EventKind::BeadCreated {
@@ -291,23 +309,109 @@ fn ready_beads_dispatch_engineers_under_the_cap_and_throttle_over_it() {
             now_ms: 0,
         },
     );
-    let launches = cmds
-        .iter()
-        .filter(|c| {
-            matches!(
-                c,
-                EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::Launch {
-                    role: AgentRole::Engineer,
-                    ..
-                }))
-            )
-        })
-        .count();
-    assert_eq!(launches, 2, "only the cap's worth of engineers launch");
+    assert_eq!(
+        engineer_launches(&cmds),
+        2,
+        "only the cap's worth of engineers launch"
+    );
     assert!(
         emits_condition(&cmds, ConditionKind::Capacity),
         "the third throttles"
     );
+}
+
+#[test]
+fn two_projects_with_different_caps_are_each_honored() {
+    // The cap lives on EACH project's config — never a fleet singleton: project A (cap 1) and
+    // project B (cap 3) dispatch from the same engine state, each under its own cap.
+    let a = ProjectId::new("proj-a");
+    let b = ProjectId::new("proj-b");
+    let mut orch = OrchestrationState::default();
+    orch.configure(
+        a.clone(),
+        OrchestrationConfig {
+            max_workers: 1,
+            ..cfg()
+        },
+    );
+    orch.configure(
+        b.clone(),
+        OrchestrationConfig {
+            max_workers: 3,
+            ..cfg()
+        },
+    );
+    let mut state = EngineState::new(FleetState::default(), orch);
+    for (project, goal) in [(&a, "goal-a"), (&b, "goal-b")] {
+        state = fold(
+            &state,
+            EngineEvent::Activity {
+                project: project.clone(),
+                event: EventKind::GoalCreated {
+                    goal: GoalId::new(goal),
+                    project: project.clone(),
+                    name: goal.into(),
+                    branch: format!("goal/{goal}"),
+                    phase: LifecyclePhase::Dispatch,
+                    involve: Default::default(),
+                },
+                now_ms: 0,
+            },
+        )
+        .0;
+        for i in 1..=3 {
+            state = fold(
+                &state,
+                EngineEvent::Activity {
+                    project: project.clone(),
+                    event: EventKind::BeadCreated {
+                        bead: BeadId::new(format!("{goal}-b{i}")),
+                        goal: GoalId::new(goal),
+                        project: project.clone(),
+                        title: format!("b{i}"),
+                        description: String::new(),
+                        acceptance_criteria: String::new(),
+                    },
+                    now_ms: 0,
+                },
+            )
+            .0;
+        }
+    }
+    // Project A: cap 1 → one launch, the rest throttle.
+    let (state, cmds_a) = fold(
+        &state,
+        EngineEvent::Ready {
+            project: a.clone(),
+            beads: (1..=3)
+                .map(|i| BeadId::new(format!("goal-a-b{i}")))
+                .collect(),
+            now_ms: 0,
+        },
+    );
+    assert_eq!(
+        engineer_launches(&cmds_a),
+        1,
+        "project A honors ITS cap of 1"
+    );
+    assert!(emits_condition(&cmds_a, ConditionKind::Capacity));
+    // Project B: cap 3 → all three launch — project A's dispatch never counted against it.
+    let (_, cmds_b) = fold(
+        &state,
+        EngineEvent::Ready {
+            project: b.clone(),
+            beads: (1..=3)
+                .map(|i| BeadId::new(format!("goal-b-b{i}")))
+                .collect(),
+            now_ms: 0,
+        },
+    );
+    assert_eq!(
+        engineer_launches(&cmds_b),
+        3,
+        "project B honors ITS cap of 3"
+    );
+    assert!(!emits_condition(&cmds_b, ConditionKind::Capacity));
 }
 
 #[test]

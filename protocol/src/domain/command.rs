@@ -19,7 +19,7 @@ use ts_rs::TS;
 
 use super::agent::{AgentRole, EntityRef, Harness};
 use super::condition::{AutoResolveTrigger, ConditionKind};
-use super::entity::{AutonomyPosture, InvolveOverrides};
+use super::entity::InvolveOverrides;
 use super::ids::{BeadId, GoalId, ProjectId, RunId, WorkspaceId};
 use super::phase::LifecyclePhase;
 use super::status::DomainStatusKind;
@@ -195,7 +195,6 @@ pub enum EntityCommand {
     CreateProject {
         workspace: WorkspaceId,
         name: String,
-        autonomy: AutonomyPosture,
         /// The repository root.
         repo_path: String,
         /// Where per-bead worktrees are provisioned.
@@ -367,7 +366,6 @@ mod tests {
             EntityCommand::CreateProject {
                 workspace: WorkspaceId::new("w1"),
                 name: "orc".into(),
-                autonomy: AutonomyPosture::Interactive,
                 repo_path: "/repos/orc".into(),
                 worktree_root: "/repos/orc-worktrees".into(),
                 default_branch: None,

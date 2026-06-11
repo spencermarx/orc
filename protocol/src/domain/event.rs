@@ -45,14 +45,24 @@ pub enum EventKind {
     // ── Phase 2: entity-lifecycle activity events (populate the write model) ───────────────────────
     /// A project was created under a workspace, with the repository location it orchestrates
     /// (`default_branch` is the **resolved** value — the seam fills the documented `main` default).
+    /// The autonomy posture does NOT ride creation: config files are the source of truth for
+    /// settings — the loader's [`Self::ProjectConfigResolved`] follows in the total order.
     ProjectCreated {
         project: ProjectId,
         workspace: WorkspaceId,
         name: String,
-        autonomy: AutonomyPosture,
         repo_path: String,
         worktree_root: String,
         default_branch: String,
+    },
+    /// The loader resolved a project's `.orc/config` (at creation, at boot, or on an explicit
+    /// re-resolve) — the **one home for posture**: the project row's `autonomy` column is updated in
+    /// the same transaction (an honest projection of resolved config), the activity log records
+    /// every resolution, and boot replay is safe by construction (resolutions follow creation in the
+    /// total order; no `CreateProject` carrier exists to fight it).
+    ProjectConfigResolved {
+        project: ProjectId,
+        posture: AutonomyPosture,
     },
     /// A goal was created on its own branch off the project's default branch, carrying its
     /// optional per-goal involve overrides.
@@ -110,6 +120,7 @@ pub enum EventTag {
     AgentRespawned,
     AgentReaped,
     ProjectCreated,
+    ProjectConfigResolved,
     GoalCreated,
     BeadCreated,
     GoalPhaseSet,
@@ -132,6 +143,7 @@ impl EventKind {
             EventKind::AgentRespawned { .. } => EventTag::AgentRespawned,
             EventKind::AgentReaped { .. } => EventTag::AgentReaped,
             EventKind::ProjectCreated { .. } => EventTag::ProjectCreated,
+            EventKind::ProjectConfigResolved { .. } => EventTag::ProjectConfigResolved,
             EventKind::GoalCreated { .. } => EventTag::GoalCreated,
             EventKind::BeadCreated { .. } => EventTag::BeadCreated,
             EventKind::GoalPhaseSet { .. } => EventTag::GoalPhaseSet,
@@ -145,7 +157,7 @@ impl EventKind {
 }
 
 impl EventTag {
-    pub const ALL: [EventTag; 16] = [
+    pub const ALL: [EventTag; 17] = [
         EventTag::DaemonReady,
         EventTag::AgentSpawned,
         EventTag::AgentOutput,
@@ -154,6 +166,7 @@ impl EventTag {
         EventTag::AgentRespawned,
         EventTag::AgentReaped,
         EventTag::ProjectCreated,
+        EventTag::ProjectConfigResolved,
         EventTag::GoalCreated,
         EventTag::BeadCreated,
         EventTag::GoalPhaseSet,
@@ -201,10 +214,13 @@ mod tests {
                 project: ProjectId::new("p1"),
                 workspace: WorkspaceId::new("w1"),
                 name: "orc".into(),
-                autonomy: AutonomyPosture::Interactive,
                 repo_path: "/repos/orc".into(),
                 worktree_root: "/repos/orc-worktrees".into(),
                 default_branch: "main".into(),
+            },
+            EventKind::ProjectConfigResolved {
+                project: ProjectId::new("p1"),
+                posture: AutonomyPosture::Yolo,
             },
             EventKind::GoalCreated {
                 goal: GoalId::new("g1"),

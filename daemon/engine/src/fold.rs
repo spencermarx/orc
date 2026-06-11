@@ -20,8 +20,10 @@ use orc_protocol::domain::{
 
 use crate::orchestration::{self, OrchestrationState};
 
-/// Per-project health timeouts + caps. Defaults from the design spec (§28/§21): stall 15m, restart
-/// 30m, worker cap 3; bounded respawns before escalation.
+/// The fleet **health timing** policy. Defaults from the design spec (§28/§21): stall 15m, restart
+/// 30m, bounded respawns before escalation. Health timing **only** — the per-project worker cap
+/// lives in each project's `OrchestrationConfig` (one home per fact; dispatch consults
+/// `config_for(project)`, never a fleet singleton).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HealthPolicy {
     /// No progress for this long ⇒ **Stalled**.
@@ -30,8 +32,6 @@ pub struct HealthPolicy {
     pub restart_ms: u64,
     /// How many respawns are attempted before the agent is escalated **Dead**.
     pub max_respawns: u32,
-    /// The per-project concurrent-worker cap; dispatching beyond it is a Capacity throttle.
-    pub max_workers: u32,
 }
 
 impl Default for HealthPolicy {
@@ -40,7 +40,6 @@ impl Default for HealthPolicy {
             stall_ms: 15 * 60_000,
             restart_ms: 30 * 60_000,
             max_respawns: 3,
-            max_workers: 3,
         }
     }
 }
@@ -326,8 +325,6 @@ pub enum EngineCommand {
     Respawn { run: RunId },
     /// Reap an agent — the terminal effect of a user `Halt`. The worktree is **preserved**.
     Reap { run: RunId },
-    /// A Capacity throttle: a dispatch exceeded the worker cap (informational; not a failure).
-    Capacity { run: RunId },
 
     // ── Phase 3a: orchestration effects ──────────────────────────────────────────────────────────
     /// Apply a deployed Phase-2 command through the transactional command seam (`Db::apply_command`),
@@ -377,7 +374,7 @@ pub fn fold(state: &EngineState, event: EngineEvent) -> (EngineState, Vec<Engine
             project,
             beads,
             now_ms,
-        } => orchestration::ready(&mut next.orch, &next.fleet, project, beads, now_ms),
+        } => orchestration::ready(&mut next.orch, project, beads, now_ms),
         EngineEvent::Merge {
             bead,
             outcome,
@@ -407,14 +404,14 @@ pub fn fold(state: &EngineState, event: EngineEvent) -> (EngineState, Vec<Engine
 
 // ── Fleet-health sub-fold (Phase-1 behavior, unchanged) ──────────────────────────────────────────────
 
-/// Track a freshly-spawned run; a spawn beyond the worker cap is a Capacity throttle (not a failure).
+/// Track a freshly-spawned run. The worker cap is enforced where dispatch decides (the
+/// orchestration fold's `ready`, per project) — a spawn carries no fleet-singleton capacity check.
 fn spawn(
     fleet: &mut FleetState,
     run: RunId,
     role: AgentRole,
     harness: Harness,
 ) -> Vec<EngineCommand> {
-    let over_cap = fleet.live_count() >= fleet.policy.max_workers as usize;
     fleet.agents.insert(
         run.clone(),
         AgentHealth {
@@ -423,15 +420,11 @@ fn spawn(
             respawns: 0,
         },
     );
-    let mut cmds = vec![EngineCommand::Publish(EventKind::AgentSpawned {
+    vec![EngineCommand::Publish(EventKind::AgentSpawned {
         run: run.clone(),
         role,
         harness,
-    })];
-    if over_cap {
-        cmds.push(EngineCommand::Capacity { run });
-    }
-    cmds
+    })]
 }
 
 /// Reap a run on a user `Halt` (the worktree is preserved by the shell).
@@ -549,7 +542,6 @@ mod tests {
             stall_ms: 100,
             restart_ms: 200,
             max_respawns: 2,
-            max_workers: 3,
         }
     }
 
@@ -668,26 +660,5 @@ mod tests {
         assert!(c
             .iter()
             .any(|x| matches!(x, EngineCommand::Publish(EventKind::AgentReaped { .. }))));
-    }
-
-    #[test]
-    fn over_cap_dispatch_throttles_without_failing() {
-        let policy = HealthPolicy {
-            max_workers: 2,
-            ..fast_policy()
-        };
-        let mut s = EngineState::with_policy(policy);
-        for run in ["a", "b"] {
-            let (next, c) = fold(&s, spawn_ev(run));
-            s = next;
-            assert!(!c
-                .iter()
-                .any(|x| matches!(x, EngineCommand::Capacity { .. })));
-        }
-        let (s, c) = fold(&s, spawn_ev("c"));
-        assert!(c
-            .iter()
-            .any(|x| matches!(x, EngineCommand::Capacity { .. })));
-        assert_eq!(s.run_state(&RunId::new("c")), Some(RunState::Working));
     }
 }

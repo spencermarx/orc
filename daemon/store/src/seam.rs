@@ -9,7 +9,7 @@
 //! Two entry points reach this module: entity-lifecycle wire commands ([`Db::apply_command`]) and the
 //! engine/liveness path ([`Db::apply_spawn`], [`Db::record_engine_event`], [`Db::emit_condition`]),
 //! whose **mechanical mappings** (liveness `AwaitingInput{Question|Unknown}` → emit-once `QUESTION`,
-//! resume → resolve; `Capacity` effect → `Capacity` condition) live here, not in the pure engine.
+//! resume → resolve) live here, not in the pure engine.
 
 use rusqlite::{params, Connection};
 
@@ -25,9 +25,13 @@ use crate::enc::{entity_from_parts, entity_parts};
 use crate::{condition, ids, model, projection, work, Db, Result, StoreError, SYSTEM_PROJECT_ID};
 
 /// One appended event, with the wire topic + the per-topic 64-bit seq — a delta to broadcast **after**
-/// commit. The wire `Seq` is `u32`; the boundary cast lives in `orc-api`.
+/// commit. The wire `Seq` is `u32`; the boundary cast lives in `orc-api`. `project` names the
+/// **sequence space** the seq belongs to (seqs are per-(project, topic)): the fan-out keys its
+/// per-connection watermark on it so two projects' interleaved fleet deltas never suppress each
+/// other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppendedEvent {
+    pub project: ProjectId,
     pub topic: Topic,
     pub seq: i64,
     pub event: EventKind,
@@ -103,6 +107,7 @@ fn emit_plain(
     let a = activity::append(tx, clock, project, FLEET, &event)?;
     projection::apply_event(tx, project, a.log_seq, &event)?;
     Ok(AppendedEvent {
+        project: ProjectId::new(project),
         topic: Topic::Fleet,
         seq: a.seq,
         event,
@@ -128,6 +133,7 @@ fn do_emit_condition(
     condition::emit(tx, project, &cid, kind, on, detail, a.log_seq)?;
     projection::apply_event(tx, project, a.log_seq, &event)?;
     Ok(AppendedEvent {
+        project: ProjectId::new(project),
         topic: Topic::Fleet,
         seq: a.seq,
         event,
@@ -153,6 +159,7 @@ fn do_resolve_condition(
     condition::resolve_keyed(tx, project, trigger, on, a.log_seq)?;
     projection::apply_event(tx, project, a.log_seq, &event)?;
     Ok(Some(AppendedEvent {
+        project: ProjectId::new(project),
         topic: Topic::Fleet,
         seq: a.seq,
         event,
@@ -213,7 +220,6 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
         EntityCommand::CreateProject {
             workspace,
             name,
-            autonomy,
             repo_path,
             worktree_root,
             default_branch,
@@ -223,7 +229,6 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
                 project: project.clone(),
                 workspace: workspace.clone(),
                 name: name.clone(),
-                autonomy: *autonomy,
                 repo_path: repo_path.clone(),
                 worktree_root: worktree_root.clone(),
                 // The seam resolves the documented default; the event carries the resolved value
@@ -379,8 +384,8 @@ impl Db {
     }
 
     /// Persist the run→entity binding **and** append `AgentSpawned` in one transaction (decision (c):
-    /// the binding lands atomically at spawn — no unbound window). An over-cap dispatch additionally
-    /// emits a `Capacity` condition (the mechanical Capacity mapping). Records idempotency.
+    /// the binding lands atomically at spawn — no unbound window). Records idempotency. (The worker
+    /// cap is enforced per project at dispatch — the fold's `ready` — not at spawn.)
     pub fn apply_spawn(
         &mut self,
         key: &IdempotencyKey,
@@ -388,7 +393,6 @@ impl Db {
         inhabits: &EntityRef,
         role: AgentRole,
         harness: Harness,
-        over_cap: bool,
     ) -> Result<Applied> {
         let tx = self.conn.transaction()?;
         if let Some(prev) = idem_get(&tx, key)? {
@@ -409,7 +413,7 @@ impl Db {
             _ => None,
         };
         bind_run_tx(&tx, run, inhabits, &project, bound_round)?;
-        let mut deltas = vec![emit_plain(
+        let deltas = vec![emit_plain(
             &tx,
             self.clock.as_ref(),
             &project,
@@ -419,16 +423,6 @@ impl Db {
                 harness,
             },
         )?];
-        if over_cap {
-            deltas.push(do_emit_condition(
-                &tx,
-                self.clock.as_ref(),
-                &project,
-                ConditionKind::Capacity,
-                inhabits,
-                None,
-            )?);
-        }
         idem_put(&tx, self.clock.as_ref(), key, &CommandOutcome::Applied)?;
         tx.commit()?;
         Ok(Applied {
@@ -459,6 +453,7 @@ impl Db {
         model::apply_event(&tx, project, event)?;
         projection::apply_event(&tx, project.as_str(), a.log_seq, event)?;
         let mut out = vec![AppendedEvent {
+            project: project.clone(),
             topic: topic.clone(),
             seq: a.seq,
             event: event.clone(),

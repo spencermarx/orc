@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use orc_engine::{GitOp, MergeAttempt};
 use orc_protocol::domain::{
-    AutonomyPosture, BeadId, EntityCommand, EventKind, GoalId, IdempotencyKey, LifecyclePhase,
-    ProjectId, WorkspaceId,
+    BeadId, EntityCommand, EventKind, GoalId, IdempotencyKey, LifecyclePhase, ProjectId,
+    WorkspaceId,
 };
 use orc_store::{
     execute_git_op, reconcilable_ff_merge, reconcile_merges, Db, FixedClock, GitError, GitFeedback,
@@ -66,7 +66,6 @@ fn make_project_goal_bead(db: &mut Db) -> (ProjectId, GoalId, BeadId) {
             &EntityCommand::CreateProject {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "p".into(),
-                autonomy: AutonomyPosture::Yolo,
                 repo_path: "/tmp/repo".into(),
                 worktree_root: "/tmp/worktrees".into(),
                 default_branch: None,
@@ -332,7 +331,6 @@ fn live_project(
             &EntityCommand::CreateProject {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "live".into(),
-                autonomy: AutonomyPosture::Yolo,
                 repo_path: repo_path.to_string_lossy().into_owned(),
                 worktree_root: worktree_root.to_string_lossy().into_owned(),
                 default_branch: None,

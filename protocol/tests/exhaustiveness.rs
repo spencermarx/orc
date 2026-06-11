@@ -3,9 +3,9 @@
 
 use orc_protocol::domain::{
     is_legal, legal_combinations, AgentCommandTag, AgentRole, AwaitingKind, CommandFamily,
-    ConditionKind, DomainStatus, DomainStatusKind, EntityCommandTag, EventTag, FoundKind, Harness,
-    LifecyclePhase, ObservationSource, RunState, SupervisionTier, WorkerSignalTag, CONDITION_KINDS,
-    LIFECYCLE_PHASES,
+    ConditionKind, DomainSignalTag, DomainStatus, DomainStatusKind, EntityCommandTag, EventTag,
+    FoundKind, Harness, LifecyclePhase, ObservationSource, ReviewVerdictTag, RunState,
+    SupervisionTier, WorkerSignalTag, CONDITION_KINDS, LIFECYCLE_PHASES,
 };
 
 #[test]
@@ -21,11 +21,13 @@ fn all_arrays_are_complete() {
     assert_eq!(CommandFamily::ALL.len(), 2);
     assert_eq!(EntityCommandTag::ALL.len(), 9);
     assert_eq!(AgentCommandTag::ALL.len(), 7);
-    assert_eq!(EventTag::ALL.len(), 16);
+    assert_eq!(EventTag::ALL.len(), 17);
     assert_eq!(AwaitingKind::ALL.len(), 4);
     assert_eq!(ObservationSource::ALL.len(), 2);
     assert_eq!(WorkerSignalTag::ALL.len(), 6);
     assert_eq!(FoundKind::ALL.len(), 2);
+    assert_eq!(DomainSignalTag::ALL.len(), 2);
+    assert_eq!(ReviewVerdictTag::ALL.len(), 2);
 }
 
 #[test]

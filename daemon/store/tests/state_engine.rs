@@ -3,9 +3,9 @@
 //! Inbox projection + mechanical mappings (§3), work-tracking (§5), and rebuild == incremental (§6).
 
 use orc_protocol::domain::{
-    AgentRole, AutoResolveTrigger, AutonomyPosture, AwaitingKind, BeadId, ConditionKind,
-    DomainStatusKind, EntityCommand, EntityRef, EventKind, GoalId, Harness, IdempotencyKey,
-    LifecyclePhase, ProjectId, RunId, WorkspaceId,
+    AgentRole, AutoResolveTrigger, AwaitingKind, BeadId, ConditionKind, DomainStatusKind,
+    EntityCommand, EntityRef, EventKind, GoalId, Harness, IdempotencyKey, LifecyclePhase,
+    ProjectId, RunId, WorkspaceId,
 };
 use orc_protocol::wire::{CommandOutcome, Topic};
 use orc_store::{Db, FixedClock, WorkTracking, SYSTEM_WORKSPACE_ID};
@@ -25,7 +25,6 @@ fn create_project(db: &mut Db, k: &str) -> ProjectId {
             &EntityCommand::CreateProject {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "proj".into(),
-                autonomy: AutonomyPosture::Interactive,
                 repo_path: "/tmp/repo".into(),
                 worktree_root: "/tmp/worktrees".into(),
                 default_branch: None,
@@ -89,7 +88,6 @@ fn created_entities_carry_the_live_execution_fields_end_to_end() {
             &EntityCommand::CreateProject {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "fields".into(),
-                autonomy: AutonomyPosture::Yolo,
                 repo_path: "/repos/fields".into(),
                 worktree_root: "/repos/fields-wt".into(),
                 default_branch: None, // → the documented 'main', resolved by the seam
@@ -232,7 +230,6 @@ fn a_duplicate_command_after_restart_is_not_reapplied() {
                 &EntityCommand::CreateProject {
                     workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                     name: "p".into(),
-                    autonomy: AutonomyPosture::Yolo,
                     repo_path: "/tmp/repo".into(),
                     worktree_root: "/tmp/worktrees".into(),
                     default_branch: None,
@@ -249,7 +246,6 @@ fn a_duplicate_command_after_restart_is_not_reapplied() {
             &EntityCommand::CreateProject {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "p".into(),
-                autonomy: AutonomyPosture::Yolo,
                 repo_path: "/tmp/repo".into(),
                 worktree_root: "/tmp/worktrees".into(),
                 default_branch: None,
@@ -275,7 +271,6 @@ fn a_run_is_bound_to_its_entity_at_spawn_and_resolvable() {
         &EntityRef::Bead(bead.clone()),
         AgentRole::Engineer,
         Harness::Fake,
-        false,
     )
     .unwrap();
     // A later run-scoped fact resolves the RunId → the bead EntityRef via the binding.
@@ -401,7 +396,6 @@ fn repeated_awaiting_facts_yield_one_question_that_clears_on_resume() {
         &EntityRef::Bead(bead.clone()),
         AgentRole::Engineer,
         Harness::Fake,
-        false,
     )
     .unwrap();
     // The supervisor reports AwaitingInput{Question} repeatedly — exactly one open QUESTION results.
@@ -445,7 +439,6 @@ fn permission_awaits_emit_no_condition() {
         &EntityRef::Bead(bead),
         AgentRole::Engineer,
         Harness::Fake,
-        false,
     )
     .unwrap();
     db.record_engine_event(
@@ -464,29 +457,27 @@ fn permission_awaits_emit_no_condition() {
 }
 
 #[test]
-fn hitting_the_worker_cap_emits_a_capacity_condition() {
+fn a_capacity_condition_stays_ambient_fyi() {
+    // The cap is enforced per project at dispatch (the fold's `ready` emits CAPACITY there — no
+    // spawn-time fleet-singleton check exists); whatever emits it, the condition routes ambient:
+    // not in the Inbox, not counted toward "Needs you".
     let mut db = db();
     let project = create_project(&mut db, "k1");
-    let goal = create_goal(&mut db, "k2", &project);
-    let bead = create_bead(&mut db, "k3", &project, &goal);
-    let r = db
-        .apply_spawn(
-            &key("spawn"),
-            &RunId::new("run-1"),
-            &EntityRef::Bead(bead),
-            AgentRole::Engineer,
-            Harness::Fake,
-            true, // over the worker cap
+    let deltas = db
+        .emit_condition(
+            &project,
+            ConditionKind::Capacity,
+            &EntityRef::Project(project.clone()),
+            None,
         )
         .unwrap();
-    assert!(r.deltas.iter().any(|d| matches!(
+    assert!(deltas.iter().any(|d| matches!(
         &d.event,
         EventKind::ConditionEmitted {
             kind: ConditionKind::Capacity,
             ..
         }
     )));
-    // Capacity is ambient/FYI — not in the Inbox, not counted toward "Needs you".
     assert!(db.inbox(&project).unwrap().is_empty());
     assert_eq!(db.needs_you(&project).unwrap(), 0);
 }
@@ -694,7 +685,6 @@ fn a_reviewer_spawn_binds_the_round_it_judges_and_other_runs_bind_none() {
         &EntityRef::Bead(bead.clone()),
         AgentRole::Reviewer,
         Harness::Fake,
-        false,
     )
     .unwrap();
     // The reviewer is bound to the round it was launched to judge — the producer joins THIS record,
@@ -709,7 +699,6 @@ fn a_reviewer_spawn_binds_the_round_it_judges_and_other_runs_bind_none() {
         &EntityRef::Bead(bead.clone()),
         AgentRole::Engineer,
         Harness::Fake,
-        false,
     )
     .unwrap();
     assert_eq!(db.bound_round(&engineer).unwrap(), None);
@@ -744,7 +733,6 @@ fn one_verdict_per_reviewer_run_holds_durably_across_a_restart() {
             &EntityRef::Bead(bead.clone()),
             AgentRole::Reviewer,
             Harness::Fake,
-            false,
         )
         .unwrap();
         assert!(

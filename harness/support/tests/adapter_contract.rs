@@ -32,6 +32,9 @@ fn launch_spec() -> AdapterLaunch<'static> {
         transcript: None,
         label: "contract",
         role: AgentRole::Engineer,
+        yolo: false,
+        yolo_flags: &[],
+        agent_flags: &[],
     }
 }
 

@@ -99,7 +99,6 @@ fn stall_to_respawn_to_dead_is_deterministic_under_virtual_time() {
         stall_ms: 100,
         restart_ms: 200,
         max_respawns: 1,
-        max_workers: 3,
     };
     let run = RunId::new("a");
     let events = vec![

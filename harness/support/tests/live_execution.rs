@@ -13,7 +13,6 @@ use futures_util::{SinkExt, StreamExt};
 use tokio_tungstenite::tungstenite::Message;
 
 use orc_api::{serve, RunningServer, ServeConfig};
-use orc_engine::OrchestrationConfig;
 use orc_harness::{fake_agent_bin, wait_until, GitFixture, TmuxFixture};
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionKind, DomainStatusKind,
@@ -89,29 +88,16 @@ async fn await_delta<T>(ws: &mut WsStream, mut pick: impl FnMut(&EventKind) -> O
     panic!("expected delta did not arrive");
 }
 
-/// Boot a daemon over a tmux fixture with the fake harness as the orchestration default and a
-/// personas dir carrying a deterministic engineer persona (role-resolved, injected additively).
+/// Boot a daemon over a tmux fixture with a personas dir carrying a deterministic engineer persona
+/// (role-resolved, injected additively). Each project's orchestration config comes from its REAL
+/// `.orc/config` — the loader is the only door (no composition-root template exists).
 async fn boot(fx: &TmuxFixture, dir: &std::path::Path) -> RunningServer {
-    boot_with(
-        fx,
-        dir,
-        OrchestrationConfig {
-            harness: Harness::Fake,
-            ..OrchestrationConfig::default()
-        },
-        false,
-    )
-    .await
+    boot_with(fx, dir, false).await
 }
 
-/// As [`boot`], with the orchestration base template + the structured-transcript channel toggled
-/// (the worker-signal substrate — enabled for the tests that drive `WorkerSignal`s).
-async fn boot_with(
-    fx: &TmuxFixture,
-    dir: &std::path::Path,
-    orch_base: OrchestrationConfig,
-    transcripts: bool,
-) -> RunningServer {
+/// As [`boot`], with the structured-transcript channel toggled (the domain-signal substrate —
+/// enabled for the tests that drive `DomainSignal`s).
+async fn boot_with(fx: &TmuxFixture, dir: &std::path::Path, transcripts: bool) -> RunningServer {
     let personas = dir.join("personas");
     std::fs::create_dir_all(&personas).unwrap();
     std::fs::write(
@@ -127,8 +113,8 @@ async fn boot_with(
             token: "test-token".into(),
             db: Db::open(&dir.join("orc.sqlite")).unwrap(),
             version: "test".into(),
-            // The composition root's seam: fold-emitted launches use the fake harness here.
-            orch_base,
+            // No root tier: each project's `.orc/config` carries everything these tests need.
+            config_root: None,
         },
         host,
         0,
@@ -136,6 +122,12 @@ async fn boot_with(
     .await
     .unwrap()
 }
+
+/// The fake-fleet `.orc/config` (Interactive posture; the fake harness drives every launch).
+const FAKE_CONFIG: &str = "[defaults]\nagent_cmd = \"fake\"\n";
+
+/// The YOLO fake-fleet `.orc/config` (auto-proceed at every binary gate).
+const YOLO_FAKE_CONFIG: &str = "posture = \"yolo\"\n[defaults]\nagent_cmd = \"fake\"\n";
 
 async fn connect(server: &RunningServer) -> WsStream {
     let (mut ws, _) = tokio_tungstenite::connect_async(server.ws_url("test-token"))
@@ -152,21 +144,28 @@ async fn connect(server: &RunningServer) -> WsStream {
     ws
 }
 
-/// Create project → goal → bead over the wire (the project orchestrating a REAL git repo),
-/// returning their minted ids.
+/// Create project → goal → bead over the wire (the project orchestrating a REAL git repo), with
+/// the project's REAL `.orc/config` written before creation (the loader resolves it at the
+/// `ProjectCreated` seed point — posture/harness/gates have no other door), returning their minted
+/// ids.
 async fn create_hierarchy(
     ws: &mut WsStream,
-    autonomy: AutonomyPosture,
+    config: &str,
     repo: &std::path::Path,
     worktree_root: &std::path::Path,
 ) -> (ProjectId, GoalId, BeadId) {
+    let orc_dir = repo.join(".orc");
+    std::fs::create_dir_all(&orc_dir).unwrap();
+    std::fs::write(orc_dir.join("config"), config).unwrap();
+    // Unique command ids per call (the wire envelope is idempotent — a reused id would replay).
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let outcome = command(
         ws,
-        "create-project",
+        &format!("create-project-{n}"),
         CommandKind::Entity(EntityCommand::CreateProject {
             workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
             name: "live".into(),
-            autonomy,
             repo_path: repo.to_string_lossy().into_owned(),
             worktree_root: worktree_root.to_string_lossy().into_owned(),
             default_branch: None,
@@ -179,10 +178,16 @@ async fn create_hierarchy(
         _ => None,
     })
     .await;
+    // The loader's resolution follows creation in the total order — the posture's ONE home.
+    await_delta(ws, |e| match e {
+        EventKind::ProjectConfigResolved { project: p, .. } if *p == project => Some(()),
+        _ => None,
+    })
+    .await;
 
     let outcome = command(
         ws,
-        "create-goal",
+        &format!("create-goal-{n}"),
         CommandKind::Entity(EntityCommand::CreateGoal {
             project: project.clone(),
             name: "g".into(),
@@ -201,7 +206,7 @@ async fn create_hierarchy(
 
     let outcome = command(
         ws,
-        "create-bead",
+        &format!("create-bead-{n}"),
         CommandKind::Entity(EntityCommand::CreateBead {
             project: project.clone(),
             goal: goal.clone(),
@@ -368,7 +373,7 @@ async fn a_fold_dispatched_bead_spawns_a_supervised_engineer_via_the_one_path() 
     let repo = GitFixture::new().unwrap();
     let worktrees = dir.path().join("worktrees");
     let (project, goal, bead) =
-        create_hierarchy(&mut ws, AutonomyPosture::Yolo, repo.path(), &worktrees).await;
+        create_hierarchy(&mut ws, YOLO_FAKE_CONFIG, repo.path(), &worktrees).await;
 
     // Creating the goal provisioned its branch off the default branch — on the REAL repo.
     let goal_tip = repo.git(&["rev-parse", "orc/goal/g"]).unwrap();
@@ -538,13 +543,8 @@ async fn provide_answer_resumes_a_questioning_worker_over_the_wire() {
 
     let repo = GitFixture::new().unwrap();
     let worktrees = dir.path().join("worktrees");
-    let (project, _goal, bead) = create_hierarchy(
-        &mut ws,
-        AutonomyPosture::Interactive,
-        repo.path(),
-        &worktrees,
-    )
-    .await;
+    let (project, _goal, bead) =
+        create_hierarchy(&mut ws, FAKE_CONFIG, repo.path(), &worktrees).await;
 
     // A client-launched engineer inhabiting the bead goes through the SAME one launch path —
     // spawned, bound, assigned, supervised.
@@ -625,13 +625,8 @@ async fn approve_releases_a_withheld_gate_over_the_wire() {
 
     let repo = GitFixture::new().unwrap();
     let worktrees = dir.path().join("worktrees");
-    let (project, goal, _bead) = create_hierarchy(
-        &mut ws,
-        AutonomyPosture::Interactive,
-        repo.path(),
-        &worktrees,
-    )
-    .await;
+    let (project, goal, _bead) =
+        create_hierarchy(&mut ws, FAKE_CONFIG, repo.path(), &worktrees).await;
 
     // Entering Deliver under the default involve-me gate parks: DELIVERY surfaces, nothing executes.
     let outcome = command(
@@ -696,23 +691,14 @@ async fn a_needs_review_signal_enters_dev_review_and_spawns_a_reviewer() {
     let script = set_script("review", NEEDS_REVIEW_SCRIPT).await;
     let fx = TmuxFixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let server = boot_with(
-        &fx,
-        dir.path(),
-        OrchestrationConfig {
-            harness: Harness::Fake,
-            ..OrchestrationConfig::default()
-        },
-        true, // the structured transcript channel carries the worker signals
-    )
-    .await;
+    let server = boot_with(&fx, dir.path(), true).await; // the structured channel carries the signals
     drop(script);
     let mut ws = connect(&server).await;
 
     let repo = GitFixture::new().unwrap();
     let worktrees = dir.path().join("worktrees");
     let (project, goal, bead) =
-        create_hierarchy(&mut ws, AutonomyPosture::Yolo, repo.path(), &worktrees).await;
+        create_hierarchy(&mut ws, YOLO_FAKE_CONFIG, repo.path(), &worktrees).await;
     let outcome = command(
         &mut ws,
         "dispatch",
@@ -803,23 +789,14 @@ async fn a_reviewer_verdict_closes_the_review_round_end_to_end() {
     .await;
     let fx = TmuxFixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let server = boot_with(
-        &fx,
-        dir.path(),
-        OrchestrationConfig {
-            harness: Harness::Fake,
-            ..OrchestrationConfig::default()
-        },
-        true, // the structured channel carries the domain signals
-    )
-    .await;
+    let server = boot_with(&fx, dir.path(), true).await; // the structured channel carries the signals
     drop(script);
     let mut ws = connect(&server).await;
 
     let repo = GitFixture::new().unwrap();
     let worktrees = dir.path().join("worktrees");
     let (project, goal, bead) =
-        create_hierarchy(&mut ws, AutonomyPosture::Yolo, repo.path(), &worktrees).await;
+        create_hierarchy(&mut ws, YOLO_FAKE_CONFIG, repo.path(), &worktrees).await;
     let outcome = command(
         &mut ws,
         "dispatch",
@@ -940,43 +917,45 @@ async fn a_reviewer_verdict_closes_the_review_round_end_to_end() {
     server.shutdown().await;
 }
 
-/// **M1 — the "headless golden path"** (the integration milestone this change is the largest part
-/// of): a YOLO fake-agent goal runs `CreateProject → CreateGoal → CreateBead → dispatch (real
-/// spawn, worktree cwd, persona) → work → NeedsReview → reviewer verdict → ff-merge → Done →
-/// Deliver → GOAL_COMPLETE` on real tmux + git.
-///
-/// Everything through the reviewer SPAWN is live today (this change). The remaining links are the
-/// two sibling cores: `wire-agent-domain-signals` (the reviewer-verdict producer — nothing builds
-/// `EngineEvent::Reviewed` on the live path yet, so the run parks in Reviewing) and
-/// `add-config-resolution` (the `.orc/config` seed this test emulates via the composition root's
-/// `orch_base` + the per-goal involve override). Un-ignore when both land.
+/// An engineer for the golden path: works its brief, then awaits the test's cue (the moment its
+/// real commit lands in the worktree) before signalling NeedsReview.
+const M1_ENGINEER_SCRIPT: &str = r#"[
+    {"step":"await_keys","pattern":"Assignment"},
+    {"step":"output","text":"BRIEF-RECEIVED"},
+    {"step":"signal","signal":{"type":"worker_signal","signal":"Working"}},
+    {"step":"await_keys","pattern":"proceed"},
+    {"step":"output","text":"work landed"},
+    {"step":"signal","signal":{"type":"worker_signal","signal":"NeedsReview"}},
+    {"step":"idle"}
+]"#;
+
+/// **M1 — the "headless golden path"** (the integration milestone): a goal driven END TO END by a
+/// real YOLO `.orc/config` in the project repo — `CreateProject → CreateGoal → CreateBead →
+/// dispatch (real spawn, worktree cwd, persona) → work → NeedsReview → reviewer verdict → ff-merge
+/// → Done → Deliver → GOAL_COMPLETE` — on real tmux + real git, no human input anywhere.
 #[tokio::test]
-#[ignore = "M1 is gated on the sibling cores: wire-agent-domain-signals (reviewer-verdict producer) + add-config-resolution (.orc/config seed)"]
 async fn m1_headless_golden_path() {
-    let script = set_script("m1", NEEDS_REVIEW_SCRIPT).await;
+    let (script, _reviewer) =
+        set_scripts("m1", M1_ENGINEER_SCRIPT, Some(APPROVED_REVIEWER_SCRIPT)).await;
     let fx = TmuxFixture::new();
     let dir = tempfile::tempdir().unwrap();
-    let server = boot_with(
-        &fx,
-        dir.path(),
-        // The YOLO `.orc/config` shape, emulated at the composition-root seam until the
-        // config-resolution loader seeds it per project.
-        OrchestrationConfig {
-            harness: Harness::Fake,
-            delivery: orc_engine::Hook::new("announce completion to the user"),
-            involve_in_delivery: orc_engine::InvolveGate::Never,
-            ..OrchestrationConfig::default()
-        },
-        true,
-    )
-    .await;
+    let server = boot_with(&fx, dir.path(), true).await;
     drop(script);
     let mut ws = connect(&server).await;
 
     let repo = GitFixture::new().unwrap();
     let worktrees = dir.path().join("worktrees");
-    let (project, goal, bead) =
-        create_hierarchy(&mut ws, AutonomyPosture::Yolo, repo.path(), &worktrees).await;
+    // The YOLO `.orc/config` that drives the whole run: auto-proceed at every binary gate, the
+    // fake harness, a configured delivery pipeline with the involve gate opted out — so the goal
+    // completes with zero human involvement.
+    let m1_config = concat!(
+        "posture = \"yolo\"\n",
+        "[defaults]\nagent_cmd = \"fake\"\n",
+        "[delivery.goal]\n",
+        "on_completion_instructions = \"announce completion to the user\"\n",
+        "when_to_involve_user_in_delivery = \"never\"\n",
+    );
+    let (project, goal, bead) = create_hierarchy(&mut ws, m1_config, repo.path(), &worktrees).await;
 
     // Dispatch: real spawn in the provisioned worktree, with the resolved persona.
     let outcome = command(
@@ -991,7 +970,33 @@ async fn m1_headless_golden_path() {
     .await;
     assert_eq!(outcome, CommandOutcome::Applied);
 
-    // work → NeedsReview → reviewer spawn → (verdict: the domain-signals sibling) → YOLO ff-merge
+    // The engineer spawns + is assigned; its labor is a REAL commit in the RECORDED worktree.
+    let engineer = await_delta(&mut ws, |e| match e {
+        EventKind::BeadAssigned {
+            bead: b,
+            run: Some(r),
+        } if *b == bead => Some(r.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        wait_until(|| pane_contains(&fx, "BRIEF-RECEIVED"), DEADLINE),
+        "the dispatch brief reached the engineer"
+    );
+    let provision = bead_provision(&mut ws, &goal, &bead).await;
+    commit_work(&provision.worktree, "feature.rs");
+    let outcome = command(
+        &mut ws,
+        "m1-proceed",
+        CommandKind::AgentControl(AgentCommand::SendPrompt {
+            run: engineer,
+            text: "work committed — proceed".into(),
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+
+    // work → NeedsReview → reviewer spawn → the observed verdict (round-bound) → YOLO ff-merge
     // → Done — the cross-system "done" definition lands on the wire.
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
@@ -1024,6 +1029,188 @@ async fn m1_headless_golden_path() {
         goal_tip.stdout, main_tip.stdout,
         "work merged into the goal branch"
     );
+
+    server.shutdown().await;
+}
+
+/// **Posture has one home and replay is safe by construction**: a project whose `.orc/config` sets
+/// YOLO is created (the loader emits `ProjectConfigResolved` after `ProjectCreated` in the total
+/// order; the `autonomy` column is its projection), the daemon restarts over the same store, and
+/// the posture survives — re-resolved at boot, with no `CreateProject` carrier to fight it.
+#[tokio::test]
+async fn posture_is_resolved_from_config_and_survives_a_daemon_restart() {
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot(&fx, dir.path()).await;
+    let mut ws = connect(&server).await;
+
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    let (project, _goal, _bead) =
+        create_hierarchy(&mut ws, YOLO_FAKE_CONFIG, repo.path(), &worktrees).await;
+
+    // The served view reflects the RESOLVED posture (the column is a projection of config).
+    send(
+        &mut ws,
+        ClientMessage::Query(Query {
+            id: "q-projects".into(),
+            kind: QueryKind::Projects,
+        }),
+    )
+    .await;
+    loop {
+        match recv(&mut ws, DEADLINE).await.expect("projects result") {
+            ServerMessage::QueryResult(r) if r.id == "q-projects" => match r.kind {
+                QueryResultKind::Projects { projects } => {
+                    let view = projects.into_iter().find(|p| p.id == project).unwrap();
+                    assert_eq!(
+                        view.autonomy,
+                        AutonomyPosture::Yolo,
+                        "the column projects the config"
+                    );
+                    break;
+                }
+                other => panic!("expected projects, got {other:?}"),
+            },
+            _ => continue,
+        }
+    }
+
+    // Restart the daemon over the SAME store + tmux server: boot re-resolves every project's
+    // config (the second standing seed point) — the resolution replays after creation in the total
+    // order, never against it.
+    server.shutdown().await;
+    let server = boot(&fx, dir.path()).await;
+    let mut ws = connect(&server).await;
+    // The boot's re-resolution is on the durable log too.
+    send(
+        &mut ws,
+        ClientMessage::Query(Query {
+            id: "q-projects-2".into(),
+            kind: QueryKind::Projects,
+        }),
+    )
+    .await;
+    loop {
+        match recv(&mut ws, DEADLINE).await.expect("projects result") {
+            ServerMessage::QueryResult(r) if r.id == "q-projects-2" => match r.kind {
+                QueryResultKind::Projects { projects } => {
+                    let view = projects.into_iter().find(|p| p.id == project).unwrap();
+                    assert_eq!(
+                        view.autonomy,
+                        AutonomyPosture::Yolo,
+                        "the posture survives the restart (re-resolved at boot; replay-safe)"
+                    );
+                    break;
+                }
+                other => panic!("expected projects, got {other:?}"),
+            },
+            _ => continue,
+        }
+    }
+
+    server.shutdown().await;
+}
+
+/// **Two projects with different caps are each honored, live, from real config files**: project A
+/// (`max_workers = 1`) dispatches one engineer + throttles; project B (`max_workers = 2`) — booted
+/// from its own `.orc/config` — dispatches both of its beads. The cap is read from each project's
+/// resolved slice; no fleet singleton exists to fight over.
+#[tokio::test]
+async fn two_projects_with_different_caps_are_each_honored_live() {
+    let script = set_script("caps", WORKER_SCRIPT).await;
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot(&fx, dir.path()).await;
+    drop(script);
+    let mut ws = connect(&server).await;
+
+    let cap_config = |cap: u32| {
+        format!("posture = \"yolo\"\n[defaults]\nagent_cmd = \"fake\"\nmax_workers = {cap}\n")
+    };
+    let repo_a = GitFixture::new().unwrap();
+    let repo_b = GitFixture::new().unwrap();
+    let (project_a, goal_a, _bead) = create_hierarchy(
+        &mut ws,
+        &cap_config(1),
+        repo_a.path(),
+        &dir.path().join("wt-a"),
+    )
+    .await;
+    let (project_b, goal_b, _bead) = create_hierarchy(
+        &mut ws,
+        &cap_config(2),
+        repo_b.path(),
+        &dir.path().join("wt-b"),
+    )
+    .await;
+    // A second bead in each project (2 ready beads vs caps of 1 and 2).
+    for (n, project, goal) in [("a2", &project_a, &goal_a), ("b2", &project_b, &goal_b)] {
+        let outcome = command(
+            &mut ws,
+            &format!("bead-{n}"),
+            CommandKind::Entity(EntityCommand::CreateBead {
+                project: project.clone(),
+                goal: goal.clone(),
+                title: format!("bead {n}"),
+                description: "more work".into(),
+                acceptance_criteria: "done".into(),
+            }),
+        )
+        .await;
+        assert_eq!(outcome, CommandOutcome::Applied);
+        await_delta(&mut ws, |e| match e {
+            EventKind::BeadCreated { bead, .. } => Some(bead.clone()),
+            _ => None,
+        })
+        .await;
+    }
+    // Dispatch project A (cap 1): exactly ONE engineer assignment + a CAPACITY throttle.
+    let outcome = command(
+        &mut ws,
+        "dispatch-a",
+        CommandKind::Entity(EntityCommand::SetGoalPhase {
+            project: project_a.clone(),
+            goal: goal_a.clone(),
+            phase: LifecyclePhase::Dispatch,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+    await_delta(&mut ws, |e| match e {
+        EventKind::BeadAssigned { run: Some(_), .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    await_delta(&mut ws, |e| match e {
+        EventKind::ConditionEmitted {
+            kind: ConditionKind::Capacity,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Dispatch project B (cap 2): BOTH beads assigned — A's running engineer never counted
+    // against B's cap (per-project, not fleet-wide).
+    let outcome = command(
+        &mut ws,
+        "dispatch-b",
+        CommandKind::Entity(EntityCommand::SetGoalPhase {
+            project: project_b.clone(),
+            goal: goal_b.clone(),
+            phase: LifecyclePhase::Dispatch,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+    for _ in 0..2 {
+        await_delta(&mut ws, |e| match e {
+            EventKind::BeadAssigned { run: Some(_), .. } => Some(()),
+            _ => None,
+        })
+        .await;
+    }
 
     server.shutdown().await;
 }

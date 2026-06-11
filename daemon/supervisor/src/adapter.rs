@@ -41,6 +41,14 @@ pub struct AdapterLaunch<'a> {
     /// additionally receives `--role <label>` so its script can be selected per role
     /// (`ORC_FAKE_SCRIPT_<ROLE>` — an engineer and the reviewer it triggers behave differently).
     pub role: AgentRole,
+    /// Auto-approve permissioned actions: the adapter maps this to its harness's recorded
+    /// auto-accept flags (`claude --dangerously-skip-permissions`, …), overridden by `yolo_flags`.
+    pub yolo: bool,
+    /// Custom auto-accept flags overriding the per-harness yolo default (the v1 `yolo_flags` knob).
+    pub yolo_flags: &'a [String],
+    /// Extra harness CLI flags from the resolved launch config. The adapter enforces the
+    /// interactive invariant structurally: a headless flag here is never emitted.
+    pub agent_flags: &'a [String],
 }
 
 /// An interactive spawn command — a program plus argv guaranteed free of any headless flag.
@@ -128,6 +136,9 @@ pub struct Adapter {
     transcript_flag: Option<&'static str>,
     observation_source: ObservationSource,
     cost_source: CostSource,
+    /// The harness's recorded auto-accept flags (the yolo mapping; v1 adapter defaults). Empty
+    /// where the harness has none at the CLI boundary (opencode is file-based; `fake` is scripted).
+    yolo_flags: &'static [&'static str],
     cassette: Option<Cassette>,
     supported: bool,
 }
@@ -145,6 +156,7 @@ impl Adapter {
             transcript_flag: None,
             observation_source: ObservationSource::Structured,
             cost_source: CostSource::Transcript,
+            yolo_flags: &["--dangerously-skip-permissions"],
             cassette: builtin(Harness::Claude),
             supported: builtin(Harness::Claude).is_some(),
         }
@@ -162,6 +174,7 @@ impl Adapter {
             transcript_flag: None,
             observation_source: ObservationSource::Capture,
             cost_source: CostSource::Unavailable,
+            yolo_flags: &["--yolo"],
             cassette: builtin(Harness::Gemini),
             supported: builtin(Harness::Gemini).is_some(),
         }
@@ -179,6 +192,7 @@ impl Adapter {
             transcript_flag: None,
             observation_source: ObservationSource::Capture,
             cost_source: CostSource::Unavailable,
+            yolo_flags: &["--dangerously-bypass-approvals-and-sandbox"],
             cassette: builtin(Harness::Codex),
             supported: builtin(Harness::Codex).is_some(),
         }
@@ -196,6 +210,7 @@ impl Adapter {
             transcript_flag: None,
             observation_source: ObservationSource::Capture,
             cost_source: CostSource::Unavailable,
+            yolo_flags: &[],
             cassette: builtin(Harness::OpenCode),
             supported: builtin(Harness::OpenCode).is_some(),
         }
@@ -215,6 +230,7 @@ impl Adapter {
             transcript_flag: Some("--transcript"),
             observation_source: ObservationSource::Structured,
             cost_source: CostSource::Transcript,
+            yolo_flags: &[],
             cassette: builtin(Harness::Fake),
             supported: builtin(Harness::Fake).is_some(),
         }
@@ -256,6 +272,24 @@ impl HarnessAdapter for Adapter {
             args.push(flag.to_string());
             args.push(path.display().to_string());
         }
+        // The yolo mapping: the harness's recorded auto-accept flags, overridden by custom
+        // `yolo_flags` from the resolved launch config.
+        if launch.yolo {
+            if launch.yolo_flags.is_empty() {
+                args.extend(self.yolo_flags.iter().map(|f| f.to_string()));
+            } else {
+                args.extend(launch.yolo_flags.iter().cloned());
+            }
+        }
+        // Extra flags from the resolved launch config — the interactive invariant is enforced
+        // structurally: a headless flag is never emitted (dropped here, not trusted to config).
+        args.extend(
+            launch
+                .agent_flags
+                .iter()
+                .filter(|f| !HEADLESS_FLAGS.contains(&f.as_str()))
+                .cloned(),
+        );
         SpawnCommand {
             program: self.program.clone(),
             args,
@@ -384,6 +418,9 @@ mod tests {
             transcript: None,
             label: "build",
             role: AgentRole::Engineer,
+            yolo: false,
+            yolo_flags: &[],
+            agent_flags: &[],
         }
     }
 
@@ -398,6 +435,45 @@ mod tests {
             .args
             .iter()
             .any(|a| a == "11111111-1111-1111-1111-111111111111"));
+    }
+
+    #[test]
+    fn yolo_maps_to_the_recorded_per_harness_flags_and_agent_flags_stay_interactive() {
+        let yolo_launch = AdapterLaunch {
+            yolo: true,
+            ..launch()
+        };
+        let cmd = Adapter::claude().spawn_command(&yolo_launch);
+        assert!(cmd
+            .args
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions"));
+        assert!(cmd.is_interactive());
+
+        // A custom yolo_flags override replaces the per-harness default.
+        let custom = vec!["--force-yes".to_string()];
+        let custom_launch = AdapterLaunch {
+            yolo: true,
+            yolo_flags: &custom,
+            ..launch()
+        };
+        let cmd = Adapter::claude().spawn_command(&custom_launch);
+        assert!(cmd.args.iter().any(|a| a == "--force-yes"));
+        assert!(!cmd
+            .args
+            .iter()
+            .any(|a| a == "--dangerously-skip-permissions"));
+
+        // agent_flags pass through, but a headless flag is structurally dropped (the interactive
+        // invariant is enforced, never trusted to config).
+        let flags = vec!["--verbose".to_string(), "-p".to_string()];
+        let flagged = AdapterLaunch {
+            agent_flags: &flags,
+            ..launch()
+        };
+        let cmd = Adapter::claude().spawn_command(&flagged);
+        assert!(cmd.args.iter().any(|a| a == "--verbose"));
+        assert!(cmd.is_interactive(), "the headless flag was dropped");
     }
 
     #[test]
@@ -497,6 +573,7 @@ mod tests {
             transcript_flag: None,
             observation_source: ObservationSource::Capture,
             cost_source: CostSource::Unavailable,
+            yolo_flags: &[],
             cassette: None,
             supported: false,
         };

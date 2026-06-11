@@ -64,13 +64,14 @@ pub struct LaunchRequest {
     pub knobs: LaunchKnobs,
 }
 
-/// The launch knobs the carrier accepts — **the seam config-resolution seeds**; nothing fills them
-/// on the live path yet (`Default` everywhere). Defined here so the launch carrier is stable when
-/// the loader lands.
+/// The launch knobs the carrier accepts — seeded per launch from the project's resolved
+/// `LaunchConfig` slice (the config loader's output).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchKnobs {
     /// Auto-approve permissioned actions (the yolo flag family) — mapped per harness by the adapter.
     pub yolo: bool,
+    /// Custom auto-accept flags overriding the adapter's per-harness yolo default (v1 `yolo_flags`).
+    pub yolo_flags: Vec<String>,
     /// Extra harness CLI flags (the adapter validates them against the interactive invariant).
     pub agent_flags: Vec<String>,
     /// A named launch template.
@@ -109,9 +110,9 @@ pub trait AgentHost: Send + Sync + 'static {
     fn send_prompt(&self, pane_id: &str, text: &str) -> Result<()>;
     /// Answer a running agent's permission/question prompt with a typed answer.
     fn answer_prompt(&self, pane_id: &str, answer: &PromptAnswer) -> Result<()>;
-    /// Auto-respawn a stalled agent **in its existing worktree** (an engine effect): returns the new
-    /// pane id.
-    fn respawn(&self, pane_id: &str) -> Result<String>;
+    /// Auto-respawn a stalled agent **in its existing worktree** (an engine effect), keeping its
+    /// project's resolved launch knobs: returns the new pane id.
+    fn respawn(&self, pane_id: &str, knobs: &LaunchKnobs) -> Result<String>;
     /// Reap a running agent (the terminal effect of a user `Halt`): tear its pane down.
     fn reap(&self, pane_id: &str) -> Result<()>;
     /// Every agent pane currently in the fleet, rebuilt from durable pane metadata — the boot reconcile.
@@ -123,10 +124,10 @@ pub struct ServeConfig {
     pub token: String,
     pub db: Db,
     pub version: String,
-    /// The orchestration-config template newly-created projects seed from (their `ProjectCreated`
-    /// posture layered on top). The composition root supplies its resolved defaults; the
-    /// config-resolution change replaces this with the per-project `.orc/config` load.
-    pub orch_base: orc_engine::OrchestrationConfig,
+    /// The **root/global config tier** directory (its `config` file is the outermost tier of the
+    /// three-tier resolution: `{project}/.orc/config` > `{project}/.orc/config.local` > here).
+    /// `None` = no root tier (the documented defaults apply where the project tiers are silent).
+    pub config_root: Option<PathBuf>,
 }
 
 struct Inner {
@@ -139,6 +140,11 @@ struct Inner {
     /// Ephemeral per-run output sequence (terminal bytes are never persisted; output resume is the
     /// Phase-1 `pipe-pane` log, not the durable activity log).
     output_seq: HashMap<RunId, u32>,
+    /// The root/global config tier directory (the outermost tier of every project's resolution).
+    config_root: Option<PathBuf>,
+    /// Each project's resolved **launch slice** (seeded with the rest of its config; read at every
+    /// launch to fill the carrier's `LaunchKnobs`).
+    launch_configs: HashMap<ProjectId, crate::config::LaunchConfig>,
 }
 
 struct AppState<H: AgentHost> {
@@ -189,7 +195,7 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
     }
     let engine = EngineState::new(
         FleetState::reconciled(runs),
-        orc_engine::OrchestrationState::with_base(config.orch_base),
+        orc_engine::OrchestrationState::default(),
     );
 
     let state = Arc::new(AppState {
@@ -202,10 +208,13 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
             panes,
             hub: Hub::new(),
             output_seq: HashMap::new(),
+            config_root: config.config_root,
+            launch_configs: HashMap::new(),
         }),
     });
 
     reconcile_merges_at_boot(&state).await;
+    seed_project_configs_at_boot(&state).await;
     resume_after_boot(&state, &reconciled).await;
 
     let app = Router::new()
@@ -241,6 +250,74 @@ async fn reconcile_merges_at_boot<H: AgentHost>(state: &Arc<AppState<H>>) {
         if let Ok(Some(loc)) = inner.db.project_git(&project.id) {
             let git = orc_store::GitTopology::open(&loc.repo_path);
             let _ = orc_store::reconcile_merges(&mut inner.db, &git);
+        }
+    }
+}
+
+/// Seed every real project's resolved config at **daemon boot** (the second of the two standing
+/// seed points; the first is project creation). Replay-safe by construction: each boot's
+/// `ProjectConfigResolved` follows the project's creation in the total order.
+async fn seed_project_configs_at_boot<H: AgentHost>(state: &Arc<AppState<H>>) {
+    let mut inner = state.inner.lock().await;
+    let projects = inner.db.projects().unwrap_or_default();
+    for project in projects {
+        resolve_project_config(&mut inner, &project.id);
+    }
+}
+
+/// **The one config-resolution entry point** — every (re)load routes through here: project
+/// creation, daemon boot, and a future Settings surface's explicit re-resolve (no hot-watch).
+/// Resolves `{repo}/.orc/config` > `{repo}/.orc/config.local` > `{config_root}/config`, seeds the
+/// fold (`configure` — config as data, no file I/O in the fold) and the launch slice, and emits
+/// **`ProjectConfigResolved`** through the transactional seam — the `autonomy` column is updated in
+/// the same transaction (an honest projection of resolved config; the log records every
+/// resolution). A resolution failure is **loud** (named field + tier) and surfaced as an
+/// ESCALATION on the project — the previous (or default) config stays in effect; nothing is
+/// silently guessed.
+fn resolve_project_config(inner: &mut Inner, project: &ProjectId) {
+    // The system project is never orchestrated and has no repo (the typed class exemption).
+    let Ok(Some(loc)) = inner.db.project_git(project) else {
+        return;
+    };
+    let orc_dir = loc.repo_path.join(".orc");
+    match crate::config::resolve(&orc_dir, inner.config_root.as_deref()) {
+        Ok(resolved) => {
+            let posture = resolved.orchestration.posture;
+            inner
+                .engine
+                .orch
+                .configure(project.clone(), resolved.orchestration);
+            inner
+                .launch_configs
+                .insert(project.clone(), resolved.launch);
+            // `resolved.budget` is the cost context's slice (3c wires its consumer); the roster is
+            // the board's (3b). Both ride this same resolution — one loader, not three.
+            let event = EventKind::ProjectConfigResolved {
+                project: project.clone(),
+                posture,
+            };
+            publish_domain(inner, project, event.clone());
+            // Mirror the resolution into the fold's read model over the same ordered stream.
+            let (next, _) = fold(
+                &inner.engine,
+                EngineEvent::Activity {
+                    project: project.clone(),
+                    event,
+                    now_ms: 0,
+                },
+            );
+            inner.engine = next;
+        }
+        Err(e) => {
+            tracing::error!(project = %project, error = %e, "config resolution failed");
+            if let Ok(deltas) = inner.db.emit_condition(
+                project,
+                ConditionKind::Escalation,
+                &EntityRef::Project(project.clone()),
+                Some(&format!("config resolution failed: {e}")),
+            ) {
+                broadcast(inner, deltas);
+            }
         }
     }
 }
@@ -286,18 +363,21 @@ async fn handle_socket<H: AgentHost>(socket: WebSocket, state: Arc<AppState<H>>)
         inner.hub.connect(256).1
     };
     let (mut sink, mut stream) = socket.split();
-    // Per-topic replay watermark (Fleet and AgentStream are independent sequence spaces).
-    let mut delivered: HashMap<Topic, Seq> = HashMap::new();
+    // The per-connection replay watermark, keyed by **(topic, project)** — every (project, topic)
+    // pair is its own sequence space in the durable log, so two projects' interleaved fleet deltas
+    // never suppress each other.
+    let mut delivered: HashMap<(Topic, ProjectId), Seq> = HashMap::new();
 
     loop {
         tokio::select! {
             maybe_delta = rx.recv() => {
                 match maybe_delta {
-                    Some(delta) => {
-                        let seen = delivered.get(&delta.topic).copied().unwrap_or(Seq::ZERO);
-                        if delta.seq > seen {
-                            delivered.insert(delta.topic.clone(), delta.seq);
-                            if send(&mut sink, ServerMessage::Delta(delta)).await.is_err() {
+                    Some(scoped) => {
+                        let key = (scoped.delta.topic.clone(), scoped.project.clone());
+                        let seen = delivered.get(&key).copied().unwrap_or(Seq::ZERO);
+                        if scoped.delta.seq > seen {
+                            delivered.insert(key, scoped.delta.seq);
+                            if send(&mut sink, ServerMessage::Delta(scoped.delta)).await.is_err() {
                                 break;
                             }
                         }
@@ -332,7 +412,7 @@ async fn handle_text<H: AgentHost>(
     state: &Arc<AppState<H>>,
     sink: &mut Sink,
     text: &str,
-    delivered: &mut HashMap<Topic, Seq>,
+    delivered: &mut HashMap<(Topic, ProjectId), Seq>,
 ) -> Result<(), axum::Error> {
     match serde_json::from_str::<ClientMessage>(text) {
         Ok(ClientMessage::Command(cmd)) => {
@@ -394,7 +474,7 @@ async fn subscribe<H: AgentHost>(
     state: &Arc<AppState<H>>,
     sink: &mut Sink,
     sub: Subscribe,
-    delivered: &mut HashMap<Topic, Seq>,
+    delivered: &mut HashMap<(Topic, ProjectId), Seq>,
 ) -> Result<(), axum::Error> {
     let from = sub.from.unwrap_or(Seq::ZERO).value() as i64;
     let (head, replay) = {
@@ -432,11 +512,15 @@ async fn subscribe<H: AgentHost>(
         }),
     )
     .await?;
+    // The durable replay serves the system project's log (per-project resume is a Phase 4–5 wire
+    // surface); its watermark is scoped accordingly.
     for delta in replay {
-        delivered.insert(delta.topic.clone(), delta.seq);
+        delivered.insert((delta.topic.clone(), system_project()), delta.seq);
         send(sink, ServerMessage::Delta(delta)).await?;
     }
-    let entry = delivered.entry(sub.topic).or_insert(Seq::ZERO);
+    let entry = delivered
+        .entry((sub.topic, system_project()))
+        .or_insert(Seq::ZERO);
     if Seq(head) > *entry {
         *entry = Seq(head);
     }
@@ -563,13 +647,17 @@ fn unknown_run(run: &RunId) -> CommandOutcome {
     }
 }
 
-/// Broadcast a batch of committed deltas to subscribers (only after the store transaction committed).
+/// Broadcast a batch of committed deltas to subscribers (only after the store transaction
+/// committed), each scoped by the project whose sequence space its seq belongs to.
 fn broadcast(inner: &mut Inner, deltas: Vec<AppendedEvent>) {
     for d in deltas {
-        inner.hub.broadcast(Delta {
-            topic: d.topic,
-            seq: Seq(d.seq as u32),
-            event: d.event,
+        inner.hub.broadcast(crate::hub::ScopedDelta {
+            project: d.project,
+            delta: Delta {
+                topic: d.topic,
+                seq: Seq(d.seq as u32),
+                event: d.event,
+            },
         });
     }
 }
@@ -583,16 +671,24 @@ fn publish_domain(inner: &mut Inner, project: &ProjectId, event: EventKind) {
 }
 
 /// Broadcast a chunk of agent terminal output on its ephemeral per-run stream (never persisted).
+/// The per-run topic is its own sequence space; the run's project scopes it.
 fn publish_output(inner: &mut Inner, run: &RunId, chunk: String) {
     let seq = inner.output_seq.entry(run.clone()).or_insert(0);
     *seq += 1;
     let seq = Seq(*seq);
-    inner.hub.broadcast(Delta {
-        topic: Topic::AgentStream { run: run.clone() },
-        seq,
-        event: EventKind::AgentOutput {
-            run: run.clone(),
-            chunk,
+    let project = inner
+        .db
+        .run_project(run)
+        .unwrap_or_else(|_| system_project());
+    inner.hub.broadcast(crate::hub::ScopedDelta {
+        project,
+        delta: Delta {
+            topic: Topic::AgentStream { run: run.clone() },
+            seq,
+            event: EventKind::AgentOutput {
+                run: run.clone(),
+                chunk,
+            },
         },
     });
 }
@@ -627,7 +723,8 @@ fn apply_engine_at<H: AgentHost>(
             EngineCommand::Publish(event) => publish_domain(inner, project, event),
             EngineCommand::Respawn { run } => {
                 if let Some(pane) = inner.panes.get(&run).cloned() {
-                    if let Ok(new_pane) = state.host.respawn(&pane) {
+                    let knobs = launch_knobs_for_run(inner, &run);
+                    if let Ok(new_pane) = state.host.respawn(&pane, &knobs) {
                         inner.panes.insert(run, new_pane);
                     }
                 }
@@ -637,22 +734,6 @@ fn apply_engine_at<H: AgentHost>(
                     let _ = state.host.reap(&pane);
                 }
                 inner.panes.remove(&run);
-            }
-            EngineCommand::Capacity { run } => {
-                // The mechanical Capacity mapping: surface a Capacity condition on the run's entity.
-                let on = inner
-                    .db
-                    .run_entity(&run)
-                    .ok()
-                    .flatten()
-                    .unwrap_or_else(|| EntityRef::Project(project.clone()));
-                if let Ok(deltas) =
-                    inner
-                        .db
-                        .emit_condition(project, ConditionKind::Capacity, &on, None)
-                {
-                    broadcast(inner, deltas);
-                }
             }
             // ── Phase 3a: orchestration effects ───────────────────────────────────────────────────
             EngineCommand::Domain(kind) => apply_domain(state, inner, project, kind, now_ms),
@@ -746,6 +827,30 @@ fn apply_domain<H: AgentHost>(
     }
 }
 
+/// The launch knobs from a project's resolved `LaunchConfig` slice (defaults if unseeded).
+fn launch_knobs_for_project(inner: &Inner, project: &ProjectId) -> LaunchKnobs {
+    inner
+        .launch_configs
+        .get(project)
+        .map(|l| LaunchKnobs {
+            yolo: l.yolo,
+            yolo_flags: l.yolo_flags.clone(),
+            agent_flags: l.agent_flags.clone(),
+            template: l.template.clone(),
+        })
+        .unwrap_or_default()
+}
+
+/// The launch knobs for a run (via its bound project) — what a respawn preserves.
+fn launch_knobs_for_run(inner: &Inner, run: &RunId) -> LaunchKnobs {
+    inner
+        .db
+        .run_project(run)
+        .ok()
+        .map(|p| launch_knobs_for_project(inner, &p))
+        .unwrap_or_default()
+}
+
 /// A fresh idempotency key for a live-path (fold-emitted) command — each applies exactly once.
 fn fresh_key() -> IdempotencyKey {
     IdempotencyKey::new(format!("orc-{}", ulid::Ulid::new()))
@@ -793,6 +898,14 @@ fn launch_run<H: AgentHost>(
             .map(|p| PathBuf::from(p.worktree)),
         EntityRef::Workspace(_) | EntityRef::Project(_) | EntityRef::Goal(_) => None,
     };
+    // The launch knobs are the project's resolved `LaunchConfig` slice (seeded by the loader).
+    let knobs = inner
+        .db
+        .entity_project(inhabits)
+        .ok()
+        .flatten()
+        .map(|p| launch_knobs_for_project(inner, &p))
+        .unwrap_or_default();
     let req = LaunchRequest {
         run_id: run_id.as_str().to_owned(),
         harness,
@@ -801,15 +914,15 @@ fn launch_run<H: AgentHost>(
         persona: persona.clone(),
         cwd,
         project_root,
-        knobs: LaunchKnobs::default(),
+        knobs,
     };
     let pane = match state.host.launch(&req) {
         Ok(pane) => pane,
         Err(e) => return rejected(e),
     };
     inner.panes.insert(run_id.clone(), pane);
-    // Fold to track fleet health + detect an over-cap dispatch.
-    let (next, cmds) = fold(
+    // Fold to track fleet health (the worker cap is enforced per project at dispatch, in `ready`).
+    let (next, _) = fold(
         &inner.engine,
         EngineEvent::AgentSpawned {
             run: run_id.clone(),
@@ -818,14 +931,8 @@ fn launch_run<H: AgentHost>(
         },
     );
     inner.engine = next;
-    let over_cap = cmds
-        .iter()
-        .any(|c| matches!(c, EngineCommand::Capacity { .. }));
-    // Persist binding + AgentSpawned (+ Capacity) atomically at spawn; broadcast after.
-    let outcome = match inner
-        .db
-        .apply_spawn(key, &run_id, inhabits, role, harness, over_cap)
-    {
+    // Persist binding + AgentSpawned atomically at spawn; broadcast after.
+    let outcome = match inner.db.apply_spawn(key, &run_id, inhabits, role, harness) {
         Ok(applied) => {
             broadcast(inner, applied.deltas);
             applied.outcome
@@ -984,6 +1091,27 @@ fn apply_entity<H: AgentHost>(
     let events: Vec<EventKind> = applied.deltas.iter().map(|d| d.event.clone()).collect();
     broadcast(inner, applied.deltas);
     for event in events {
+        // A just-created project gets its config resolved immediately (the first seed point; the
+        // other is daemon boot) — the resolution's `ProjectConfigResolved` follows `ProjectCreated`
+        // in the total order, so replay is safe by construction.
+        if let EventKind::ProjectCreated { project, .. } = &event {
+            let project = project.clone();
+            // Feed the creation into the fold FIRST so the project exists in its read model…
+            apply_engine_at(
+                state,
+                inner,
+                &project,
+                EngineEvent::Activity {
+                    project: project.clone(),
+                    event: event.clone(),
+                    now_ms,
+                },
+                now_ms,
+            );
+            // …then resolve + seed its config.
+            resolve_project_config(inner, &project);
+            continue;
+        }
         // The activity's project scope: the command names it (all but CreateProject), a creation
         // event carries its minted id, else the caller's scope (the emitting run's project).
         let project = cmd
@@ -1011,6 +1139,7 @@ fn apply_entity<H: AgentHost>(
 fn event_project(event: &EventKind) -> Option<ProjectId> {
     match event {
         EventKind::ProjectCreated { project, .. }
+        | EventKind::ProjectConfigResolved { project, .. }
         | EventKind::GoalCreated { project, .. }
         | EventKind::BeadCreated { project, .. } => Some(project.clone()),
         EventKind::DaemonReady { .. }

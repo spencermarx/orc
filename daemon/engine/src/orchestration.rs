@@ -91,25 +91,13 @@ pub struct OrchestrationState {
     projects: BTreeMap<ProjectId, ProjectOrch>,
     goals: BTreeMap<GoalId, GoalOrch>,
     beads: BTreeMap<BeadId, BeadOrch>,
-    /// The default config template a newly-seen project is seeded from (its `ProjectCreated` posture
-    /// layered on top). Supplied by the composition root; the config-resolution change replaces this
-    /// with the per-project `.orc/config` load through [`Self::configure`].
-    base: OrchestrationConfig,
 }
 
 impl OrchestrationState {
-    /// An orchestration state whose newly-created projects seed from `base` (e.g. the composition
-    /// root's resolved defaults, or a test's fake-harness config).
-    pub fn with_base(base: OrchestrationConfig) -> Self {
-        Self {
-            base,
-            ..Self::default()
-        }
-    }
-
-    /// Seed/replace a project's resolved config (loaded by the shell from `{project}/.orc/config` >
-    /// local > global). NL hooks are opaque here — the fold only routes them. Done outside the fold
-    /// because the deployed `ProjectCreated` wire event carries only the posture, not the NL config.
+    /// Seed/replace a project's resolved config — the loader's `OrchestrationConfig` slice, resolved
+    /// by the shell from `{project}/.orc/config` > `{project}/.orc/config.local` > the root/global
+    /// defaults (at project creation, at boot, and on an explicit re-resolve). NL hooks are opaque
+    /// here — the fold only routes them; config enters the fold as **data**, never file I/O.
     pub fn configure(&mut self, project: ProjectId, config: OrchestrationConfig) {
         match self.projects.get_mut(&project) {
             Some(p) => p.config = config,
@@ -125,12 +113,12 @@ impl OrchestrationState {
         }
     }
 
-    /// The resolved config for a project (the base template if unseeded).
+    /// The resolved config for a project (the documented v1 defaults until the loader seeds it).
     fn config(&self, project: &ProjectId) -> OrchestrationConfig {
         self.projects
             .get(project)
             .map(|p| p.config.clone())
-            .unwrap_or_else(|| self.base.clone())
+            .unwrap_or_default()
     }
 
     /// Whether a condition of `kind` is open on `on` (the read-model dedupe — same as the store's guard).
@@ -307,21 +295,27 @@ pub fn activity(
     _now_ms: u64,
 ) -> Vec<EngineCommand> {
     match event {
-        EventKind::ProjectCreated {
-            project: p,
-            autonomy,
-            ..
-        } => {
-            // Seed the project from the base template with its posture; the richer NL config is
-            // layered via `configure` (the config-resolution seam).
-            let base = orch.base.clone();
+        EventKind::ProjectCreated { project: p, .. } => {
+            // A newly-created project starts at the documented defaults; its real resolved config
+            // (incl. posture) arrives via `configure` + the `ProjectConfigResolved` activity the
+            // loader emits right after creation (and again at boot / on re-resolve).
             orch.projects.entry(p).or_insert_with(|| ProjectOrch {
-                config: OrchestrationConfig {
-                    posture: autonomy,
-                    ..base
-                },
+                config: OrchestrationConfig::default(),
                 open: Vec::new(),
             });
+            vec![]
+        }
+        EventKind::ProjectConfigResolved {
+            project: p,
+            posture,
+        } => {
+            // The read-model mirror of the loader's resolution (the full config arrives via
+            // `configure`; the activity stream records the posture so replay stays honest).
+            let entry = orch.projects.entry(p).or_insert_with(|| ProjectOrch {
+                config: OrchestrationConfig::default(),
+                open: Vec::new(),
+            });
+            entry.config.posture = posture;
             vec![]
         }
         EventKind::GoalCreated {
@@ -929,24 +923,31 @@ fn goal_reviewed(
 
 // ── Dispatch (ready beads under the cap) + wave ───────────────────────────────────────────────────────
 
-/// Dispatch the deployed `ready` set under the worker cap: launch an engineer per slot (the shell binds
-/// the run + assigns the bead, feeding `BeadAssigned` back to confirm + trigger the brief); beads beyond
-/// the cap surface `CAPACITY` and stay queued.
+/// Dispatch the deployed `ready` set under **this project's** worker cap (read from its resolved
+/// `OrchestrationConfig` via `config_for` — one home, never a fleet singleton, so two projects with
+/// different caps are each honored): launch an engineer per slot (the shell binds the run + assigns
+/// the bead, feeding `BeadAssigned` back to confirm + trigger the brief); beads beyond the cap
+/// surface `CAPACITY` and stay queued.
 pub fn ready(
     orch: &mut OrchestrationState,
-    fleet: &crate::fold::FleetState,
     project: ProjectId,
     beads: Vec<BeadId>,
     _now_ms: u64,
 ) -> Vec<EngineCommand> {
     let config = config_for(orch, &project);
-    let cap = fleet.policy().max_workers as usize;
-    let in_flight = orch
+    let cap = config.max_workers as usize;
+    // The project's active engineers: beads of THIS project that are dispatched/assigned and not
+    // yet done — the per-project count the per-project cap is measured against.
+    let active = orch
         .beads
         .values()
-        .filter(|b| b.dispatched && b.assignee.is_none())
+        .filter(|b| {
+            b.project == project
+                && (b.dispatched || b.assignee.is_some())
+                && b.status != DomainStatusKind::Done
+        })
         .count();
-    let mut slots = cap.saturating_sub(fleet.live_count() + in_flight);
+    let mut slots = cap.saturating_sub(active);
     let mut cmds = vec![];
     let mut over_cap = false;
     for bead in beads {
@@ -1185,8 +1186,9 @@ fn maybe_complete_goal(orch: &mut OrchestrationState, bead: &BeadId) -> Vec<Engi
         return vec![]; // already gating/delivering — don't re-trigger
     }
     let config = config_for(orch, &project);
-    // Goal review gates delivery: configured → Review; else skip straight to Deliver.
-    let next = if config.goal_review.is_set() {
+    // Goal review gates delivery: configured → Review; else (None = the typed skip) straight to
+    // Deliver.
+    let next = if config.goal_review.is_some() {
         LifecyclePhase::Review
     } else {
         LifecyclePhase::Deliver
@@ -1210,7 +1212,7 @@ fn deliver(orch: &mut OrchestrationState, goal: &GoalId) -> Vec<EngineCommand> {
     let delivery_override = g.involve.delivery.clone();
     let config = config_for(orch, &project);
     let on = EntityRef::Goal(goal.clone());
-    let auto = config.delivery.is_set()
+    let auto = config.delivery.is_some()
         && !involve_gate(delivery_override.as_ref(), &config.involve_in_delivery).pauses();
     if auto {
         // Configured + opted out → execute now (route the pipeline to the captain) + complete.
@@ -1243,10 +1245,10 @@ fn execute_delivery(orch: &mut OrchestrationState, goal: &GoalId) -> Vec<EngineC
     let config = config_for(orch, &project);
     let on = EntityRef::Goal(goal.clone());
     let mut cmds = vec![];
-    if config.delivery.is_set() {
+    if let Some(delivery) = &config.delivery {
         if let Some(run) = run {
             // Route the delivery pipeline to the captain to execute directly (never to main).
-            cmds.push(send_prompt(&run, delivery_brief(config.delivery.text())));
+            cmds.push(send_prompt(&run, delivery_brief(delivery.text())));
         }
     }
     if !orch.is_open(&project, ConditionKind::GoalComplete, &on) {
@@ -1279,7 +1281,12 @@ fn involve_gate(choice: Option<&InvolveChoice>, default: &InvolveGate) -> Involv
         Some(InvolveChoice::Always) => InvolveGate::Always,
         Some(InvolveChoice::Never) => InvolveGate::Never,
         Some(InvolveChoice::Conditional { condition }) => {
-            InvolveGate::Conditional(Hook::new(condition.clone()))
+            // A blank carried condition has nothing to evaluate — pause-safe Always (the default
+            // posture of an un-evaluable gate), never an empty Hook (meaningful emptiness is banned).
+            match Hook::new(condition.clone()) {
+                Some(hook) => InvolveGate::Conditional(hook),
+                None => InvolveGate::Always,
+            }
         }
     }
 }
@@ -1313,9 +1320,9 @@ fn project_of(orch: &OrchestrationState, on: &EntityRef) -> ProjectId {
 /// assignment addendum). Routed verbatim — the engine never parses the hook text.
 fn compose_brief(bead: &BeadOrch, goal: &str, config: &OrchestrationConfig) -> String {
     let mut out = String::new();
-    if config.worktree_setup.is_set() {
+    if let Some(setup) = &config.worktree_setup {
         out.push_str("## Worktree setup (do this first)\n");
-        out.push_str(config.worktree_setup.text());
+        out.push_str(setup.text());
         out.push_str("\n\n");
     }
     out.push_str(&format!(
@@ -1332,20 +1339,21 @@ fn compose_brief(bead: &BeadOrch, goal: &str, config: &OrchestrationConfig) -> S
         out.push_str(&bead.acceptance_criteria);
         out.push('\n');
     }
-    if config.assignment_brief.is_set() {
+    if let Some(brief) = &config.assignment_brief {
         out.push_str("\n## Project guidance\n");
-        out.push_str(config.assignment_brief.text());
+        out.push_str(brief.text());
         out.push('\n');
     }
     out
 }
 
-/// The reviewer's brief — the routed `review_instructions` (empty = the built-in reviewer persona).
+/// The reviewer's brief — the routed `review_instructions` (`None` = the built-in reviewer persona).
 fn review_brief(config: &OrchestrationConfig) -> String {
-    if config.dev_review.is_set() {
-        format!("## Review instructions\n{}", config.dev_review.text())
-    } else {
-        "Review the diff for correctness, tests, conventions, edge cases, and scope.".to_owned()
+    match &config.dev_review {
+        Some(instructions) => format!("## Review instructions\n{}", instructions.text()),
+        None => {
+            "Review the diff for correctness, tests, conventions, edge cases, and scope.".to_owned()
+        }
     }
 }
 

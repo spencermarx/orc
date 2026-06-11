@@ -158,7 +158,8 @@ impl TmuxAgentHost {
     }
 
     /// Build an interactive launch for a run via its harness adapter: the resolved **additive**
-    /// persona, a minted session id where the harness supports one, and the worktree as cwd.
+    /// persona, a minted session id where the harness supports one, the worktree as cwd, and the
+    /// resolved launch knobs (yolo mapping + extra flags) from the project's config.
     #[allow(clippy::too_many_arguments)]
     fn interactive_launch(
         &self,
@@ -169,6 +170,7 @@ impl TmuxAgentHost {
         transcript: Option<&Path>,
         cwd: Option<&Path>,
         persona: Option<&str>,
+        knobs: &orc_api::LaunchKnobs,
     ) -> AgentLaunch {
         let session_id = adapter.fidelity().mints_session_id.then(mint_session_id);
         let spec = AdapterLaunch {
@@ -178,6 +180,9 @@ impl TmuxAgentHost {
             transcript,
             label,
             role,
+            yolo: knobs.yolo,
+            yolo_flags: &knobs.yolo_flags,
+            agent_flags: &knobs.agent_flags,
         };
         AgentLaunch::interactive(adapter, run_id, role, &spec)
     }
@@ -216,6 +221,7 @@ impl AgentHost for TmuxAgentHost {
             transcript.as_deref(),
             req.cwd.as_deref(),
             prompt.as_deref(),
+            &req.knobs,
         );
         let pane = launch(&self.tmux, &spec)?;
         self.open_durable_log(&req.run_id, &pane)?;
@@ -337,7 +343,7 @@ impl AgentHost for TmuxAgentHost {
         }
     }
 
-    fn respawn(&self, pane_id: &str) -> Result<String> {
+    fn respawn(&self, pane_id: &str, knobs: &orc_api::LaunchKnobs) -> Result<String> {
         // Preserve identity + worktree: read them from the old pane's cache/cwd, kill it, and relaunch
         // the same run in the same worktree via its adapter.
         let info = self
@@ -370,6 +376,11 @@ impl AgentHost for TmuxAgentHost {
             transcript: transcript.as_deref(),
             label: "respawn",
             role,
+            // The respawned run keeps its project's resolved knobs (a yolo agent that suddenly
+            // prompted for permissions would hang — zero-problematic-state).
+            yolo: knobs.yolo,
+            yolo_flags: &knobs.yolo_flags,
+            agent_flags: &knobs.agent_flags,
         };
         let relaunch = AgentLaunch::interactive(&adapter, RunId::new(run.clone()), role, &spec);
         let pane = launch(&self.tmux, &relaunch)?;
@@ -422,6 +433,9 @@ pub struct DaemonConfig {
     pub db_path: PathBuf,
     /// The default personas directory (`ORC_PERSONAS_DIR`, default `personas/`).
     pub personas_dir: PathBuf,
+    /// The root/global config tier directory (`ORC_CONFIG_DIR`; its `config` file is the outermost
+    /// tier of the three-tier resolution). `None` = no root tier.
+    pub config_root: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -440,6 +454,7 @@ impl DaemonConfig {
             personas_dir: env("ORC_PERSONAS_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "personas".into()),
+            config_root: env("ORC_CONFIG_DIR").map(PathBuf::from),
         }
     }
 }
@@ -463,8 +478,8 @@ pub async fn run(config: DaemonConfig) -> Result<RunningServer> {
             token: config.token,
             db,
             version: env!("CARGO_PKG_VERSION").into(),
-            // The composition root's resolved defaults; replaced per-project by config-resolution.
-            orch_base: orc_engine::OrchestrationConfig::default(),
+            // The root/global tier of every project's three-tier `.orc/config` resolution.
+            config_root: config.config_root,
         },
         host,
         config.port,
@@ -473,7 +488,7 @@ pub async fn run(config: DaemonConfig) -> Result<RunningServer> {
 }
 
 /// Boot from environment variables (`ORC_PORT`, `ORC_TOKEN`, `ORC_TMUX_SOCKET`,
-/// `ORC_FAKE_AGENT_BIN`, `ORC_DB_PATH`).
+/// `ORC_FAKE_AGENT_BIN`, `ORC_DB_PATH`, `ORC_PERSONAS_DIR`, `ORC_CONFIG_DIR`).
 pub async fn run_from_env() -> Result<RunningServer> {
     run(DaemonConfig::from_env()).await
 }
