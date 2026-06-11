@@ -47,10 +47,27 @@ is not yet recorded. Until then, permission answering for opencode **fails safe 
 recorded grammar → no blind keystroke), which is the correct honest behavior. Connecting a provider
 and re-running the recorder upgrades its permission fidelity.
 
+## The domain-signal channel (recorded with a real LLM turn)
+
+The **domain-signal channel** (worker signals + reviewer verdicts — `agent-domain-signals`) rides
+the structured substrate, distinct from liveness. Its marker schema was **frozen from a real Claude
+reviewer recording** (a persona-instructed append of the typed JSON marker to the supervisor-owned
+signals file): the two recorded verdict arms are committed in `claude.json`'s
+`structured.domain_signals`, and `fake-agent` replays the identical shape (asserted by the ungated
+contract test). Unlike the startup signatures, re-verifying this **requires a real LLM turn**, so
+it has its own gate: `ORC_REAL_DOMAIN_SIGNALS=1 cargo test -p orc-harness --test
+real_cli_verification real_claude_reviewer_emits_the_typed_verdict_marker`. A capture-only harness
+yields **no** domain signal (never fabricated from a screen scrape) — its agents stay on the
+liveness fail-safe-to-human path.
+
 ## Re-recording / extending fidelity
 
 1. (As needed) authenticate/configure the CLI (e.g. `opencode auth login`).
 2. Re-run the recorder: `ORC_RECORD_CASSETTES=1 cargo test -p orc-harness --test record_cassettes`
-   — `record_real` drives each real CLI in tmux and (re)writes `harness/cassettes/<h>.json`.
+   — `record_real` drives each real CLI in tmux and (re)writes `harness/cassettes/<h>.json`
+   (preserving the committed `structured` domain-signal profile, which the startup recorder cannot
+   produce).
 3. Verify against reality: `ORC_REAL_AGENT_SMOKE=1 cargo test -p orc-harness --test real_cli_verification`.
-4. The adapter, contract suite, and fidelity matrix pick up the changes automatically.
+4. For the domain-signal markers (a real LLM turn): `ORC_REAL_DOMAIN_SIGNALS=1 cargo test -p
+   orc-harness --test real_cli_verification`.
+5. The adapter, contract suite, and fidelity matrix pick up the changes automatically.
