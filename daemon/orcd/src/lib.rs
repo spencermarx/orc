@@ -223,15 +223,18 @@ impl AgentHost for TmuxAgentHost {
     }
 
     fn send_prompt(&self, pane_id: &str, text: &str) -> Result<()> {
-        // Disciplined delivery: serialize on the pane's single-writer queue, gate on readiness (the
-        // pane is alive and not mid-turn), then named-buffer bracketed paste + separate submit.
+        // Disciplined delivery: serialize on the pane's single-writer queue, gate on **affirmative**
+        // readiness — the pane classifies as settled (turn complete) or awaiting input — then
+        // named-buffer bracketed paste + separate submit. A just-spawned pane that has not yet drawn
+        // its prompt is mid-startup, NOT ready: a paste landing before the CLI's alt-screen init
+        // would be wiped/unread (and `Exited` never matches, so a dead pane fails loudly).
         let adapter = self.adapter_for_pane(pane_id)?;
         let submit = adapter.submit_key();
         let ready = || {
-            !matches!(
+            matches!(
                 self.observe(pane_id).ok().flatten(),
-                Some(AgentObservation::Producing)
-            ) && self.tmux.pane_is_dead(pane_id).map(|d| !d).unwrap_or(false)
+                Some(AgentObservation::TurnComplete) | Some(AgentObservation::AwaitingInput { .. })
+            )
         };
         self.writes
             .deliver(&self.tmux, pane_id, text, submit, ready, WRITE_TIMEOUT)
@@ -381,6 +384,8 @@ pub async fn run(config: DaemonConfig) -> Result<RunningServer> {
             token: config.token,
             db,
             version: env!("CARGO_PKG_VERSION").into(),
+            // The composition root's resolved defaults; replaced per-project by config-resolution.
+            orch_base: orc_engine::OrchestrationConfig::default(),
         },
         host,
         config.port,

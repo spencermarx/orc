@@ -4,8 +4,8 @@
 //! rejected rather than silently folded into a default arm (the cross-wire `never`-default property).
 
 use orc_protocol::domain::{
-    AgentRole, AwaitingKind, CommandKind, EventKind, Harness, IdempotencyKey, PromptAnswer, RunId,
-    RunState,
+    AgentCommand, AgentRole, AwaitingKind, CommandKind, EntityCommand, EventKind, Harness,
+    IdempotencyKey, PromptAnswer, RunId, RunState,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, Query, QueryKind, Seq,
@@ -17,42 +17,66 @@ fn client_messages() -> Vec<ClientMessage> {
         ClientMessage::Command(Command {
             id: "c1".into(),
             idempotency_key: IdempotencyKey::new("k1"),
-            kind: CommandKind::Ping { nonce: "n".into() },
+            kind: CommandKind::AgentControl(AgentCommand::Ping { nonce: "n".into() }),
         }),
         ClientMessage::Command(Command {
             id: "c2".into(),
             idempotency_key: IdempotencyKey::new("k2"),
-            kind: CommandKind::Launch {
+            kind: CommandKind::AgentControl(AgentCommand::Launch {
                 harness: Harness::Claude,
                 role: AgentRole::Engineer,
                 inhabits: orc_protocol::domain::EntityRef::Bead(orc_protocol::domain::BeadId::new(
                     "b1",
                 )),
                 label: "build".into(),
-            },
+            }),
         }),
         ClientMessage::Command(Command {
             id: "c3".into(),
             idempotency_key: IdempotencyKey::new("k3"),
-            kind: CommandKind::SendPrompt {
+            kind: CommandKind::AgentControl(AgentCommand::SendPrompt {
                 run: RunId::new("r1"),
                 text: "go".into(),
-            },
+            }),
         }),
         ClientMessage::Command(Command {
             id: "c4".into(),
             idempotency_key: IdempotencyKey::new("k4"),
-            kind: CommandKind::AnswerPrompt {
+            kind: CommandKind::AgentControl(AgentCommand::AnswerPrompt {
                 run: RunId::new("r1"),
                 answer: PromptAnswer::Choice { index: 1 },
-            },
+            }),
         }),
         ClientMessage::Command(Command {
             id: "c5".into(),
             idempotency_key: IdempotencyKey::new("k5"),
-            kind: CommandKind::Halt {
+            kind: CommandKind::AgentControl(AgentCommand::Halt {
                 run: RunId::new("r1"),
-            },
+            }),
+        }),
+        ClientMessage::Command(Command {
+            id: "c6".into(),
+            idempotency_key: IdempotencyKey::new("k6"),
+            kind: CommandKind::AgentControl(AgentCommand::Approve {
+                on: orc_protocol::domain::EntityRef::Bead(orc_protocol::domain::BeadId::new("b1")),
+            }),
+        }),
+        ClientMessage::Command(Command {
+            id: "c7".into(),
+            idempotency_key: IdempotencyKey::new("k7"),
+            kind: CommandKind::AgentControl(AgentCommand::ProvideAnswer {
+                on: orc_protocol::domain::EntityRef::Bead(orc_protocol::domain::BeadId::new("b1")),
+                text: "use postgres".into(),
+            }),
+        }),
+        ClientMessage::Command(Command {
+            id: "c8".into(),
+            idempotency_key: IdempotencyKey::new("k8"),
+            kind: CommandKind::Entity(EntityCommand::CreateBead {
+                project: orc_protocol::domain::ProjectId::new("p1"),
+                goal: orc_protocol::domain::GoalId::new("g1"),
+                title: "wire it up".into(),
+            }),
         }),
         ClientMessage::Query(Query {
             id: "q1".into(),

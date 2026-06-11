@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::Message;
 
 use orc_api::{serve, AgentHost, ServeConfig};
 use orc_protocol::domain::{
-    AgentRole, CommandKind, EventKind, Harness, IdempotencyKey, LivenessFact, RunId,
+    AgentCommand, AgentRole, CommandKind, EventKind, Harness, IdempotencyKey, LivenessFact, RunId,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, Query, QueryKind, QueryResultKind, ServerMessage,
@@ -118,6 +118,7 @@ async fn restart_resumes_observation_exactly_once_and_can_drive_the_agent() {
             token: token.into(),
             db: Db::open(&db_path).unwrap(),
             version: "t".into(),
+            orch_base: orc_engine::OrchestrationConfig::default(),
         },
         TmuxAgentHost::new(tmux.clone(), bin.clone()),
         0,
@@ -141,14 +142,14 @@ async fn restart_resumes_observation_exactly_once_and_can_drive_the_agent() {
         ClientMessage::Command(Command {
             id: "c1".into(),
             idempotency_key: IdempotencyKey::new("k1"),
-            kind: CommandKind::Launch {
+            kind: CommandKind::AgentControl(AgentCommand::Launch {
                 harness: Harness::Fake,
                 role: AgentRole::Engineer,
                 inhabits: orc_protocol::domain::EntityRef::Project(
                     orc_protocol::domain::ProjectId::new(orc_store::SYSTEM_PROJECT_ID),
                 ),
                 label: "resume".into(),
-            },
+            }),
         }),
     )
     .await;
@@ -173,6 +174,7 @@ async fn restart_resumes_observation_exactly_once_and_can_drive_the_agent() {
             token: token.into(),
             db: Db::open(&db_path).unwrap(),
             version: "t".into(),
+            orch_base: orc_engine::OrchestrationConfig::default(),
         },
         TmuxAgentHost::new(tmux.clone(), bin.clone()),
         0,
@@ -212,9 +214,9 @@ async fn restart_resumes_observation_exactly_once_and_can_drive_the_agent() {
         ClientMessage::Command(Command {
             id: "c2".into(),
             idempotency_key: IdempotencyKey::new("k2"),
-            kind: CommandKind::Halt {
+            kind: CommandKind::AgentControl(AgentCommand::Halt {
                 run: run_id.clone(),
-            },
+            }),
         }),
     )
     .await;

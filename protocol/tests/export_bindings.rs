@@ -10,10 +10,10 @@ use std::path::Path;
 use ts_rs::TS;
 
 use orc_protocol::domain::{
-    Agent, AgentObservation, AutoResolveTrigger, AutonomyPosture, CommandTag, Condition,
-    DomainStatus, DomainStatusKind, Entity, EventTag, FidelityMatrix, LifecycleRail, LivenessFact,
-    NeedsYou, NodeState, Routing, SupervisedWorker, SupervisorDirective, WorkerSignal,
-    WorkerSignalTag,
+    Agent, AgentCommandTag, AgentObservation, AutoResolveTrigger, AutonomyPosture, CommandFamily,
+    Condition, DomainStatus, DomainStatusKind, Entity, EntityCommandTag, EventTag, FidelityMatrix,
+    LifecycleRail, LivenessFact, NeedsYou, NodeState, Routing, SupervisedWorker,
+    SupervisorDirective, WorkerSignal, WorkerSignalTag,
 };
 use orc_protocol::wire::{ClientMessage, QueryResultTag, QueryTag, ServerMessage};
 
@@ -38,7 +38,9 @@ fn export_bindings() {
     NodeState::export_all_to(&dir).unwrap();
     DomainStatus::export_all_to(&dir).unwrap();
     DomainStatusKind::export_all_to(&dir).unwrap();
-    CommandTag::export_all_to(&dir).unwrap();
+    CommandFamily::export_all_to(&dir).unwrap();
+    EntityCommandTag::export_all_to(&dir).unwrap();
+    AgentCommandTag::export_all_to(&dir).unwrap();
     EventTag::export_all_to(&dir).unwrap();
     // Query discriminants gained their first `*Tag` companions in Phase 2 (mirroring Command/Event).
     QueryTag::export_all_to(&dir).unwrap();

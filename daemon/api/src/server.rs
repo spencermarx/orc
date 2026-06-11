@@ -27,8 +27,9 @@ use tokio::task::JoinHandle;
 
 use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp};
 use orc_protocol::domain::{
-    AgentObservation, CommandKind, ConditionKind, EntityRef, EventKind, IdempotencyKey,
-    LivenessFact, ProjectId, PromptAnswer, RunId, RunState, WorkerSignal,
+    AgentCommand, AgentObservation, AgentRole, CommandKind, ConditionKind, EntityCommand,
+    EntityRef, EventKind, Harness, IdempotencyKey, LivenessFact, ProjectId, PromptAnswer, RunId,
+    RunState, WorkerSignal,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
@@ -92,6 +93,10 @@ pub struct ServeConfig {
     pub token: String,
     pub db: Db,
     pub version: String,
+    /// The orchestration-config template newly-created projects seed from (their `ProjectCreated`
+    /// posture layered on top). The composition root supplies its resolved defaults; the
+    /// config-resolution change replaces this with the per-project `.orc/config` load.
+    pub orch_base: orc_engine::OrchestrationConfig,
 }
 
 struct Inner {
@@ -152,7 +157,10 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
             },
         ));
     }
-    let engine = EngineState::new(FleetState::reconciled(runs), Default::default());
+    let engine = EngineState::new(
+        FleetState::reconciled(runs),
+        orc_engine::OrchestrationState::with_base(config.orch_base),
+    );
 
     let state = Arc::new(AppState {
         auth: AuthConfig::new(config.token),
@@ -390,6 +398,9 @@ async fn subscribe<H: AgentHost>(
     Ok(())
 }
 
+/// Handle one wire command. The match is **exhaustive over the command families** (the union is
+/// split by family), so routing an agent-control command to the store seam — the deployed FATAL
+/// silent drop — is no longer expressible.
 async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) -> ServerMessage {
     let mut inner = state.inner.lock().await;
 
@@ -406,135 +417,77 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
         });
     }
 
-    let (outcome, to_stream) = match &cmd.kind {
-        CommandKind::Ping { .. } => {
-            let _ = inner
-                .db
-                .record_idempotency(&cmd.idempotency_key, &CommandOutcome::Applied);
-            (CommandOutcome::Applied, None)
-        }
-        CommandKind::Launch {
-            harness,
-            role,
-            inhabits,
-            label,
-        } => {
-            let run_id = RunId::new(format!("run-{}", ulid::Ulid::new()));
-            let req = LaunchRequest {
-                run_id: run_id.as_str().to_owned(),
-                harness: *harness,
-                role: *role,
-                label: label.clone(),
-            };
-            match state.host.launch(&req) {
-                Ok(pane) => {
-                    inner.panes.insert(run_id.clone(), pane);
-                    // Fold to track fleet health + detect an over-cap dispatch.
-                    let (next, cmds) = fold(
-                        &inner.engine,
-                        EngineEvent::AgentSpawned {
-                            run: run_id.clone(),
-                            role: *role,
-                            harness: *harness,
-                        },
-                    );
-                    inner.engine = next;
-                    let over_cap = cmds
-                        .iter()
-                        .any(|c| matches!(c, EngineCommand::Capacity { .. }));
-                    // Persist binding + AgentSpawned (+ Capacity) atomically at spawn; broadcast after.
-                    match inner.db.apply_spawn(
-                        &cmd.idempotency_key,
-                        &run_id,
-                        inhabits,
-                        *role,
-                        *harness,
-                        over_cap,
-                    ) {
-                        Ok(applied) => {
-                            broadcast(&mut inner, applied.deltas);
-                            (applied.outcome, Some(run_id))
-                        }
-                        Err(e) => (rejected_str(e.to_string()), None),
-                    }
-                }
-                Err(e) => (rejected(e), None),
-            }
-        }
-        CommandKind::SendPrompt { run, text } => match inner.panes.get(run).cloned() {
-            Some(pane) => {
-                let intent = orc_store::WriteIntent {
-                    id: cmd.idempotency_key.as_str().to_owned(),
-                    run: run.as_str().to_owned(),
-                    pane: pane.clone(),
-                    text: text.clone(),
-                };
-                let _ = inner.db.journal_write(&intent);
-                let outcome = match state.host.send_prompt(&pane, text) {
-                    Ok(()) => {
-                        let _ = inner.db.ack_write(&intent.id);
-                        CommandOutcome::Applied
-                    }
-                    Err(e) => rejected(e),
-                };
-                let _ = inner.db.record_idempotency(&cmd.idempotency_key, &outcome);
-                (outcome, None)
-            }
-            None => (unknown_run(run), None),
-        },
-        CommandKind::AnswerPrompt { run, answer } => match inner.panes.get(run).cloned() {
-            Some(pane) => {
-                let outcome = match state.host.answer_prompt(&pane, answer) {
-                    Ok(()) => CommandOutcome::Applied,
-                    Err(e) => rejected(e),
-                };
-                let _ = inner.db.record_idempotency(&cmd.idempotency_key, &outcome);
-                (outcome, None)
-            }
-            None => (unknown_run(run), None),
-        },
-        CommandKind::Halt { run } => {
-            if inner.panes.contains_key(run) {
-                let project = inner.db.run_project(run).unwrap_or(system_project());
-                apply_engine(
-                    &state.host,
-                    &mut inner,
-                    &project,
-                    EngineEvent::HaltRequested { run: run.clone() },
-                );
+    let outcome = match &cmd.kind {
+        // ── The agent-control family: supervisor effects + the fold's human inputs. ──────────────
+        CommandKind::AgentControl(agent) => match agent {
+            AgentCommand::Ping { .. } => {
                 let _ = inner
                     .db
                     .record_idempotency(&cmd.idempotency_key, &CommandOutcome::Applied);
-                (CommandOutcome::Applied, None)
-            } else {
-                (unknown_run(run), None)
+                CommandOutcome::Applied
             }
-        }
-        // Entity-lifecycle commands: the single-transaction seam (idempotency + write-model + activity
-        // append + live projection committed together).
-        CommandKind::CreateProject { .. }
-        | CommandKind::CreateGoal { .. }
-        | CommandKind::CreateBead { .. }
-        | CommandKind::SetGoalPhase { .. }
-        | CommandKind::AddBeadDependency { .. }
-        | CommandKind::AssignBead { .. }
-        | CommandKind::SetBeadStatus { .. }
-        | CommandKind::EmitCondition { .. }
-        | CommandKind::ResolveCondition { .. } => {
-            match inner.db.apply_command(&cmd.idempotency_key, &cmd.kind) {
-                Ok(applied) => {
-                    broadcast(&mut inner, applied.deltas);
-                    (applied.outcome, None)
+            AgentCommand::Launch {
+                harness,
+                role,
+                inhabits,
+                label,
+            } => launch_run(
+                state,
+                &mut inner,
+                &cmd.idempotency_key,
+                *harness,
+                *role,
+                inhabits,
+                label,
+                0,
+            ),
+            AgentCommand::SendPrompt { run, text } => {
+                let outcome =
+                    deliver_prompt(state, &mut inner, cmd.idempotency_key.as_str(), run, text);
+                let _ = inner.db.record_idempotency(&cmd.idempotency_key, &outcome);
+                outcome
+            }
+            AgentCommand::AnswerPrompt { run, answer } => {
+                let outcome = answer_run(state, &inner, run, answer);
+                let _ = inner.db.record_idempotency(&cmd.idempotency_key, &outcome);
+                outcome
+            }
+            AgentCommand::Halt { run } => {
+                if inner.panes.contains_key(run) {
+                    let project = inner.db.run_project(run).unwrap_or(system_project());
+                    apply_engine(
+                        state,
+                        &mut inner,
+                        &project,
+                        EngineEvent::HaltRequested { run: run.clone() },
+                    );
+                    let _ = inner
+                        .db
+                        .record_idempotency(&cmd.idempotency_key, &CommandOutcome::Applied);
+                    CommandOutcome::Applied
+                } else {
+                    unknown_run(run)
                 }
-                Err(e) => (rejected_str(e.to_string()), None),
             }
+            AgentCommand::Approve { on } => {
+                let outcome = approve_entity(state, &mut inner, on, 0);
+                let _ = inner.db.record_idempotency(&cmd.idempotency_key, &outcome);
+                outcome
+            }
+            AgentCommand::ProvideAnswer { on, text } => {
+                let outcome = provide_answer(state, &mut inner, on, text, 0);
+                let _ = inner.db.record_idempotency(&cmd.idempotency_key, &outcome);
+                outcome
+            }
+        },
+        // ── The entity-lifecycle family: the single-transaction seam (idempotency + write-model +
+        // activity append + live projection committed together), fed back into the fold. ──────────
+        CommandKind::Entity(entity) => {
+            apply_entity(state, &mut inner, &cmd.idempotency_key, entity, None, 0)
         }
     };
     drop(inner);
 
-    if let Some(run) = to_stream {
-        tokio::spawn(supervise_pane(state.clone(), run));
-    }
     ServerMessage::CommandResult(CommandResult {
         id: cmd.id,
         outcome,
@@ -599,12 +552,12 @@ fn publish_output(inner: &mut Inner, run: &RunId, chunk: String) {
 /// events durably, executing `Respawn`/`Reap` through the host, and mapping the `Capacity` effect to a
 /// `Capacity` condition (the mechanical mapping). The api owns no tmux/process effects.
 fn apply_engine<H: AgentHost>(
-    host: &H,
+    state: &Arc<AppState<H>>,
     inner: &mut Inner,
     project: &ProjectId,
     event: EngineEvent,
 ) {
-    apply_engine_at(host, inner, project, event, 0)
+    apply_engine_at(state, inner, project, event, 0)
 }
 
 /// As [`apply_engine`], but threading the observation time (`now_ms`) the orchestration fold stamps its
@@ -612,7 +565,7 @@ fn apply_engine<H: AgentHost>(
 /// is applied through the seam and its resulting activity events are fed **back** into the fold (so its
 /// read model stays current and follow-ons like wave dispatch fire).
 fn apply_engine_at<H: AgentHost>(
-    host: &H,
+    state: &Arc<AppState<H>>,
     inner: &mut Inner,
     project: &ProjectId,
     event: EngineEvent,
@@ -625,14 +578,14 @@ fn apply_engine_at<H: AgentHost>(
             EngineCommand::Publish(event) => publish_domain(inner, project, event),
             EngineCommand::Respawn { run } => {
                 if let Some(pane) = inner.panes.get(&run).cloned() {
-                    if let Ok(new_pane) = host.respawn(&pane) {
+                    if let Ok(new_pane) = state.host.respawn(&pane) {
                         inner.panes.insert(run, new_pane);
                     }
                 }
             }
             EngineCommand::Reap { run } => {
                 if let Some(pane) = inner.panes.get(&run).cloned() {
-                    let _ = host.reap(&pane);
+                    let _ = state.host.reap(&pane);
                 }
                 inner.panes.remove(&run);
             }
@@ -653,14 +606,14 @@ fn apply_engine_at<H: AgentHost>(
                 }
             }
             // ── Phase 3a: orchestration effects ───────────────────────────────────────────────────
-            EngineCommand::Domain(kind) => apply_domain(host, inner, project, kind, now_ms),
+            EngineCommand::Domain(kind) => apply_domain(state, inner, project, kind, now_ms),
             EngineCommand::EvaluateReady { project: p } => {
                 // Run the deployed `ready` query and feed the result back so the fold dispatches under
                 // the cap (the engine never re-implements the query).
                 if let Ok(ready) = inner.db.ready(&p) {
                     let beads = ready.into_iter().map(|r| r.id).collect();
                     apply_engine_at(
-                        host,
+                        state,
                         inner,
                         project,
                         EngineEvent::Ready {
@@ -672,45 +625,312 @@ fn apply_engine_at<H: AgentHost>(
                     );
                 }
             }
-            EngineCommand::Git(op) => apply_git(inner, op),
+            EngineCommand::Git(op) => apply_git(state, inner, op, now_ms),
         }
     }
 }
 
-/// Apply a fold-emitted Phase-2 [`CommandKind`] through the transactional command seam, broadcast its
-/// committed deltas, and feed each resulting activity event **back** into the fold so its read model
-/// advances (closing the orchestration loop). Live-path commands get a fresh idempotency key (each
+/// Execute a fold-emitted command. The match is **exhaustive over the families**: the entity family
+/// goes through the transactional store seam (its activity fed back into the fold), the agent-control
+/// family through **the same one-path helpers the client verbs use** (one function, two callers — a
+/// fold emission can never drift into a mirror). Live-path commands get a fresh idempotency key (each
 /// applies once; client re-delivery idempotency is the wire envelope's concern, not the fold's).
 fn apply_domain<H: AgentHost>(
-    host: &H,
+    state: &Arc<AppState<H>>,
     inner: &mut Inner,
     project: &ProjectId,
     kind: CommandKind,
     now_ms: u64,
 ) {
-    let key = IdempotencyKey::new(format!("orc-{}", ulid::Ulid::new()));
-    let applied = match inner.db.apply_command(&key, &kind) {
-        Ok(applied) => applied,
-        Err(_) => return,
+    match kind {
+        CommandKind::Entity(cmd) => {
+            let key = fresh_key();
+            let _ = apply_entity(state, inner, &key, &cmd, Some(project), now_ms);
+        }
+        CommandKind::AgentControl(cmd) => match cmd {
+            // The fold emits `Launch`/`SendPrompt` on the live path today; every verb routes through
+            // the shared helpers regardless, so each has exactly one implementation.
+            AgentCommand::Launch {
+                harness,
+                role,
+                inhabits,
+                label,
+            } => {
+                let key = fresh_key();
+                let _ = launch_run(state, inner, &key, harness, role, &inhabits, &label, now_ms);
+            }
+            AgentCommand::SendPrompt { run, text } => {
+                let key = fresh_key();
+                let _ = deliver_prompt(state, inner, key.as_str(), &run, &text);
+            }
+            AgentCommand::AnswerPrompt { run, answer } => {
+                let _ = answer_run(state, inner, &run, &answer);
+            }
+            AgentCommand::Halt { run } => apply_engine_at(
+                state,
+                inner,
+                project,
+                EngineEvent::HaltRequested { run },
+                now_ms,
+            ),
+            AgentCommand::Approve { on } => {
+                let _ = approve_entity(state, inner, &on, now_ms);
+            }
+            AgentCommand::ProvideAnswer { on, text } => {
+                let _ = provide_answer(state, inner, &on, &text, now_ms);
+            }
+            AgentCommand::Ping { .. } => {}
+        },
+    }
+}
+
+/// A fresh idempotency key for a live-path (fold-emitted) command — each applies exactly once.
+fn fresh_key() -> IdempotencyKey {
+    IdempotencyKey::new(format!("orc-{}", ulid::Ulid::new()))
+}
+
+/// **The one launch path** — every agent spawn, client-sent or fold-emitted, runs through here (one
+/// function, two callers — never a mirrored second implementation): spawn via the host, fold
+/// `AgentSpawned` into fleet health (computing `over_cap` → Capacity), persist the run→entity binding
+/// atomically (`apply_spawn`), and start `supervise_pane` — so every launched run is stall/Dead-
+/// detected from birth (zero-problematic-state; an un-health-folded launch would be an unsupervised
+/// orphan). A dispatched engineer is additionally **assigned** its bead, whose `BeadAssigned`
+/// activity drives the fold's brief delivery + Building transition.
+#[allow(clippy::too_many_arguments)]
+fn launch_run<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    key: &IdempotencyKey,
+    harness: Harness,
+    role: AgentRole,
+    inhabits: &EntityRef,
+    label: &str,
+    now_ms: u64,
+) -> CommandOutcome {
+    let run_id = RunId::new(format!("run-{}", ulid::Ulid::new()));
+    let req = LaunchRequest {
+        run_id: run_id.as_str().to_owned(),
+        harness,
+        role,
+        label: label.to_owned(),
     };
-    let events: Vec<(ProjectId, EventKind)> = applied
-        .deltas
+    let pane = match state.host.launch(&req) {
+        Ok(pane) => pane,
+        Err(e) => return rejected(e),
+    };
+    inner.panes.insert(run_id.clone(), pane);
+    // Fold to track fleet health + detect an over-cap dispatch.
+    let (next, cmds) = fold(
+        &inner.engine,
+        EngineEvent::AgentSpawned {
+            run: run_id.clone(),
+            role,
+            harness,
+        },
+    );
+    inner.engine = next;
+    let over_cap = cmds
         .iter()
-        .map(|d| (project.clone(), d.event.clone()))
-        .collect();
+        .any(|c| matches!(c, EngineCommand::Capacity { .. }));
+    // Persist binding + AgentSpawned (+ Capacity) atomically at spawn; broadcast after.
+    let outcome = match inner
+        .db
+        .apply_spawn(key, &run_id, inhabits, role, harness, over_cap)
+    {
+        Ok(applied) => {
+            broadcast(inner, applied.deltas);
+            applied.outcome
+        }
+        Err(e) => return rejected_str(e.to_string()),
+    };
+    // A dispatched engineer is assigned the bead it inhabits: the resulting `BeadAssigned` activity
+    // folds into the brief delivery + the Building transition (ephemeral reviewers/resolvers also
+    // inhabit the bead but never become its assignee — the assignee is the run *working* it).
+    if role == AgentRole::Engineer {
+        if let EntityRef::Bead(bead) = inhabits {
+            if let Ok(Some(project)) = inner.db.entity_project(inhabits) {
+                let assign = EntityCommand::AssignBead {
+                    project: project.clone(),
+                    bead: bead.clone(),
+                    run: Some(run_id.clone()),
+                };
+                let assign_key = fresh_key();
+                let _ = apply_entity(state, inner, &assign_key, &assign, Some(&project), now_ms);
+            }
+        }
+    }
+    // Supervise from birth: stream output + fold liveness facts until death/reap.
+    tokio::spawn(supervise_pane(state.clone(), run_id));
+    outcome
+}
+
+/// Deliver a prompt to a run's pane through the journaled write path (journal → readiness-gated
+/// send → ack), shared by the client `SendPrompt` and the fold-emitted one.
+fn deliver_prompt<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    intent_id: &str,
+    run: &RunId,
+    text: &str,
+) -> CommandOutcome {
+    let Some(pane) = inner.panes.get(run).cloned() else {
+        return unknown_run(run);
+    };
+    let intent = orc_store::WriteIntent {
+        id: intent_id.to_owned(),
+        run: run.as_str().to_owned(),
+        pane: pane.clone(),
+        text: text.to_owned(),
+    };
+    let _ = inner.db.journal_write(&intent);
+    match state.host.send_prompt(&pane, text) {
+        Ok(()) => {
+            let _ = inner.db.ack_write(&intent.id);
+            CommandOutcome::Applied
+        }
+        Err(e) => rejected(e),
+    }
+}
+
+/// Answer a running agent's prompt with a typed answer (the harness's recorded grammar; fails safe).
+fn answer_run<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &Inner,
+    run: &RunId,
+    answer: &PromptAnswer,
+) -> CommandOutcome {
+    match inner.panes.get(run) {
+        Some(pane) => match state.host.answer_prompt(pane, answer) {
+            Ok(()) => CommandOutcome::Applied,
+            Err(e) => rejected(e),
+        },
+        None => unknown_run(run),
+    }
+}
+
+/// The wire producer of [`EngineEvent::Approve`]: an explicit human approval releasing a withheld
+/// Interactive gate (merge / delivery / plan / goal-review) on an entity.
+fn approve_entity<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    on: &EntityRef,
+    now_ms: u64,
+) -> CommandOutcome {
+    let project = inner
+        .db
+        .entity_project(on)
+        .ok()
+        .flatten()
+        .unwrap_or_else(system_project);
+    apply_engine_at(
+        state,
+        inner,
+        &project,
+        EngineEvent::Approve {
+            on: on.clone(),
+            now_ms,
+        },
+        now_ms,
+    );
+    CommandOutcome::Applied
+}
+
+/// The wire producer of [`EngineEvent::Resume`]: a human answer to an open QUESTION (or a cleared
+/// BLOCKED) — the fold delivers it down-channel, resolves the condition, and resumes the worker so
+/// the loop **closes**. Rejected when no live run inhabits the entity (nothing to resume).
+fn provide_answer<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    on: &EntityRef,
+    text: &str,
+    now_ms: u64,
+) -> CommandOutcome {
+    let Some(run) = inner.db.entity_run(on).ok().flatten() else {
+        return rejected_str(format!("no live run inhabits {on:?}"));
+    };
+    let project = inner
+        .db
+        .entity_project(on)
+        .ok()
+        .flatten()
+        .unwrap_or_else(system_project);
+    apply_engine_at(
+        state,
+        inner,
+        &project,
+        EngineEvent::Resume {
+            run,
+            on: on.clone(),
+            text: text.to_owned(),
+            now_ms,
+        },
+        now_ms,
+    );
+    CommandOutcome::Applied
+}
+
+/// Apply an entity-lifecycle command through the transactional store seam, broadcast its committed
+/// deltas, and feed each resulting activity event **back** into the fold so its read model advances
+/// (closing the orchestration loop). One function, two callers: the client's entity commands and the
+/// fold-emitted ones.
+fn apply_entity<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    key: &IdempotencyKey,
+    cmd: &EntityCommand,
+    scope: Option<&ProjectId>,
+    now_ms: u64,
+) -> CommandOutcome {
+    let applied = match inner.db.apply_command(key, cmd) {
+        Ok(applied) => applied,
+        Err(e) => return rejected_str(e.to_string()),
+    };
+    let outcome = applied.outcome.clone();
+    let events: Vec<EventKind> = applied.deltas.iter().map(|d| d.event.clone()).collect();
     broadcast(inner, applied.deltas);
-    for (p, ev) in events {
+    for event in events {
+        // The activity's project scope: the command names it (all but CreateProject), a creation
+        // event carries its minted id, else the caller's scope (the emitting run's project).
+        let project = cmd
+            .project()
+            .cloned()
+            .or_else(|| event_project(&event))
+            .or_else(|| scope.cloned())
+            .unwrap_or_else(system_project);
         apply_engine_at(
-            host,
+            state,
             inner,
-            project,
+            &project,
             EngineEvent::Activity {
-                project: p,
-                event: ev,
+                project: project.clone(),
+                event,
                 now_ms,
             },
             now_ms,
         );
+    }
+    outcome
+}
+
+/// The project a creation event names (the minted id rides the event). Exhaustive (no catch-all).
+fn event_project(event: &EventKind) -> Option<ProjectId> {
+    match event {
+        EventKind::ProjectCreated { project, .. }
+        | EventKind::GoalCreated { project, .. }
+        | EventKind::BeadCreated { project, .. } => Some(project.clone()),
+        EventKind::DaemonReady { .. }
+        | EventKind::AgentSpawned { .. }
+        | EventKind::AgentOutput { .. }
+        | EventKind::AgentRunStateChanged { .. }
+        | EventKind::AgentAwaitingInput { .. }
+        | EventKind::AgentRespawned { .. }
+        | EventKind::AgentReaped { .. }
+        | EventKind::GoalPhaseSet { .. }
+        | EventKind::BeadDependencyAdded { .. }
+        | EventKind::BeadAssigned { .. }
+        | EventKind::BeadStatusSet { .. }
+        | EventKind::ConditionEmitted { .. }
+        | EventKind::ConditionResolved { .. } => None,
     }
 }
 
@@ -722,8 +942,13 @@ fn apply_domain<H: AgentHost>(
 /// so the api cannot yet construct a `GitTopology` (a Phase-2-model concern, not 3a policy). The fold's
 /// git **decision** logic (ff-merge → Done+wave / clean-divergence → rebase / true-conflict → resolver,
 /// and escalate-if-unsettled) is proven by table-driven tests that inject `Merge`/`Rebased` directly.
-fn apply_git(_inner: &mut Inner, _op: GitOp) {
-    // Pending the project-repo-path + worktree wiring described above.
+fn apply_git<H: AgentHost>(
+    _state: &Arc<AppState<H>>,
+    _inner: &mut Inner,
+    _op: GitOp,
+    _now_ms: u64,
+) {
+    // Pending the project-repo-path + worktree wiring described above (§4 of this change).
 }
 
 /// Supervise one agent: stream its output and fold its liveness facts through the `HealthPolicy` until
@@ -756,7 +981,7 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
         let mut inner = state.inner.lock().await;
         let project = inner.db.run_project(&run_id).unwrap_or(system_project());
         apply_engine_at(
-            &state.host,
+            &state,
             &mut inner,
             &project,
             EngineEvent::Liveness {
@@ -771,7 +996,7 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
                 last_signal = Some(signal.clone());
                 if let Ok(Some(on)) = inner.db.run_entity(&run_id) {
                     apply_engine_at(
-                        &state.host,
+                        &state,
                         &mut inner,
                         &project,
                         EngineEvent::Worker {
@@ -789,7 +1014,7 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
         if matches!(inner.engine.run_state(&run_id), Some(RunState::Dead)) {
             if let Ok(Some(on)) = inner.db.run_entity(&run_id) {
                 apply_engine_at(
-                    &state.host,
+                    &state,
                     &mut inner,
                     &project,
                     EngineEvent::AgentDead {

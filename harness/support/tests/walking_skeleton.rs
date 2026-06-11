@@ -9,7 +9,9 @@ use tokio_tungstenite::tungstenite::Message;
 
 use orc_api::{serve, ServeConfig};
 use orc_harness::{fake_agent_bin, TmuxFixture};
-use orc_protocol::domain::{AgentRole, CommandKind, EventKind, Harness, IdempotencyKey};
+use orc_protocol::domain::{
+    AgentCommand, AgentRole, CommandKind, EventKind, Harness, IdempotencyKey,
+};
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, Query, QueryKind, QueryResultKind, ServerMessage,
     Subscribe, Topic,
@@ -57,7 +59,7 @@ fn ping(id: &str, key: &str) -> ClientMessage {
     ClientMessage::Command(Command {
         id: id.into(),
         idempotency_key: IdempotencyKey::new(key),
-        kind: CommandKind::Ping { nonce: "n".into() },
+        kind: CommandKind::AgentControl(AgentCommand::Ping { nonce: "n".into() }),
     })
 }
 
@@ -76,6 +78,7 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
             token: token.into(),
             db: Db::open(&db_path).unwrap(),
             version: "test".into(),
+            orch_base: orc_engine::OrchestrationConfig::default(),
         },
         TmuxAgentHost::new(tmux.clone(), bin.clone()),
         0,
@@ -122,14 +125,14 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
         ClientMessage::Command(Command {
             id: "c3".into(),
             idempotency_key: IdempotencyKey::new("k2"),
-            kind: CommandKind::Launch {
+            kind: CommandKind::AgentControl(AgentCommand::Launch {
                 harness: Harness::Fake,
                 role: AgentRole::Engineer,
                 inhabits: orc_protocol::domain::EntityRef::Project(
                     orc_protocol::domain::ProjectId::new(orc_store::SYSTEM_PROJECT_ID),
                 ),
                 label: "wsk".into(),
-            },
+            }),
         }),
     )
     .await;
@@ -160,6 +163,7 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
             token: token.into(),
             db: Db::open(&db_path).unwrap(),
             version: "test".into(),
+            orch_base: orc_engine::OrchestrationConfig::default(),
         },
         TmuxAgentHost::new(tmux.clone(), bin.clone()),
         0,

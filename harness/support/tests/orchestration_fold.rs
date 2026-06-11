@@ -9,8 +9,9 @@ use orc_engine::{
     InvolveGate, MergeAttempt, OrchestrationConfig, OrchestrationState, ReviewVerdict,
 };
 use orc_protocol::domain::{
-    AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionKind, DomainStatusKind, EntityRef,
-    EventKind, FoundKind, GoalId, Harness, LifecyclePhase, ProjectId, RunId, WorkerSignal,
+    AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionKind, DomainStatusKind,
+    EntityCommand, EntityRef, EventKind, FoundKind, GoalId, Harness, LifecyclePhase, ProjectId,
+    RunId, WorkerSignal,
 };
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────────────────────────────
@@ -91,25 +92,25 @@ fn worker_on_bead(b: &str, signal: WorkerSignal) -> EngineEvent {
 /// Does a command list contain an `EmitCondition` of `kind` (on any entity)?
 fn emits_condition(cmds: &[EngineCommand], kind: ConditionKind) -> bool {
     cmds.iter().any(|c| {
-        matches!(c, EngineCommand::Domain(CommandKind::EmitCondition { kind: k, .. }) if *k == kind)
+        matches!(c, EngineCommand::Domain(CommandKind::Entity(EntityCommand::EmitCondition { kind: k, .. })) if *k == kind)
     })
 }
 
 fn emits_set_status(cmds: &[EngineCommand], status: DomainStatusKind) -> bool {
     cmds.iter().any(|c| {
-        matches!(c, EngineCommand::Domain(CommandKind::SetBeadStatus { status: s, .. }) if *s == status)
+        matches!(c, EngineCommand::Domain(CommandKind::Entity(EntityCommand::SetBeadStatus { status: s, .. })) if *s == status)
     })
 }
 
 fn emits_launch(cmds: &[EngineCommand], role: AgentRole) -> bool {
     cmds.iter().any(
-        |c| matches!(c, EngineCommand::Domain(CommandKind::Launch { role: r, .. }) if *r == role),
+        |c| matches!(c, EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::Launch { role: r, .. })) if *r == role),
     )
 }
 
 fn emits_set_goal_phase(cmds: &[EngineCommand], phase: LifecyclePhase) -> bool {
     cmds.iter().any(
-        |c| matches!(c, EngineCommand::Domain(CommandKind::SetGoalPhase { phase: p, .. }) if *p == phase),
+        |c| matches!(c, EngineCommand::Domain(CommandKind::Entity(EntityCommand::SetGoalPhase { phase: p, .. })) if *p == phase),
     )
 }
 
@@ -145,11 +146,11 @@ fn question_surfaces_a_question_condition_with_text() {
     assert!(emits_set_status(&cmds, DomainStatusKind::Question));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        EngineCommand::Domain(CommandKind::EmitCondition {
+        EngineCommand::Domain(CommandKind::Entity(EntityCommand::EmitCondition {
             kind: ConditionKind::Question,
             detail: Some(t),
             ..
-        }) if t == "which db?"
+        })) if t == "which db?"
     )));
 }
 
@@ -184,7 +185,7 @@ fn found_out_of_scope_creates_a_bead_and_escalates() {
     );
     assert!(cmds.iter().any(|c| matches!(
         c,
-        EngineCommand::Domain(CommandKind::CreateBead { title, .. }) if title == "auth module needs migrating"
+        EngineCommand::Domain(CommandKind::Entity(EntityCommand::CreateBead { title, .. })) if title == "auth module needs migrating"
     )));
     assert!(emits_condition(&cmds, ConditionKind::Escalation));
 }
@@ -289,10 +290,10 @@ fn ready_beads_dispatch_engineers_under_the_cap_and_throttle_over_it() {
         .filter(|c| {
             matches!(
                 c,
-                EngineCommand::Domain(CommandKind::Launch {
+                EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::Launch {
                     role: AgentRole::Engineer,
                     ..
-                })
+                }))
             )
         })
         .count();
@@ -367,7 +368,7 @@ fn changes_requested_delivers_feedback_and_resets_to_building() {
     // The loop CLOSES: feedback delivered (SendPrompt) + bead reset to Building.
     assert!(cmds.iter().any(|c| matches!(
         c,
-        EngineCommand::Domain(CommandKind::SendPrompt { run, text })
+        EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::SendPrompt { run, text }))
             if run.as_str() == "eng-1" && text.contains("tighten the types")
     )));
     assert!(emits_set_status(&cmds, DomainStatusKind::Building));
@@ -392,10 +393,10 @@ fn max_review_rounds_escalates_exactly_once() {
         .filter(|c| {
             matches!(
                 c,
-                EngineCommand::Domain(CommandKind::EmitCondition {
+                EngineCommand::Domain(CommandKind::Entity(EntityCommand::EmitCondition {
                     kind: ConditionKind::Escalation,
                     ..
-                })
+                }))
             )
         })
         .count();
@@ -461,9 +462,10 @@ fn goal_review_failure_creates_corrective_beads_and_re_dispatches() {
             0,
         ),
     );
-    assert!(fail
-        .iter()
-        .any(|c| matches!(c, EngineCommand::Domain(CommandKind::CreateBead { .. }))));
+    assert!(fail.iter().any(|c| matches!(
+        c,
+        EngineCommand::Domain(CommandKind::Entity(EntityCommand::CreateBead { .. }))
+    )));
     assert!(emits_set_goal_phase(&fail, LifecyclePhase::Dispatch));
 }
 
@@ -811,11 +813,11 @@ fn an_answer_resumes_a_questioning_worker() {
     // Delivered + resolved + resumed (the loop closes).
     assert!(cmds.iter().any(|c| matches!(
         c,
-        EngineCommand::Domain(CommandKind::SendPrompt { text, .. }) if text.contains("use postgres")
+        EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::SendPrompt { text, .. })) if text.contains("use postgres")
     )));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        EngineCommand::Domain(CommandKind::ResolveCondition { .. })
+        EngineCommand::Domain(CommandKind::Entity(EntityCommand::ResolveCondition { .. }))
     )));
     assert!(emits_set_status(&cmds, DomainStatusKind::Building));
 }
@@ -840,9 +842,10 @@ fn nl_hooks_reach_the_engineer_verbatim_in_the_brief() {
         }),
     );
     let brief = cmds.iter().find_map(|c| match c {
-        EngineCommand::Domain(CommandKind::SendPrompt { run, text }) if run.as_str() == "eng-1" => {
-            Some(text.clone())
-        }
+        EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::SendPrompt {
+            run,
+            text,
+        })) if run.as_str() == "eng-1" => Some(text.clone()),
         _ => None,
     });
     let brief = brief.expect("a brief is delivered to the assigned engineer");

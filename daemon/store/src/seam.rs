@@ -14,8 +14,8 @@
 use rusqlite::{params, Connection};
 
 use orc_protocol::domain::{
-    AgentRole, AutoResolveTrigger, AwaitingKind, CommandKind, ConditionKind, EntityRef, EventKind,
-    Harness, IdempotencyKey, ProjectId, RunId, RunState,
+    AgentRole, AutoResolveTrigger, AwaitingKind, ConditionKind, EntityCommand, EntityRef,
+    EventKind, Harness, IdempotencyKey, ProjectId, RunId, RunState,
 };
 use orc_protocol::wire::{CommandOutcome, Topic};
 
@@ -195,10 +195,11 @@ fn run_entity_tx(conn: &Connection, run: &RunId) -> Result<Option<EntityRef>> {
 
 /// Build + materialize the events for one entity-lifecycle command, within the transaction. Returns
 /// the deltas, or `Err(StoreError::Rejected)` for a domain rejection (e.g. a dependency cycle) that
-/// leaves the write model untouched.
-fn build(tx: &Connection, clock: &dyn Clock, kind: &CommandKind) -> Result<Vec<AppendedEvent>> {
+/// leaves the write model untouched. The agent-control family is **unrepresentable** here — the
+/// command union is split by family, so this seam can only ever receive an [`EntityCommand`].
+fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec<AppendedEvent>> {
     match kind {
-        CommandKind::CreateProject {
+        EntityCommand::CreateProject {
             workspace,
             name,
             autonomy,
@@ -212,7 +213,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &CommandKind) -> Result<Vec<A
             };
             Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
         }
-        CommandKind::CreateGoal {
+        EntityCommand::CreateGoal {
             project,
             name,
             branch,
@@ -228,7 +229,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &CommandKind) -> Result<Vec<A
             };
             Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
         }
-        CommandKind::CreateBead {
+        EntityCommand::CreateBead {
             project,
             goal,
             title,
@@ -242,7 +243,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &CommandKind) -> Result<Vec<A
             };
             Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
         }
-        CommandKind::SetGoalPhase {
+        EntityCommand::SetGoalPhase {
             project,
             goal,
             phase,
@@ -253,7 +254,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &CommandKind) -> Result<Vec<A
             };
             Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
         }
-        CommandKind::AddBeadDependency {
+        EntityCommand::AddBeadDependency {
             project,
             bead,
             depends_on,
@@ -269,14 +270,14 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &CommandKind) -> Result<Vec<A
             };
             Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
         }
-        CommandKind::AssignBead { project, bead, run } => {
+        EntityCommand::AssignBead { project, bead, run } => {
             let ev = EventKind::BeadAssigned {
                 bead: bead.clone(),
                 run: run.clone(),
             };
             Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
         }
-        CommandKind::SetBeadStatus {
+        EntityCommand::SetBeadStatus {
             project,
             bead,
             status,
@@ -287,7 +288,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &CommandKind) -> Result<Vec<A
             };
             Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
         }
-        CommandKind::EmitCondition {
+        EntityCommand::EmitCondition {
             project,
             kind,
             on,
@@ -300,7 +301,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &CommandKind) -> Result<Vec<A
             on,
             detail.as_deref(),
         )?]),
-        CommandKind::ResolveCondition {
+        EntityCommand::ResolveCondition {
             project,
             trigger,
             on,
@@ -309,14 +310,6 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &CommandKind) -> Result<Vec<A
                 .into_iter()
                 .collect(),
         ),
-        // Agent-control kinds are driven via the engine path, never this lifecycle seam.
-        CommandKind::Ping { .. }
-        | CommandKind::Launch { .. }
-        | CommandKind::SendPrompt { .. }
-        | CommandKind::AnswerPrompt { .. }
-        | CommandKind::Halt { .. } => Err(StoreError::Rejected(
-            "agent-control command routed to the lifecycle seam".into(),
-        )),
     }
 }
 
@@ -341,7 +334,7 @@ impl Db {
 
     /// Apply an **entity-lifecycle** command in one transaction (idempotency → write-model → activity
     /// append → live projection → commit). Returns the outcome + deltas to broadcast after commit.
-    pub fn apply_command(&mut self, key: &IdempotencyKey, kind: &CommandKind) -> Result<Applied> {
+    pub fn apply_command(&mut self, key: &IdempotencyKey, kind: &EntityCommand) -> Result<Applied> {
         let tx = self.conn.transaction()?;
         if let Some(prev) = idem_get(&tx, key)? {
             // A duplicate: nothing changes; replay the original disposition.
@@ -524,6 +517,48 @@ impl Db {
     /// The entity a run inhabits (resolving a run-scoped liveness fact to its bead/goal).
     pub fn run_entity(&self, run: &RunId) -> Result<Option<EntityRef>> {
         run_entity_tx(&self.conn, run)
+    }
+
+    /// The project an entity belongs to (scoping a wire-produced engine event like `Approve`).
+    pub fn entity_project(&self, on: &EntityRef) -> Result<Option<ProjectId>> {
+        Ok(model::project_of(&self.conn, on)?.map(ProjectId::new))
+    }
+
+    /// The live run inhabiting an entity — the recipient of a `ProvideAnswer` down-channel. A bead's
+    /// **assignee** column is authoritative (an ephemeral reviewer/resolver also binds to the bead,
+    /// but the engineer *works* it); any other entity resolves to its most recent run binding.
+    pub fn entity_run(&self, on: &EntityRef) -> Result<Option<RunId>> {
+        if let EntityRef::Bead(bead) = on {
+            let assignee: Option<String> = self
+                .conn
+                .query_row(
+                    "SELECT assignee FROM bead WHERE id = ?1",
+                    [bead.as_str()],
+                    |r| r.get(0),
+                )
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+            if let Some(run) = assignee {
+                return Ok(Some(RunId::new(run)));
+            }
+        }
+        let (kind, id) = entity_parts(on);
+        let run: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT run FROM run_binding WHERE entity_kind = ?1 AND entity_id = ?2
+                 ORDER BY rowid DESC LIMIT 1",
+                params![kind, id],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?;
+        Ok(run.map(RunId::new))
     }
 
     /// The "Needs you" rollup (open needs-you conditions; read ≠ resolved).

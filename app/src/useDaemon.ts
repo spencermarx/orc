@@ -27,7 +27,11 @@ export function useDaemon(url: string): DaemonView {
       client.send({ type: "Subscribe", data: { topic: { topic: "Fleet" }, from: null } });
       client.send({
         type: "Command",
-        data: { id: "ui-ping", idempotency_key: "ui-ping", kind: { command: "Ping", nonce: "hello" } },
+        data: {
+          id: "ui-ping",
+          idempotency_key: "ui-ping",
+          kind: { family: "AgentControl", command: "Ping", nonce: "hello" },
+        },
       });
       client.send({
         type: "Command",
@@ -35,6 +39,7 @@ export function useDaemon(url: string): DaemonView {
           id: "ui-launch",
           idempotency_key: "ui-launch",
           kind: {
+            family: "AgentControl",
             command: "Launch",
             harness: "Fake",
             role: "Engineer",

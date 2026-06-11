@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use orc_protocol::domain::{
-    AutonomyPosture, BeadId, CommandKind, EventKind, GoalId, IdempotencyKey, LifecyclePhase,
+    AutonomyPosture, BeadId, EntityCommand, EventKind, GoalId, IdempotencyKey, LifecyclePhase,
     ProjectId, WorkspaceId,
 };
 use orc_store::{
@@ -62,7 +62,7 @@ fn make_project_goal_bead(db: &mut Db) -> (ProjectId, GoalId, BeadId) {
     let p = match &db
         .apply_command(
             &IdempotencyKey::new("p"),
-            &CommandKind::CreateProject {
+            &EntityCommand::CreateProject {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "p".into(),
                 autonomy: AutonomyPosture::Yolo,
@@ -78,7 +78,7 @@ fn make_project_goal_bead(db: &mut Db) -> (ProjectId, GoalId, BeadId) {
     let g = match &db
         .apply_command(
             &IdempotencyKey::new("g"),
-            &CommandKind::CreateGoal {
+            &EntityCommand::CreateGoal {
                 project: p.clone(),
                 name: "g".into(),
                 branch: "goal/g".into(),
@@ -95,7 +95,7 @@ fn make_project_goal_bead(db: &mut Db) -> (ProjectId, GoalId, BeadId) {
     let b = match &db
         .apply_command(
             &IdempotencyKey::new("b"),
-            &CommandKind::CreateBead {
+            &EntityCommand::CreateBead {
                 project: p.clone(),
                 goal: g.clone(),
                 title: "b".into(),
@@ -277,7 +277,7 @@ fn reconcilable_merge_records_the_bead_done_half() {
     // Mark the bead Done, then `ready` for a dependent should see it as fully done (merge recorded).
     db.apply_command(
         &IdempotencyKey::new("done"),
-        &CommandKind::SetBeadStatus {
+        &EntityCommand::SetBeadStatus {
             project: project.clone(),
             bead: bead.clone(),
             status: orc_protocol::domain::DomainStatusKind::Done,

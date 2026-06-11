@@ -1,10 +1,18 @@
-//! Command kinds — what the UI (or orchestration) asks the daemon to do.
+//! Command kinds — what the UI (or orchestration) asks the daemon to do, **split by family**.
 //!
 //! These are the *domain* command payloads; the wire wraps each in a correlated, idempotent envelope
-//! (see [`crate::wire`]). Phase 1 added agent-control (`Launch`, `SendPrompt`, `AnswerPrompt`, `Halt`).
-//! **Phase 2 adds the entity-lifecycle commands** that populate the write model (their *policy* — when
-//! to issue them — is Phase-3 orchestration). Respawn/Reap are **engine effects**, not user commands.
-//! Every variant is exhaustively tagged with its companion [`CommandTag`] (`tag()` arm + `ALL`).
+//! (see [`crate::wire`]). The union is split by **family** so routing a command to the wrong seam is
+//! unrepresentable, not prose-forbidden (the deployed single-enum shape is what allowed the silent
+//! drop of fold-emitted agent-control commands):
+//!
+//! - [`EntityCommand`] — the entity-lifecycle family, applied through the **transactional store
+//!   seam** (one SQLite transaction: idempotency → write model → activity append → projection).
+//! - [`AgentCommand`] — the agent-control family, executed via the **supervisor/engine** (tmux
+//!   spawn/write effects + the fold's `Approve`/`Resume` inputs). The store seam can never see one.
+//!
+//! Respawn/Reap are **engine effects**, not user commands. Every variant is exhaustively tagged with
+//! its family's companion `*Tag` (`tag()` arm + `ALL`); the wrapper itself tags with
+//! [`CommandFamily`].
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -31,16 +39,67 @@ pub enum PromptAnswer {
     Text { text: String },
 }
 
-/// A command payload. Internally tagged on `command` → a TS discriminated union.
+/// A command payload — **one wire wrapper**, internally tagged on `family`, each family internally
+/// tagged on `command` → a doubly-discriminated TS union. `apply_domain`/`handle_command` match the
+/// family exhaustively (entity-lifecycle → the store seam; agent-control → the supervisor/engine), so
+/// misrouting is a **compile error**, never a swallowed runtime rejection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "family")]
+pub enum CommandKind {
+    /// The entity-lifecycle family (the transactional store seam).
+    Entity(EntityCommand),
+    /// The agent-control family (the supervisor/engine — never the store seam).
+    AgentControl(AgentCommand),
+}
+
+/// The unit discriminant of [`CommandKind`]'s family split.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+pub enum CommandFamily {
+    Entity,
+    AgentControl,
+}
+
+impl CommandKind {
+    /// Exhaustive match (no catch-all).
+    pub const fn family(&self) -> CommandFamily {
+        match self {
+            CommandKind::Entity(_) => CommandFamily::Entity,
+            CommandKind::AgentControl(_) => CommandFamily::AgentControl,
+        }
+    }
+}
+
+impl CommandFamily {
+    pub const ALL: [CommandFamily; 2] = [CommandFamily::Entity, CommandFamily::AgentControl];
+}
+
+impl From<EntityCommand> for CommandKind {
+    fn from(cmd: EntityCommand) -> Self {
+        CommandKind::Entity(cmd)
+    }
+}
+
+impl From<AgentCommand> for CommandKind {
+    fn from(cmd: AgentCommand) -> Self {
+        CommandKind::AgentControl(cmd)
+    }
+}
+
+// ── The agent-control family ────────────────────────────────────────────────────────────────────────
+
+/// An agent-control command — executed via the supervisor (tmux effects) or routed into the engine
+/// fold (`Approve`/`ProvideAnswer`), **never** the store's lifecycle seam (the type makes that
+/// unrepresentable). The fold emits `Launch`/`SendPrompt` on the live path; `Ping`/`AnswerPrompt`/
+/// `Halt`/`Approve`/`ProvideAnswer` are client verbs today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "command")]
-pub enum CommandKind {
+pub enum AgentCommand {
     /// A no-op round-trip used to prove idempotent command delivery.
     Ping { nonce: String },
     /// Launch an agent run in an interactive tmux session on the given harness (never `-p`). The run
     /// **inhabits** an entity (`Agent.inhabits`); that binding is persisted **atomically at spawn**
-    /// (decision (c) — no unbound window). The worktree cwd, persona, and session id are resolved
-    /// supervisor-side at launch.
+    /// (decision (c) — no unbound window). The worktree cwd and session id are resolved at launch;
+    /// the persona is selected by the typed [`PersonaRef`] (role-resolved by default, additive).
     Launch {
         harness: Harness,
         role: AgentRole,
@@ -55,8 +114,61 @@ pub enum CommandKind {
     AnswerPrompt { run: RunId, answer: PromptAnswer },
     /// Stop a running agent (the user verb that drives an engine `Reap`).
     Halt { run: RunId },
+    /// Release a withheld Interactive gate (dispatch/merge/plan/goal-review/delivery) on an entity —
+    /// the wire producer of `EngineEvent::Approve`. Without it the default posture parks forever.
+    Approve { on: EntityRef },
+    /// Answer an open QUESTION / clear a BLOCKED on an entity — the wire producer of
+    /// `EngineEvent::Resume` (the answer is delivered down-channel, the condition resolved, and the
+    /// worker resumed, so the loop **closes**).
+    ProvideAnswer { on: EntityRef, text: String },
+}
 
-    // ── Phase 2: entity-lifecycle commands (populate the write model) ──────────────────────────────
+/// The unit discriminant of [`AgentCommand`], for exhaustiveness checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+pub enum AgentCommandTag {
+    Ping,
+    Launch,
+    SendPrompt,
+    AnswerPrompt,
+    Halt,
+    Approve,
+    ProvideAnswer,
+}
+
+impl AgentCommand {
+    /// Exhaustive match (no catch-all) — adding a command fails to compile until it is tagged.
+    pub const fn tag(&self) -> AgentCommandTag {
+        match self {
+            AgentCommand::Ping { .. } => AgentCommandTag::Ping,
+            AgentCommand::Launch { .. } => AgentCommandTag::Launch,
+            AgentCommand::SendPrompt { .. } => AgentCommandTag::SendPrompt,
+            AgentCommand::AnswerPrompt { .. } => AgentCommandTag::AnswerPrompt,
+            AgentCommand::Halt { .. } => AgentCommandTag::Halt,
+            AgentCommand::Approve { .. } => AgentCommandTag::Approve,
+            AgentCommand::ProvideAnswer { .. } => AgentCommandTag::ProvideAnswer,
+        }
+    }
+}
+
+impl AgentCommandTag {
+    pub const ALL: [AgentCommandTag; 7] = [
+        AgentCommandTag::Ping,
+        AgentCommandTag::Launch,
+        AgentCommandTag::SendPrompt,
+        AgentCommandTag::AnswerPrompt,
+        AgentCommandTag::Halt,
+        AgentCommandTag::Approve,
+        AgentCommandTag::ProvideAnswer,
+    ];
+}
+
+// ── The entity-lifecycle family ─────────────────────────────────────────────────────────────────────
+
+/// An entity-lifecycle command — applied through the transactional store seam (their *policy* — when
+/// to issue them — is the orchestration fold's).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "command")]
+pub enum EntityCommand {
     /// Create a project under a workspace.
     CreateProject {
         workspace: WorkspaceId,
@@ -115,14 +227,9 @@ pub enum CommandKind {
     },
 }
 
-/// The unit discriminant of [`CommandKind`], for exhaustiveness checks.
+/// The unit discriminant of [`EntityCommand`], for exhaustiveness checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
-pub enum CommandTag {
-    Ping,
-    Launch,
-    SendPrompt,
-    AnswerPrompt,
-    Halt,
+pub enum EntityCommandTag {
     CreateProject,
     CreateGoal,
     CreateBead,
@@ -134,44 +241,50 @@ pub enum CommandTag {
     ResolveCondition,
 }
 
-impl CommandKind {
+impl EntityCommand {
     /// Exhaustive match (no catch-all) — adding a command fails to compile until it is tagged.
-    pub const fn tag(&self) -> CommandTag {
+    pub const fn tag(&self) -> EntityCommandTag {
         match self {
-            CommandKind::Ping { .. } => CommandTag::Ping,
-            CommandKind::Launch { .. } => CommandTag::Launch,
-            CommandKind::SendPrompt { .. } => CommandTag::SendPrompt,
-            CommandKind::AnswerPrompt { .. } => CommandTag::AnswerPrompt,
-            CommandKind::Halt { .. } => CommandTag::Halt,
-            CommandKind::CreateProject { .. } => CommandTag::CreateProject,
-            CommandKind::CreateGoal { .. } => CommandTag::CreateGoal,
-            CommandKind::CreateBead { .. } => CommandTag::CreateBead,
-            CommandKind::SetGoalPhase { .. } => CommandTag::SetGoalPhase,
-            CommandKind::AddBeadDependency { .. } => CommandTag::AddBeadDependency,
-            CommandKind::AssignBead { .. } => CommandTag::AssignBead,
-            CommandKind::SetBeadStatus { .. } => CommandTag::SetBeadStatus,
-            CommandKind::EmitCondition { .. } => CommandTag::EmitCondition,
-            CommandKind::ResolveCondition { .. } => CommandTag::ResolveCondition,
+            EntityCommand::CreateProject { .. } => EntityCommandTag::CreateProject,
+            EntityCommand::CreateGoal { .. } => EntityCommandTag::CreateGoal,
+            EntityCommand::CreateBead { .. } => EntityCommandTag::CreateBead,
+            EntityCommand::SetGoalPhase { .. } => EntityCommandTag::SetGoalPhase,
+            EntityCommand::AddBeadDependency { .. } => EntityCommandTag::AddBeadDependency,
+            EntityCommand::AssignBead { .. } => EntityCommandTag::AssignBead,
+            EntityCommand::SetBeadStatus { .. } => EntityCommandTag::SetBeadStatus,
+            EntityCommand::EmitCondition { .. } => EntityCommandTag::EmitCondition,
+            EntityCommand::ResolveCondition { .. } => EntityCommandTag::ResolveCondition,
+        }
+    }
+
+    /// The project a command targets — `None` only for `CreateProject` (which mints one; its
+    /// `ProjectCreated` event carries the minted id). Exhaustive match (no catch-all).
+    pub const fn project(&self) -> Option<&ProjectId> {
+        match self {
+            EntityCommand::CreateProject { .. } => None,
+            EntityCommand::CreateGoal { project, .. }
+            | EntityCommand::CreateBead { project, .. }
+            | EntityCommand::SetGoalPhase { project, .. }
+            | EntityCommand::AddBeadDependency { project, .. }
+            | EntityCommand::AssignBead { project, .. }
+            | EntityCommand::SetBeadStatus { project, .. }
+            | EntityCommand::EmitCondition { project, .. }
+            | EntityCommand::ResolveCondition { project, .. } => Some(project),
         }
     }
 }
 
-impl CommandTag {
-    pub const ALL: [CommandTag; 14] = [
-        CommandTag::Ping,
-        CommandTag::Launch,
-        CommandTag::SendPrompt,
-        CommandTag::AnswerPrompt,
-        CommandTag::Halt,
-        CommandTag::CreateProject,
-        CommandTag::CreateGoal,
-        CommandTag::CreateBead,
-        CommandTag::SetGoalPhase,
-        CommandTag::AddBeadDependency,
-        CommandTag::AssignBead,
-        CommandTag::SetBeadStatus,
-        CommandTag::EmitCondition,
-        CommandTag::ResolveCondition,
+impl EntityCommandTag {
+    pub const ALL: [EntityCommandTag; 9] = [
+        EntityCommandTag::CreateProject,
+        EntityCommandTag::CreateGoal,
+        EntityCommandTag::CreateBead,
+        EntityCommandTag::SetGoalPhase,
+        EntityCommandTag::AddBeadDependency,
+        EntityCommandTag::AssignBead,
+        EntityCommandTag::SetBeadStatus,
+        EntityCommandTag::EmitCondition,
+        EntityCommandTag::ResolveCondition,
     ];
 }
 
@@ -180,72 +293,84 @@ mod tests {
     use super::*;
     use crate::domain::ids::ConditionId;
 
-    fn samples() -> Vec<CommandKind> {
-        let _ = ConditionId::new("c"); // condition ids are minted store-side, not on commands
+    fn agent_samples() -> Vec<AgentCommand> {
         vec![
-            CommandKind::Ping {
+            AgentCommand::Ping {
                 nonce: "abc".into(),
             },
-            CommandKind::Launch {
+            AgentCommand::Launch {
                 harness: Harness::Claude,
                 role: AgentRole::Engineer,
                 inhabits: EntityRef::Bead(BeadId::new("b1")),
                 label: "build §3".into(),
             },
-            CommandKind::SendPrompt {
+            AgentCommand::SendPrompt {
                 run: RunId::new("r1"),
                 text: "do the thing".into(),
             },
-            CommandKind::AnswerPrompt {
+            AgentCommand::AnswerPrompt {
                 run: RunId::new("r1"),
                 answer: PromptAnswer::Approve,
             },
-            CommandKind::Halt {
+            AgentCommand::Halt {
                 run: RunId::new("r1"),
             },
-            CommandKind::CreateProject {
+            AgentCommand::Approve {
+                on: EntityRef::Bead(BeadId::new("b1")),
+            },
+            AgentCommand::ProvideAnswer {
+                on: EntityRef::Bead(BeadId::new("b1")),
+                text: "use postgres".into(),
+            },
+        ]
+    }
+
+    fn entity_samples() -> Vec<EntityCommand> {
+        let _ = ConditionId::new("c"); // condition ids are minted store-side, not on commands
+        vec![
+            EntityCommand::CreateProject {
                 workspace: WorkspaceId::new("w1"),
                 name: "orc".into(),
                 autonomy: AutonomyPosture::Interactive,
             },
-            CommandKind::CreateGoal {
+            EntityCommand::CreateGoal {
                 project: ProjectId::new("p1"),
                 name: "fix-auth".into(),
                 branch: "goal/fix-auth".into(),
                 phase: LifecyclePhase::Build,
             },
-            CommandKind::CreateBead {
+            EntityCommand::CreateBead {
                 project: ProjectId::new("p1"),
                 goal: GoalId::new("g1"),
                 title: "wire it up".into(),
             },
-            CommandKind::SetGoalPhase {
+            EntityCommand::SetGoalPhase {
                 project: ProjectId::new("p1"),
                 goal: GoalId::new("g1"),
                 phase: LifecyclePhase::Review,
             },
-            CommandKind::AddBeadDependency {
+            EntityCommand::AddBeadDependency {
                 project: ProjectId::new("p1"),
                 bead: BeadId::new("b2"),
                 depends_on: BeadId::new("b1"),
             },
-            CommandKind::AssignBead {
+            EntityCommand::AssignBead {
                 project: ProjectId::new("p1"),
                 bead: BeadId::new("b1"),
                 run: Some(RunId::new("r1")),
             },
-            CommandKind::SetBeadStatus {
+            EntityCommand::SetBeadStatus {
                 project: ProjectId::new("p1"),
                 bead: BeadId::new("b1"),
                 status: DomainStatusKind::Done,
             },
-            CommandKind::EmitCondition {
+            EntityCommand::EmitCondition {
                 project: ProjectId::new("p1"),
                 kind: ConditionKind::Question,
                 on: EntityRef::Bead(BeadId::new("b1")),
                 detail: Some("which db?".into()),
             },
-            CommandKind::ResolveCondition {
+            EntityCommand::ResolveCondition {
                 project: ProjectId::new("p1"),
                 trigger: AutoResolveTrigger::AnswerProvided,
                 on: EntityRef::Bead(BeadId::new("b1")),
@@ -254,16 +379,71 @@ mod tests {
     }
 
     #[test]
-    fn every_command_round_trips_and_tags() {
-        let kinds = samples();
+    fn every_agent_command_round_trips_and_tags() {
+        let kinds = agent_samples();
         // One sample per discriminant; each tags back distinctly.
-        assert_eq!(kinds.len(), CommandTag::ALL.len());
+        assert_eq!(kinds.len(), AgentCommandTag::ALL.len());
         for c in kinds {
-            let json = serde_json::to_string(&c).unwrap();
+            let wrapped = CommandKind::AgentControl(c.clone());
+            let json = serde_json::to_string(&wrapped).unwrap();
+            assert!(
+                json.contains(r#""family":"AgentControl""#),
+                "tagged: {json}"
+            );
             assert!(json.contains(r#""command":"#), "tagged: {json}");
-            assert_eq!(serde_json::from_str::<CommandKind>(&json).unwrap(), c);
-            assert!(CommandTag::ALL.contains(&c.tag()));
+            assert_eq!(serde_json::from_str::<CommandKind>(&json).unwrap(), wrapped);
+            assert!(AgentCommandTag::ALL.contains(&c.tag()));
+            assert_eq!(wrapped.family(), CommandFamily::AgentControl);
         }
+    }
+
+    #[test]
+    fn every_entity_command_round_trips_and_tags() {
+        let kinds = entity_samples();
+        assert_eq!(kinds.len(), EntityCommandTag::ALL.len());
+        for c in kinds {
+            let wrapped = CommandKind::Entity(c.clone());
+            let json = serde_json::to_string(&wrapped).unwrap();
+            assert!(json.contains(r#""family":"Entity""#), "tagged: {json}");
+            assert!(json.contains(r#""command":"#), "tagged: {json}");
+            assert_eq!(serde_json::from_str::<CommandKind>(&json).unwrap(), wrapped);
+            assert!(EntityCommandTag::ALL.contains(&c.tag()));
+            assert_eq!(wrapped.family(), CommandFamily::Entity);
+        }
+    }
+
+    #[test]
+    fn every_entity_command_names_its_project_except_create_project() {
+        for c in entity_samples() {
+            match c.tag() {
+                EntityCommandTag::CreateProject => assert!(c.project().is_none()),
+                _ => assert!(c.project().is_some(), "{:?} must name its project", c.tag()),
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_families_and_commands_never_default() {
+        // An unknown family is rejected, never folded into a default arm.
+        assert!(serde_json::from_str::<CommandKind>(r#"{"family":"Telepathy"}"#).is_err());
+        // A known family with an unknown command is rejected.
+        assert!(
+            serde_json::from_str::<CommandKind>(r#"{"family":"Entity","command":"Teleport"}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<CommandKind>(
+            r#"{"family":"AgentControl","command":"Teleport"}"#
+        )
+        .is_err());
+        // A command from the WRONG family is rejected — misrouting is unrepresentable on the wire too.
+        assert!(
+            serde_json::from_str::<CommandKind>(r#"{"family":"Entity","command":"Launch"}"#)
+                .is_err()
+        );
+        assert!(serde_json::from_str::<CommandKind>(
+            r#"{"family":"AgentControl","command":"CreateBead"}"#
+        )
+        .is_err());
     }
 
     #[test]
@@ -279,7 +459,6 @@ mod tests {
             let json = serde_json::to_string(&a).unwrap();
             assert_eq!(serde_json::from_str::<PromptAnswer>(&json).unwrap(), a);
         }
-        assert!(serde_json::from_str::<CommandKind>(r#"{"command":"Teleport"}"#).is_err());
         assert!(serde_json::from_str::<PromptAnswer>(r#"{"answer":"Maybe"}"#).is_err());
     }
 }

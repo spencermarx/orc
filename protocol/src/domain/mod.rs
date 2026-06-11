@@ -21,7 +21,10 @@ mod supervised_worker;
 mod view;
 
 pub use agent::{Agent, AgentRole, EntityRef, Harness};
-pub use command::{CommandKind, CommandTag, PromptAnswer};
+pub use command::{
+    AgentCommand, AgentCommandTag, CommandFamily, CommandKind, EntityCommand, EntityCommandTag,
+    PromptAnswer,
+};
 pub use condition::{
     AutoResolveTrigger, Condition, ConditionDescriptor, ConditionKind, NeedsYou, Routing,
     CONDITION_KINDS,

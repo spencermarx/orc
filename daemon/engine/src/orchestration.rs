@@ -14,8 +14,9 @@
 use std::collections::BTreeMap;
 
 use orc_protocol::domain::{
-    AgentRole, AutoResolveTrigger, BeadId, CommandKind, ConditionKind, DomainStatusKind, EntityRef,
-    EventKind, FoundKind, GoalId, LifecyclePhase, ProjectId, RunId, WorkerSignal,
+    AgentCommand, AgentRole, AutoResolveTrigger, BeadId, CommandKind, ConditionKind,
+    DomainStatusKind, EntityCommand, EntityRef, EventKind, FoundKind, GoalId, LifecyclePhase,
+    ProjectId, RunId, WorkerSignal,
 };
 
 use crate::config::OrchestrationConfig;
@@ -77,9 +78,22 @@ pub struct OrchestrationState {
     projects: BTreeMap<ProjectId, ProjectOrch>,
     goals: BTreeMap<GoalId, GoalOrch>,
     beads: BTreeMap<BeadId, BeadOrch>,
+    /// The default config template a newly-seen project is seeded from (its `ProjectCreated` posture
+    /// layered on top). Supplied by the composition root; the config-resolution change replaces this
+    /// with the per-project `.orc/config` load through [`Self::configure`].
+    base: OrchestrationConfig,
 }
 
 impl OrchestrationState {
+    /// An orchestration state whose newly-created projects seed from `base` (e.g. the composition
+    /// root's resolved defaults, or a test's fake-harness config).
+    pub fn with_base(base: OrchestrationConfig) -> Self {
+        Self {
+            base,
+            ..Self::default()
+        }
+    }
+
     /// Seed/replace a project's resolved config (loaded by the shell from `{project}/.orc/config` >
     /// local > global). NL hooks are opaque here — the fold only routes them. Done outside the fold
     /// because the deployed `ProjectCreated` wire event carries only the posture, not the NL config.
@@ -98,12 +112,12 @@ impl OrchestrationState {
         }
     }
 
-    /// The resolved config for a project (defaults if unseeded).
+    /// The resolved config for a project (the base template if unseeded).
     fn config(&self, project: &ProjectId) -> OrchestrationConfig {
         self.projects
             .get(project)
             .map(|p| p.config.clone())
-            .unwrap_or_default()
+            .unwrap_or_else(|| self.base.clone())
     }
 
     /// Whether a condition of `kind` is open on `on` (the read-model dedupe — same as the store's guard).
@@ -186,12 +200,12 @@ fn emit_condition(
     on: EntityRef,
     detail: Option<String>,
 ) -> EngineCommand {
-    EngineCommand::Domain(CommandKind::EmitCondition {
+    EngineCommand::Domain(CommandKind::Entity(EntityCommand::EmitCondition {
         project: project.clone(),
         kind,
         on,
         detail,
-    })
+    }))
 }
 
 fn resolve_condition(
@@ -199,35 +213,35 @@ fn resolve_condition(
     trigger: AutoResolveTrigger,
     on: EntityRef,
 ) -> EngineCommand {
-    EngineCommand::Domain(CommandKind::ResolveCondition {
+    EngineCommand::Domain(CommandKind::Entity(EntityCommand::ResolveCondition {
         project: project.clone(),
         trigger,
         on,
-    })
+    }))
 }
 
 fn set_bead_status(project: &ProjectId, bead: &BeadId, status: DomainStatusKind) -> EngineCommand {
-    EngineCommand::Domain(CommandKind::SetBeadStatus {
+    EngineCommand::Domain(CommandKind::Entity(EntityCommand::SetBeadStatus {
         project: project.clone(),
         bead: bead.clone(),
         status,
-    })
+    }))
 }
 
 fn set_goal_phase(project: &ProjectId, goal: &GoalId, phase: LifecyclePhase) -> EngineCommand {
-    EngineCommand::Domain(CommandKind::SetGoalPhase {
+    EngineCommand::Domain(CommandKind::Entity(EntityCommand::SetGoalPhase {
         project: project.clone(),
         goal: goal.clone(),
         phase,
-    })
+    }))
 }
 
 fn create_bead(project: &ProjectId, goal: &GoalId, title: String) -> EngineCommand {
-    EngineCommand::Domain(CommandKind::CreateBead {
+    EngineCommand::Domain(CommandKind::Entity(EntityCommand::CreateBead {
         project: project.clone(),
         goal: goal.clone(),
         title,
-    })
+    }))
 }
 
 fn launch(
@@ -236,19 +250,19 @@ fn launch(
     inhabits: EntityRef,
     label: String,
 ) -> EngineCommand {
-    EngineCommand::Domain(CommandKind::Launch {
+    EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::Launch {
         harness,
         role,
         inhabits,
         label,
-    })
+    }))
 }
 
 fn send_prompt(run: &RunId, text: String) -> EngineCommand {
-    EngineCommand::Domain(CommandKind::SendPrompt {
+    EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::SendPrompt {
         run: run.clone(),
         text,
-    })
+    }))
 }
 
 // ── Read-model fold (Phase-2 activity → orchestration projection) ─────────────────────────────────────
@@ -268,11 +282,13 @@ pub fn activity(
             autonomy,
             ..
         } => {
-            // Seed the project with its posture; the richer NL config is layered via `configure`.
+            // Seed the project from the base template with its posture; the richer NL config is
+            // layered via `configure` (the config-resolution seam).
+            let base = orch.base.clone();
             orch.projects.entry(p).or_insert_with(|| ProjectOrch {
                 config: OrchestrationConfig {
                     posture: autonomy,
-                    ..OrchestrationConfig::default()
+                    ..base
                 },
                 open: Vec::new(),
             });

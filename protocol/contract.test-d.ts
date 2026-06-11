@@ -23,11 +23,51 @@ const fromDaemon: ServerMessage[] = [
   { type: "Error", data: { error: "Unauthorized" } },
 ];
 
-// Values a client sends — must conform to ClientMessage.
+// Values a client sends — must conform to ClientMessage. The command union is split by family
+// (doubly discriminated: `family` then `command`), so a misrouted family is a type error here too.
 const toDaemon: ClientMessage[] = [
   {
     type: "Command",
-    data: { id: "c1", idempotency_key: "k1", kind: { command: "Ping", nonce: "n" } },
+    data: {
+      id: "c1",
+      idempotency_key: "k1",
+      kind: { family: "AgentControl", command: "Ping", nonce: "n" },
+    },
+  },
+  {
+    type: "Command",
+    data: {
+      id: "c2",
+      idempotency_key: "k2",
+      kind: { family: "AgentControl", command: "Approve", on: { entity: "Bead", id: "b1" } },
+    },
+  },
+  {
+    type: "Command",
+    data: {
+      id: "c3",
+      idempotency_key: "k3",
+      kind: {
+        family: "AgentControl",
+        command: "ProvideAnswer",
+        on: { entity: "Bead", id: "b1" },
+        text: "use postgres",
+      },
+    },
+  },
+  {
+    type: "Command",
+    data: {
+      id: "c4",
+      idempotency_key: "k4",
+      kind: {
+        family: "Entity",
+        command: "CreateBead",
+        project: "p1",
+        goal: "g1",
+        title: "wire it up",
+      },
+    },
   },
   { type: "Query", data: { id: "q1", kind: { query: "DaemonStatus" } } },
   { type: "Subscribe", data: { topic: { topic: "AgentStream", run: "r1" }, from: 7 } },

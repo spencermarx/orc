@@ -3,8 +3,8 @@
 //! Inbox projection + mechanical mappings (§3), work-tracking (§5), and rebuild == incremental (§6).
 
 use orc_protocol::domain::{
-    AgentRole, AutoResolveTrigger, AutonomyPosture, AwaitingKind, BeadId, CommandKind,
-    ConditionKind, DomainStatusKind, EntityRef, EventKind, GoalId, Harness, IdempotencyKey,
+    AgentRole, AutoResolveTrigger, AutonomyPosture, AwaitingKind, BeadId, ConditionKind,
+    DomainStatusKind, EntityCommand, EntityRef, EventKind, GoalId, Harness, IdempotencyKey,
     LifecyclePhase, ProjectId, RunId, WorkspaceId,
 };
 use orc_protocol::wire::{CommandOutcome, Topic};
@@ -22,7 +22,7 @@ fn create_project(db: &mut Db, k: &str) -> ProjectId {
     let r = db
         .apply_command(
             &key(k),
-            &CommandKind::CreateProject {
+            &EntityCommand::CreateProject {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "proj".into(),
                 autonomy: AutonomyPosture::Interactive,
@@ -40,7 +40,7 @@ fn create_goal(db: &mut Db, k: &str, project: &ProjectId) -> GoalId {
     let r = db
         .apply_command(
             &key(k),
-            &CommandKind::CreateGoal {
+            &EntityCommand::CreateGoal {
                 project: project.clone(),
                 name: "g".into(),
                 branch: "goal/g".into(),
@@ -58,7 +58,7 @@ fn create_bead(db: &mut Db, k: &str, project: &ProjectId, goal: &GoalId) -> Bead
     let r = db
         .apply_command(
             &key(k),
-            &CommandKind::CreateBead {
+            &EntityCommand::CreateBead {
                 project: project.clone(),
                 goal: goal.clone(),
                 title: "b".into(),
@@ -98,7 +98,7 @@ fn a_duplicate_command_after_restart_is_not_reapplied() {
         let r = db
             .apply_command(
                 &key("once"),
-                &CommandKind::CreateProject {
+                &EntityCommand::CreateProject {
                     workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                     name: "p".into(),
                     autonomy: AutonomyPosture::Yolo,
@@ -112,7 +112,7 @@ fn a_duplicate_command_after_restart_is_not_reapplied() {
     let r = db
         .apply_command(
             &key("once"),
-            &CommandKind::CreateProject {
+            &EntityCommand::CreateProject {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "p".into(),
                 autonomy: AutonomyPosture::Yolo,
@@ -156,7 +156,7 @@ fn an_emitted_condition_is_persisted_routed_and_counts_toward_needs_you() {
     let bead = create_bead(&mut db, "k3", &project, &goal);
     db.apply_command(
         &key("emit"),
-        &CommandKind::EmitCondition {
+        &EntityCommand::EmitCondition {
             project: project.clone(),
             kind: ConditionKind::Question,
             on: EntityRef::Bead(bead),
@@ -179,7 +179,7 @@ fn a_trigger_resolves_only_the_matching_open_condition() {
     for (k, bead) in [("ea", &a), ("eb", &b)] {
         db.apply_command(
             &key(k),
-            &CommandKind::EmitCondition {
+            &EntityCommand::EmitCondition {
                 project: project.clone(),
                 kind: ConditionKind::Question,
                 on: EntityRef::Bead(bead.clone()),
@@ -192,7 +192,7 @@ fn a_trigger_resolves_only_the_matching_open_condition() {
     // Resolve keyed to bead A only.
     db.apply_command(
         &key("res-a"),
-        &CommandKind::ResolveCondition {
+        &EntityCommand::ResolveCondition {
             project: project.clone(),
             trigger: AutoResolveTrigger::AnswerProvided,
             on: EntityRef::Bead(a.clone()),
@@ -212,7 +212,7 @@ fn re_delivering_a_trigger_is_a_noop_and_inbox_auto_clears() {
     let bead = create_bead(&mut db, "k3", &project, &goal);
     db.apply_command(
         &key("emit"),
-        &CommandKind::EmitCondition {
+        &EntityCommand::EmitCondition {
             project: project.clone(),
             kind: ConditionKind::Question,
             on: EntityRef::Bead(bead.clone()),
@@ -224,7 +224,7 @@ fn re_delivering_a_trigger_is_a_noop_and_inbox_auto_clears() {
     let r1 = db
         .apply_command(
             &key("res1"),
-            &CommandKind::ResolveCondition {
+            &EntityCommand::ResolveCondition {
                 project: project.clone(),
                 trigger: AutoResolveTrigger::AnswerProvided,
                 on: EntityRef::Bead(bead.clone()),
@@ -238,7 +238,7 @@ fn re_delivering_a_trigger_is_a_noop_and_inbox_auto_clears() {
     let r2 = db
         .apply_command(
             &key("res2"),
-            &CommandKind::ResolveCondition {
+            &EntityCommand::ResolveCondition {
                 project: project.clone(),
                 trigger: AutoResolveTrigger::AnswerProvided,
                 on: EntityRef::Bead(bead),
@@ -367,7 +367,7 @@ fn a_cycle_introducing_dependency_is_rejected() {
     let ok = db
         .apply_command(
             &key("dep1"),
-            &CommandKind::AddBeadDependency {
+            &EntityCommand::AddBeadDependency {
                 project: project.clone(),
                 bead: a.clone(),
                 depends_on: b.clone(),
@@ -379,7 +379,7 @@ fn a_cycle_introducing_dependency_is_rejected() {
     let bad = db
         .apply_command(
             &key("dep2"),
-            &CommandKind::AddBeadDependency {
+            &EntityCommand::AddBeadDependency {
                 project: project.clone(),
                 bead: b.clone(),
                 depends_on: a.clone(),
@@ -399,7 +399,7 @@ fn ready_returns_only_unblocked_unassigned_beads() {
     let b = create_bead(&mut db, "k4", &project, &goal);
     db.apply_command(
         &key("dep"),
-        &CommandKind::AddBeadDependency {
+        &EntityCommand::AddBeadDependency {
             project: project.clone(),
             bead: b.clone(),
             depends_on: a.clone(),
@@ -418,7 +418,7 @@ fn ready_returns_only_unblocked_unassigned_beads() {
     // A done = status Done AND merge recorded.
     db.apply_command(
         &key("done"),
-        &CommandKind::SetBeadStatus {
+        &EntityCommand::SetBeadStatus {
             project: project.clone(),
             bead: a.clone(),
             status: DomainStatusKind::Done,
@@ -437,7 +437,7 @@ fn ready_returns_only_unblocked_unassigned_beads() {
     // Assigning B removes it from ready.
     db.apply_command(
         &key("assign"),
-        &CommandKind::AssignBead {
+        &EntityCommand::AssignBead {
             project: project.clone(),
             bead: b.clone(),
             run: Some(RunId::new("r9")),
@@ -458,7 +458,7 @@ fn the_review_round_counter_is_authoritative_and_survives_rebuild() {
     for round in ["1", "2"] {
         db.apply_command(
             &key(&format!("rev{round}")),
-            &CommandKind::SetBeadStatus {
+            &EntityCommand::SetBeadStatus {
                 project: project.clone(),
                 bead: bead.clone(),
                 status: DomainStatusKind::Reviewing,
@@ -467,7 +467,7 @@ fn the_review_round_counter_is_authoritative_and_survives_rebuild() {
         .unwrap();
         db.apply_command(
             &key(&format!("build{round}")),
-            &CommandKind::SetBeadStatus {
+            &EntityCommand::SetBeadStatus {
                 project: project.clone(),
                 bead: bead.clone(),
                 status: DomainStatusKind::Building,
@@ -493,7 +493,7 @@ fn inbox_rebuild_equals_incremental() {
     // Emit two, resolve one — the live (incremental) Inbox.
     db.apply_command(
         &key("ea"),
-        &CommandKind::EmitCondition {
+        &EntityCommand::EmitCondition {
             project: project.clone(),
             kind: ConditionKind::Question,
             on: EntityRef::Bead(a.clone()),
@@ -503,7 +503,7 @@ fn inbox_rebuild_equals_incremental() {
     .unwrap();
     db.apply_command(
         &key("eb"),
-        &CommandKind::EmitCondition {
+        &EntityCommand::EmitCondition {
             project: project.clone(),
             kind: ConditionKind::Blocked,
             on: EntityRef::Bead(b.clone()),
@@ -513,7 +513,7 @@ fn inbox_rebuild_equals_incremental() {
     .unwrap();
     db.apply_command(
         &key("ra"),
-        &CommandKind::ResolveCondition {
+        &EntityCommand::ResolveCondition {
             project: project.clone(),
             trigger: AutoResolveTrigger::AnswerProvided,
             on: EntityRef::Bead(a),
