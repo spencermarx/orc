@@ -77,6 +77,8 @@ fn client_messages() -> Vec<ClientMessage> {
                 project: orc_protocol::domain::ProjectId::new("p1"),
                 goal: orc_protocol::domain::GoalId::new("g1"),
                 title: "wire it up".into(),
+                description: "wire the seam".into(),
+                acceptance_criteria: "it spawns".into(),
             }),
         }),
         ClientMessage::Query(Query {

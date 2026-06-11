@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::agent::EntityRef;
-use super::entity::AutonomyPosture;
+use super::entity::{AutonomyPosture, BeadProvision, ProjectKind};
 use super::ids::{BeadId, GoalId, ProjectId, RunId, WorkspaceId};
 use super::phase::LifecyclePhase;
 use super::status::DomainStatusKind;
@@ -20,6 +20,14 @@ pub struct ProjectView {
     pub workspace: WorkspaceId,
     pub name: String,
     pub autonomy: AutonomyPosture,
+    /// The typed project-class discriminant — the system project is typed, never magic-id'd.
+    pub kind: ProjectKind,
+    /// The repository root (absent only on the system project — schema-enforced).
+    pub repo_path: Option<String>,
+    /// Where per-bead worktrees are provisioned (absent only on the system project).
+    pub worktree_root: Option<String>,
+    /// The base branch goal branches fork from.
+    pub default_branch: String,
 }
 
 /// A goal row snapshot.
@@ -39,9 +47,14 @@ pub struct BeadView {
     pub goal: GoalId,
     pub project: ProjectId,
     pub title: String,
+    pub description: String,
+    pub acceptance_criteria: String,
     pub status: DomainStatusKind,
     /// The run working it, if assigned.
     pub assignee: Option<RunId>,
+    /// The recorded branch/worktree identity — `None` until provisioned (a typed state: a merge
+    /// before provisioning is unrepresentable; consumers read this record, never recompute).
+    pub provision: Option<BeadProvision>,
     /// Whether its branch has been ff-merged (the second half of the cross-system "done" definition).
     pub merged: bool,
 }

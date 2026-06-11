@@ -30,15 +30,17 @@ pub mod work;
 pub use activity::{topic_key, Appended};
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use git::{
-    reconcilable_ff_merge, reconcile_merges, GitError, GitTopology, MergeIntent, MergeOutcome,
+    bead_identity, reconcilable_ff_merge, reconcile_merges, GitError, GitTopology, MergeIntent,
+    MergeOutcome,
 };
 pub use migrate::{SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID};
+pub use model::RepoLocation;
 pub use projection::InboxItem;
 pub use seam::{AppendedEvent, Applied};
 pub use work::{ReadyBead, WorkTracking};
 
-/// The current write-schema version applied by [`Db::migrate`] (Phase 2 → 2).
-pub const SCHEMA_VERSION: i64 = 2;
+/// The current write-schema version applied by [`Db::migrate`] (the live-execution model → 3).
+pub const SCHEMA_VERSION: i64 = 3;
 
 /// A journaled prompt-delivery intent (Phase-1 §6). Recorded pending before the prompt is sent and
 /// acked only on observed consumption, so a crash mid-write replays it exactly once.
@@ -238,7 +240,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn migrate_reaches_schema_v2_and_is_idempotent() {
+    fn migrate_reaches_the_target_schema_and_is_idempotent() {
         let mut db = Db::open_in_memory().unwrap();
         assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
         db.migrate().unwrap();
@@ -325,7 +327,8 @@ mod tests {
         // A second project under the same workspace.
         db.conn
             .execute(
-                "INSERT INTO project (id, workspace, name, autonomy) VALUES ('proj-b', ?1, 'b', 'Yolo')",
+                "INSERT INTO project (id, workspace, name, autonomy, kind, repo_path, worktree_root)
+                 VALUES ('proj-b', ?1, 'b', 'Yolo', 'real', '/tmp/repo', '/tmp/worktrees')",
                 [SYSTEM_WORKSPACE_ID],
             )
             .unwrap();

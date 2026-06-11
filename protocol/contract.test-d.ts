@@ -66,6 +66,8 @@ const toDaemon: ClientMessage[] = [
         project: "p1",
         goal: "g1",
         title: "wire it up",
+        description: "wire the seam",
+        acceptance_criteria: "it spawns",
       },
     },
   },

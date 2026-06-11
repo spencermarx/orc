@@ -19,7 +19,7 @@ use ts_rs::TS;
 
 use super::agent::{AgentRole, EntityRef, Harness};
 use super::condition::{AutoResolveTrigger, ConditionKind};
-use super::entity::AutonomyPosture;
+use super::entity::{AutonomyPosture, InvolveOverrides};
 use super::ids::{BeadId, GoalId, ProjectId, RunId, WorkspaceId};
 use super::phase::LifecyclePhase;
 use super::status::DomainStatusKind;
@@ -184,24 +184,38 @@ impl AgentCommandTag {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "command")]
 pub enum EntityCommand {
-    /// Create a project under a workspace.
+    /// Create a project under a workspace, naming the repository it orchestrates. (A created
+    /// project is always `ProjectKind::Real` — the reserved system project is seeded, never
+    /// created over the wire.)
     CreateProject {
         workspace: WorkspaceId,
         name: String,
         autonomy: AutonomyPosture,
+        /// The repository root.
+        repo_path: String,
+        /// Where per-bead worktrees are provisioned.
+        worktree_root: String,
+        /// The base branch goal branches fork from; absent → the documented default `main`
+        /// (resolved by the seam — the `ProjectCreated` event carries the resolved value).
+        default_branch: Option<String>,
     },
-    /// Create a goal in a project, on its own branch, at a starting phase.
+    /// Create a goal in a project, on its own branch, at a starting phase, with its optional
+    /// per-goal involve overrides (absent fields fall through to the project config default).
     CreateGoal {
         project: ProjectId,
         name: String,
         branch: String,
         phase: LifecyclePhase,
+        involve: InvolveOverrides,
     },
-    /// Create a bead (work item) under a goal.
+    /// Create a bead (work item) under a goal, carrying its work detail (3b's decomposition sets
+    /// these; the dispatch brief composes them).
     CreateBead {
         project: ProjectId,
         goal: GoalId,
         title: String,
+        description: String,
+        acceptance_criteria: String,
     },
     /// Advance a goal to a lifecycle phase.
     SetGoalPhase {
@@ -348,17 +362,23 @@ mod tests {
                 workspace: WorkspaceId::new("w1"),
                 name: "orc".into(),
                 autonomy: AutonomyPosture::Interactive,
+                repo_path: "/repos/orc".into(),
+                worktree_root: "/repos/orc-worktrees".into(),
+                default_branch: None,
             },
             EntityCommand::CreateGoal {
                 project: ProjectId::new("p1"),
                 name: "fix-auth".into(),
                 branch: "goal/fix-auth".into(),
                 phase: LifecyclePhase::Build,
+                involve: InvolveOverrides::default(),
             },
             EntityCommand::CreateBead {
                 project: ProjectId::new("p1"),
                 goal: GoalId::new("g1"),
                 title: "wire it up".into(),
+                description: "wire the seam".into(),
+                acceptance_criteria: "it spawns".into(),
             },
             EntityCommand::SetGoalPhase {
                 project: ProjectId::new("p1"),

@@ -177,7 +177,8 @@ mod tests {
         let mut conn = Connection::open_in_memory().unwrap();
         migrate::run(&mut conn).unwrap();
         conn.execute(
-            "INSERT INTO project (id, workspace, name, autonomy) VALUES ('p1', ?1, 'p', 'Yolo')",
+            "INSERT INTO project (id, workspace, name, autonomy, kind, repo_path, worktree_root)
+             VALUES ('p1', ?1, 'p', 'Yolo', 'real', '/tmp/repo', '/tmp/worktrees')",
             [migrate::SYSTEM_WORKSPACE_ID],
         )
         .unwrap();

@@ -62,6 +62,7 @@ fn seeded(config: OrchestrationConfig, phase: LifecyclePhase, beads: &[&str]) ->
             name: "g".into(),
             branch: "goal/g".into(),
             phase,
+            involve: Default::default(),
         }),
     )
     .0;
@@ -73,6 +74,8 @@ fn seeded(config: OrchestrationConfig, phase: LifecyclePhase, beads: &[&str]) ->
                 goal: gid(),
                 project: pid(),
                 title: format!("bead {b}"),
+                description: format!("description of {b}"),
+                acceptance_criteria: format!("acceptance for {b}"),
             }),
         )
         .0;
@@ -263,6 +266,7 @@ fn ready_beads_dispatch_engineers_under_the_cap_and_throttle_over_it() {
                 name: "g".into(),
                 branch: "goal/g".into(),
                 phase: LifecyclePhase::Dispatch,
+                involve: Default::default(),
             }),
         )
         .0;
@@ -273,6 +277,8 @@ fn ready_beads_dispatch_engineers_under_the_cap_and_throttle_over_it() {
                 goal: gid(),
                 project: pid(),
                 title: b.into(),
+                description: String::new(),
+                acceptance_criteria: String::new(),
             }),
         )
         .0;

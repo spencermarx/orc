@@ -13,16 +13,16 @@
 - [x] 1.4 **Persona at launch**: the typed `PersonaRef::Role|Named` selector on the launch carrier; default Role resolution `{project}/.orc/{role}.md` > `personas/{role}.md`, additive; the hardcoded `persona: None` removed. The carrier also accepts the launch knobs (yolo/agent flags, template — seeded later by config-resolution).
 
 ## 2. Domain model + wire (entity / command / event / view)
-- [ ] 2.1 `Entity::Project` gains **`repo_path`**, **`worktree_root`**, **`default_branch`**; `CreateProject` + `ProjectCreated` mirror them; `ProjectView` surfaces them.
-- [ ] 2.2 `Entity::Bead` gains **`description`** + **`acceptance_criteria`**; `CreateBead` + `BeadCreated` mirror them; `BeadView` surfaces them.
-- [ ] 2.3 `Goal`/`CreateGoal`/`GoalCreated` gain the optional **per-goal involve overrides** (plan/goal-review/delivery).
-- [ ] 2.4 The bead **identity rule as the generator** (one shared helper: `orc/bead/<bead_id>`; `<worktree_root>/<bead_id>`); the **record is authoritative** (see §4.2).
-- [ ] 2.5 Regenerate `ts-rs`; **drift + round-trip + `never`-default** gates green (both directions).
+- [x] 2.1 `Entity::Project` gains **`repo_path`**, **`worktree_root`**, **`default_branch`**; `CreateProject` + `ProjectCreated` mirror them; `ProjectView` surfaces them.
+- [x] 2.2 `Entity::Bead` gains **`description`** + **`acceptance_criteria`**; `CreateBead` + `BeadCreated` mirror them; `BeadView` surfaces them.
+- [x] 2.3 `Goal`/`CreateGoal`/`GoalCreated` gain the optional **per-goal involve overrides** (plan/goal-review/delivery).
+- [x] 2.4 The bead **identity rule as the generator** (one shared helper: `orc/bead/<bead_id>`; `<worktree_root>/<bead_id>`); the **record is authoritative** (see §4.2).
+- [x] 2.5 Regenerate `ts-rs`; **drift + round-trip + `never`-default** gates green (both directions).
 
 ## 3. Store (v3 migration + populate)
-- [ ] 3.1 The contiguous **`Step{version:3}`**: project `repo_path`/`worktree_root` (nullable) + `default_branch NOT NULL DEFAULT 'main'` + the **`kind` discriminant** (`system|real`, backfill `proj-system`, the table CHECK "real ⇒ has repo"); bead `description`/`acceptance_criteria` + nullable **`branch`**/**`worktree`**; goal involve-override carriers. **Do not edit step 2.**
-- [ ] 3.2 Bump **`SCHEMA_VERSION`→3**; update the v2-hardcoded tests.
-- [ ] 3.3 The command seam builds events/rows/views with the new fields; tested on a fresh DB and a prior-schema v2 DB through the deployed boot order; `migrations/CHANGELOG.md` entry.
+- [x] 3.1 The contiguous **`Step{version:3}`**: project `repo_path`/`worktree_root` (nullable) + `default_branch NOT NULL DEFAULT 'main'` + the **`kind` discriminant** (`system|real`, backfill `proj-system`, the table CHECK "real ⇒ has repo"); bead `description`/`acceptance_criteria` + nullable **`branch`**/**`worktree`**; goal involve-override carriers. **Do not edit step 2.**
+- [x] 3.2 Bump **`SCHEMA_VERSION`→3**; update the v2-hardcoded tests.
+- [x] 3.3 The command seam builds events/rows/views with the new fields; tested on a fresh DB and a prior-schema v2 DB through the deployed boot order; `migrations/CHANGELOG.md` entry.
 
 ## 4. Live git-execution path
 - [ ] 4.1 The fold emits **`GitOp::CreateGoalBranch`** (goal create, off `default_branch`) and **`GitOp::CreateBeadWorktree`** (bead Setup/dispatch, off the goal branch).

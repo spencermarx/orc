@@ -15,11 +15,11 @@ use std::collections::BTreeMap;
 
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutoResolveTrigger, BeadId, CommandKind, ConditionKind,
-    DomainStatusKind, EntityCommand, EntityRef, EventKind, FoundKind, GoalId, LifecyclePhase,
-    ProjectId, RunId, WorkerSignal,
+    DomainStatusKind, EntityCommand, EntityRef, EventKind, FoundKind, GoalId, InvolveChoice,
+    InvolveOverrides, LifecyclePhase, ProjectId, RunId, WorkerSignal,
 };
 
-use crate::config::OrchestrationConfig;
+use crate::config::{Hook, InvolveGate, OrchestrationConfig};
 use crate::fold::{EngineCommand, GitOp, MergeAttempt, ReviewVerdict};
 use crate::phase_action::PhaseAction;
 
@@ -39,6 +39,9 @@ struct ProjectOrch {
 struct GoalOrch {
     project: ProjectId,
     phase: LifecyclePhase,
+    /// The per-goal involve overrides (from `GoalCreated`); a present field beats the project
+    /// config default at its lifecycle moment.
+    involve: InvolveOverrides,
     /// The captain run inhabiting the goal (learned from its signals) — the recipient of the routed
     /// delivery pipeline, when known.
     run: Option<RunId>,
@@ -57,6 +60,9 @@ struct BeadOrch {
     project: ProjectId,
     goal: GoalId,
     title: String,
+    /// The bead's work detail (from `BeadCreated`) — the dispatch brief composes it.
+    description: String,
+    acceptance_criteria: String,
     status: DomainStatusKind,
     /// The engineer run working it (learned from `BeadAssigned`); `None` until dispatched + assigned.
     assignee: Option<RunId>,
@@ -236,11 +242,20 @@ fn set_goal_phase(project: &ProjectId, goal: &GoalId, phase: LifecyclePhase) -> 
     }))
 }
 
-fn create_bead(project: &ProjectId, goal: &GoalId, title: String) -> EngineCommand {
+fn create_bead(
+    project: &ProjectId,
+    goal: &GoalId,
+    title: String,
+    description: String,
+) -> EngineCommand {
     EngineCommand::Domain(CommandKind::Entity(EntityCommand::CreateBead {
         project: project.clone(),
         goal: goal.clone(),
         title,
+        description,
+        // Fold-created beads (discoveries, correctives) carry no acceptance criteria of their own;
+        // 3b's decomposition is what authors them.
+        acceptance_criteria: String::new(),
     }))
 }
 
@@ -300,6 +315,7 @@ pub fn activity(
             goal,
             project: p,
             phase,
+            involve,
             ..
         } => {
             orch.goals.insert(
@@ -307,6 +323,7 @@ pub fn activity(
                 GoalOrch {
                     project: p,
                     phase,
+                    involve,
                     run: None,
                     goal_review_round: 0,
                     delivery_pending: false,
@@ -320,6 +337,8 @@ pub fn activity(
             goal,
             project: p,
             title,
+            description,
+            acceptance_criteria,
         } => {
             orch.beads.insert(
                 bead,
@@ -327,6 +346,8 @@ pub fn activity(
                     project: p,
                     goal,
                     title,
+                    description,
+                    acceptance_criteria,
                     status: DomainStatusKind::Pending,
                     assignee: None,
                     merged: false,
@@ -439,6 +460,7 @@ fn on_enter_phase(
         return vec![];
     };
     let project = g.project.clone();
+    let involve = g.involve.clone();
     let action = PhaseAction::for_phase(phase);
     let config = config_for(orch, &project);
     let on = EntityRef::Goal(goal.clone());
@@ -459,12 +481,15 @@ fn on_enter_phase(
     match action.condition {
         // Delivery is a rich handler (configured pipeline vs manual presentation + GOAL_COMPLETE).
         Some(ConditionKind::Delivery) => cmds.extend(deliver(orch, &goal)),
-        // A per-goal involve-me gate (Plan): pause + raise the condition unless explicitly opted out.
+        // A per-goal involve-me gate (Plan): pause + raise the condition unless explicitly opted
+        // out — a per-goal override beats the project config default.
         Some(kind) if action.involve.is_some() => {
             let pauses = match action.involve {
-                Some(crate::phase_action::InvolveMoment::Plan) => config.involve_in_plan.pauses(),
+                Some(crate::phase_action::InvolveMoment::Plan) => {
+                    involve_gate(involve.plan.as_ref(), &config.involve_in_plan).pauses()
+                }
                 Some(crate::phase_action::InvolveMoment::Delivery) => {
-                    config.involve_in_delivery.pauses()
+                    involve_gate(involve.delivery.as_ref(), &config.involve_in_delivery).pauses()
                 }
                 None => true,
             };
@@ -682,7 +707,7 @@ fn found(
 ) -> Vec<EngineCommand> {
     match kind {
         FoundKind::OutOfScope => {
-            let mut cmds = vec![create_bead(project, goal, detail.clone())];
+            let mut cmds = vec![create_bead(project, goal, detail.clone(), detail.clone())];
             cmds.extend(safety_net(
                 project,
                 &EntityRef::Bead(bead.clone()),
@@ -835,7 +860,12 @@ fn goal_reviewed(
             } else {
                 // Corrective beads embed the feedback; re-dispatch, then re-review.
                 vec![
-                    create_bead(&project, &goal, corrective_title(&feedback)),
+                    create_bead(
+                        &project,
+                        &goal,
+                        corrective_title(&feedback),
+                        feedback.clone(),
+                    ),
                     set_goal_phase(&project, &goal, LifecyclePhase::Dispatch),
                 ]
             }
@@ -1111,9 +1141,11 @@ fn deliver(orch: &mut OrchestrationState, goal: &GoalId) -> Vec<EngineCommand> {
         return vec![];
     }
     let project = g.project.clone();
+    let delivery_override = g.involve.delivery.clone();
     let config = config_for(orch, &project);
     let on = EntityRef::Goal(goal.clone());
-    let auto = config.delivery.is_set() && !config.involve_in_delivery.pauses();
+    let auto = config.delivery.is_set()
+        && !involve_gate(delivery_override.as_ref(), &config.involve_in_delivery).pauses();
     if auto {
         // Configured + opted out → execute now (route the pipeline to the captain) + complete.
         execute_delivery(orch, goal)
@@ -1170,6 +1202,20 @@ fn execute_delivery(orch: &mut OrchestrationState, goal: &GoalId) -> Vec<EngineC
 
 fn config_for(orch: &OrchestrationState, project: &ProjectId) -> OrchestrationConfig {
     orch.config(project)
+}
+
+/// Resolve an involve gate at a lifecycle moment: a present per-goal override beats the project
+/// config default (the typed `InvolveChoice` maps onto the engine's `InvolveGate` — pure data, the
+/// fold parses nothing).
+fn involve_gate(choice: Option<&InvolveChoice>, default: &InvolveGate) -> InvolveGate {
+    match choice {
+        None => default.clone(),
+        Some(InvolveChoice::Always) => InvolveGate::Always,
+        Some(InvolveChoice::Never) => InvolveGate::Never,
+        Some(InvolveChoice::Conditional { condition }) => {
+            InvolveGate::Conditional(Hook::new(condition.clone()))
+        }
+    }
 }
 
 fn status_of(orch: &OrchestrationState, on: &EntityRef) -> Option<DomainStatusKind> {

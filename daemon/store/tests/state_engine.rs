@@ -26,6 +26,9 @@ fn create_project(db: &mut Db, k: &str) -> ProjectId {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "proj".into(),
                 autonomy: AutonomyPosture::Interactive,
+                repo_path: "/tmp/repo".into(),
+                worktree_root: "/tmp/worktrees".into(),
+                default_branch: None,
             },
         )
         .unwrap();
@@ -45,6 +48,7 @@ fn create_goal(db: &mut Db, k: &str, project: &ProjectId) -> GoalId {
                 name: "g".into(),
                 branch: "goal/g".into(),
                 phase: LifecyclePhase::Build,
+                involve: Default::default(),
             },
         )
         .unwrap();
@@ -62,6 +66,8 @@ fn create_bead(db: &mut Db, k: &str, project: &ProjectId, goal: &GoalId) -> Bead
                 project: project.clone(),
                 goal: goal.clone(),
                 title: "b".into(),
+                description: "build it".into(),
+                acceptance_criteria: "it works".into(),
             },
         )
         .unwrap();
@@ -72,6 +78,125 @@ fn create_bead(db: &mut Db, k: &str, project: &ProjectId, goal: &GoalId) -> Bead
 }
 
 // ── §2 command seam ────────────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn created_entities_carry_the_live_execution_fields_end_to_end() {
+    let mut db = db();
+    // CreateProject → ProjectCreated (resolved default branch) → typed 'real' row → view.
+    let r = db
+        .apply_command(
+            &key("p-fields"),
+            &EntityCommand::CreateProject {
+                workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
+                name: "fields".into(),
+                autonomy: AutonomyPosture::Yolo,
+                repo_path: "/repos/fields".into(),
+                worktree_root: "/repos/fields-wt".into(),
+                default_branch: None, // → the documented 'main', resolved by the seam
+            },
+        )
+        .unwrap();
+    let project = match &r.deltas[0].event {
+        EventKind::ProjectCreated {
+            project,
+            repo_path,
+            worktree_root,
+            default_branch,
+            ..
+        } => {
+            assert_eq!(repo_path, "/repos/fields");
+            assert_eq!(worktree_root, "/repos/fields-wt");
+            assert_eq!(default_branch, "main", "the event carries the RESOLVED default");
+            project.clone()
+        }
+        other => panic!("expected ProjectCreated, got {other:?}"),
+    };
+    let view = db
+        .projects()
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == project)
+        .unwrap();
+    assert_eq!(view.kind, orc_protocol::domain::ProjectKind::Real);
+    assert_eq!(view.repo_path.as_deref(), Some("/repos/fields"));
+    assert_eq!(view.worktree_root.as_deref(), Some("/repos/fields-wt"));
+    assert_eq!(view.default_branch, "main");
+    // The git-location accessor keys off the typed discriminant; the system project yields None.
+    let loc = db.project_git(&project).unwrap().expect("real has a repo");
+    assert_eq!(loc.default_branch, "main");
+    assert!(db
+        .project_git(&ProjectId::new(orc_store::SYSTEM_PROJECT_ID))
+        .unwrap()
+        .is_none());
+
+    // CreateGoal → GoalCreated carries the involve overrides (the gates' carrier).
+    let involve = orc_protocol::domain::InvolveOverrides {
+        plan: Some(orc_protocol::domain::InvolveChoice::Never),
+        goal_review: None,
+        delivery: Some(orc_protocol::domain::InvolveChoice::Always),
+    };
+    let r = db
+        .apply_command(
+            &key("g-fields"),
+            &EntityCommand::CreateGoal {
+                project: project.clone(),
+                name: "g".into(),
+                branch: "orc/goal/g".into(),
+                phase: LifecyclePhase::Build,
+                involve: involve.clone(),
+            },
+        )
+        .unwrap();
+    let goal = match &r.deltas[0].event {
+        EventKind::GoalCreated {
+            goal,
+            involve: carried,
+            ..
+        } => {
+            assert_eq!(carried, &involve);
+            goal.clone()
+        }
+        other => panic!("expected GoalCreated, got {other:?}"),
+    };
+    assert_eq!(db.goal_branch(&goal).unwrap().as_deref(), Some("orc/goal/g"));
+
+    // CreateBead → BeadCreated carries the detail → row → view (provision None until provisioned).
+    let r = db
+        .apply_command(
+            &key("b-fields"),
+            &EntityCommand::CreateBead {
+                project: project.clone(),
+                goal: goal.clone(),
+                title: "wire it".into(),
+                description: "wire the live path".into(),
+                acceptance_criteria: "the engineer spawns".into(),
+            },
+        )
+        .unwrap();
+    let bead = match &r.deltas[0].event {
+        EventKind::BeadCreated {
+            bead,
+            description,
+            acceptance_criteria,
+            ..
+        } => {
+            assert_eq!(description, "wire the live path");
+            assert_eq!(acceptance_criteria, "the engineer spawns");
+            bead.clone()
+        }
+        other => panic!("expected BeadCreated, got {other:?}"),
+    };
+    let view = db
+        .beads(&goal)
+        .unwrap()
+        .into_iter()
+        .find(|b| b.id == bead)
+        .unwrap();
+    assert_eq!(view.description, "wire the live path");
+    assert_eq!(view.acceptance_criteria, "the engineer spawns");
+    assert_eq!(view.provision, None, "NULL = not-yet-provisioned (typed)");
+    assert_eq!(db.bead_provision(&bead).unwrap(), None);
+}
 
 #[test]
 fn creating_an_entity_writes_a_row_and_an_event_in_one_transaction() {
@@ -102,6 +227,9 @@ fn a_duplicate_command_after_restart_is_not_reapplied() {
                     workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                     name: "p".into(),
                     autonomy: AutonomyPosture::Yolo,
+                    repo_path: "/tmp/repo".into(),
+                    worktree_root: "/tmp/worktrees".into(),
+                    default_branch: None,
                 },
             )
             .unwrap();
@@ -116,6 +244,9 @@ fn a_duplicate_command_after_restart_is_not_reapplied() {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "p".into(),
                 autonomy: AutonomyPosture::Yolo,
+                repo_path: "/tmp/repo".into(),
+                worktree_root: "/tmp/worktrees".into(),
+                default_branch: None,
             },
         )
         .unwrap();

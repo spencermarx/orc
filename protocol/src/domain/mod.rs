@@ -29,7 +29,9 @@ pub use condition::{
     AutoResolveTrigger, Condition, ConditionDescriptor, ConditionKind, NeedsYou, Routing,
     CONDITION_KINDS,
 };
-pub use entity::{AutonomyPosture, Entity};
+pub use entity::{
+    AutonomyPosture, BeadProvision, Entity, InvolveChoice, InvolveOverrides, ProjectKind,
+};
 pub use event::{EventKind, EventTag};
 pub use ids::{
     AgentId, BeadId, CommandId, ConditionId, EventId, GoalId, IdempotencyKey, ProjectId, RunId,

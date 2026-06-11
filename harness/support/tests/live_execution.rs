@@ -142,6 +142,9 @@ async fn create_hierarchy(
             workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
             name: "live".into(),
             autonomy,
+            repo_path: "/tmp/live-repo".into(),
+            worktree_root: "/tmp/live-worktrees".into(),
+            default_branch: None,
         }),
     )
     .await;
@@ -160,6 +163,7 @@ async fn create_hierarchy(
             name: "g".into(),
             branch: "orc/goal/g".into(),
             phase: LifecyclePhase::Build,
+            involve: Default::default(),
         }),
     )
     .await;
@@ -177,6 +181,8 @@ async fn create_hierarchy(
             project: project.clone(),
             goal: goal.clone(),
             title: "wire it up".into(),
+            description: "wire the live path end to end".into(),
+            acceptance_criteria: "the engineer spawns and works".into(),
         }),
     )
     .await;

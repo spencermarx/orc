@@ -66,6 +66,9 @@ fn make_project_goal_bead(db: &mut Db) -> (ProjectId, GoalId, BeadId) {
                 workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
                 name: "p".into(),
                 autonomy: AutonomyPosture::Yolo,
+                repo_path: "/tmp/repo".into(),
+                worktree_root: "/tmp/worktrees".into(),
+                default_branch: None,
             },
         )
         .unwrap()
@@ -83,6 +86,7 @@ fn make_project_goal_bead(db: &mut Db) -> (ProjectId, GoalId, BeadId) {
                 name: "g".into(),
                 branch: "goal/g".into(),
                 phase: LifecyclePhase::Build,
+                involve: Default::default(),
             },
         )
         .unwrap()
@@ -99,6 +103,8 @@ fn make_project_goal_bead(db: &mut Db) -> (ProjectId, GoalId, BeadId) {
                 project: p.clone(),
                 goal: g.clone(),
                 title: "b".into(),
+                description: "build it".into(),
+                acceptance_criteria: "it works".into(),
             },
         )
         .unwrap()

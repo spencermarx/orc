@@ -22,9 +22,10 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{params, OptionalExtension};
 use thiserror::Error;
 
-use orc_protocol::domain::{BeadId, ProjectId};
+use orc_protocol::domain::{BeadId, BeadProvision, GoalId, ProjectId};
 
-use crate::{ids, work, Db, Result};
+use crate::model::RepoLocation;
+use crate::{ids, model, work, Db, Result};
 
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -225,6 +226,22 @@ impl GitTopology {
     }
 }
 
+/// The deterministic bead identity rule — **the generator, never the authority**: branch
+/// `orc/bead/<bead_id>` off the goal branch, worktree `<worktree_root>/<bead_id>`. Provisioning
+/// resolves identity through this ONE helper and **records** it on the bead row in the same
+/// transaction; every consumer afterwards (launch-cwd, ff-merge/rebase, the merge-intent journal,
+/// reconcile) reads the record — so a later change to this rule (or to `worktree_root`) can never
+/// diverge an in-flight bead from its git reality.
+pub fn bead_identity(worktree_root: &Path, bead: &BeadId) -> BeadProvision {
+    BeadProvision {
+        branch: format!("orc/bead/{}", bead.as_str()),
+        worktree: worktree_root
+            .join(bead.as_str())
+            .to_string_lossy()
+            .into_owned(),
+    }
+}
+
 /// A recorded merge intent (the cross-system journal row).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeIntent {
@@ -239,6 +256,32 @@ pub struct MergeIntent {
 }
 
 impl Db {
+    /// A project's git location, keyed off the typed class discriminant — `None` for the system
+    /// project (never git-executed) or an unknown id.
+    pub fn project_git(&self, project: &ProjectId) -> Result<Option<RepoLocation>> {
+        model::project_git(&self.conn, project.as_str())
+    }
+
+    /// A goal's recorded branch (set at `CreateGoal`).
+    pub fn goal_branch(&self, goal: &GoalId) -> Result<Option<String>> {
+        model::goal_branch(&self.conn, goal.as_str())
+    }
+
+    /// A bead's **recorded** branch/worktree identity (`None` = not-yet-provisioned).
+    pub fn bead_provision(&self, bead: &BeadId) -> Result<Option<BeadProvision>> {
+        model::bead_provision(&self.conn, bead.as_str())
+    }
+
+    /// Record a bead's resolved identity at provision time (the rule generated it; this record is
+    /// authoritative from here on).
+    pub fn record_bead_provisioned(
+        &mut self,
+        bead: &BeadId,
+        provision: &BeadProvision,
+    ) -> Result<()> {
+        model::record_bead_provisioned(&self.conn, bead.as_str(), provision)
+    }
+
     /// Record a `merging` intent (phase one of the reconcilable merge), returning its id.
     pub fn record_merging(
         &mut self,

@@ -55,6 +55,79 @@ No schema or wire migrations precede this baseline. Subsequent phases append the
 
 ---
 
+## Live execution path — the typed project class + repo location + bead detail/identity (`SCHEMA_VERSION` 2 → 3)
+
+The `complete-live-execution-path` change closes the gap between the deployed orchestration fold and
+the real world: projects gain the repository location git ops execute against, beads gain their work
+detail and their **provision-recorded** branch/worktree identity, and goals gain the per-goal involve
+overrides. One contiguous `Step{version: 3}` (step 2 is untouched — an on-disk v2 database takes the
+v2→v3 path).
+
+### SCHEMA MIGRATIONS (applied automatically on daemon boot)
+
+#### `project` — Backfilled (table rebuild)
+
+**What:** `kind TEXT NOT NULL CHECK (kind IN ('system','real'))` — the **typed project class** — plus
+`repo_path`/`worktree_root` (nullable) and `default_branch TEXT NOT NULL DEFAULT 'main'`, with the
+table-level `CHECK (kind = 'system' OR (repo_path IS NOT NULL AND worktree_root IS NOT NULL))`.
+Added via the standard SQLite **table rebuild** (a CHECK cannot be `ALTER`ed in); the seeded
+`proj-system` row is backfilled `kind='system'` in the same step. **Why:** "a real project has a
+repo" becomes schema-enforced and the system-project exemption keys off a typed discriminant, not
+magic-id comparisons; `apply_git` builds its `GitTopology` from these columns and is never invoked
+for `kind='system'`. **Power-loss:** the rebuild + backfill run in the step's single transaction.
+The migration runner now brackets the steps with `PRAGMA foreign_keys=OFF` … `foreign_key_check` …
+`ON` (a pragma is a no-op inside a transaction), so the rebuild cannot orphan child references.
+**Rollback note:** a pre-v3 `real` row without a repo location fails the copy loudly — repo paths
+are never invented.
+
+#### `bead` — Additive
+
+**What:** `description` + `acceptance_criteria` (`TEXT NOT NULL DEFAULT ''`) — the work detail the
+dispatch brief composes — and the **provision-recorded** `branch`/`worktree` (nullable). **Why:**
+`NULL` = not-yet-provisioned is a typed state (merge-before-provision unrepresentable); after
+provisioning every consumer (launch-cwd, ff-merge/rebase, the merge-intent journal, reconcile) reads
+the **record**, never recomputes from the rule or `worktree_root`.
+
+#### `goal` — Additive
+
+**What:** `involve_plan` / `involve_goal_review` / `involve_delivery` (nullable typed
+`InvolveChoice`) — the per-goal involve-override carriers (`NULL` = the project config default).
+
+### WIRE-PROTOCOL CHANGES (regenerated from the domain model via ts-rs)
+
+#### `CommandKind` — Breaking (split by family) + Breaking (creation payloads)
+
+**What:** The command union is **split by family** — `CommandKind = Entity(EntityCommand) |
+AgentControl(AgentCommand)` under one wire wrapper (doubly discriminated: `family` → `command`),
+with companion `EntityCommandTag`/`AgentCommandTag` + `CommandFamily` (replacing the flat
+`CommandTag`). Routing an agent-control command to the store seam is now **unrepresentable**.
+New agent-control verbs: **`Approve{on}`** (releases a withheld Interactive gate) and
+**`ProvideAnswer{on,text}`** (answers an open QUESTION / clears a BLOCKED — the worker resumes);
+`Launch` gains the typed **`persona: PersonaRef`** selector. `CreateProject` gains
+`repo_path`/`worktree_root`/`default_branch?` (absent → `main`, resolved by the seam); `CreateGoal`
+gains `involve: InvolveOverrides`; `CreateBead` gains `description`/`acceptance_criteria`.
+**Client impact:** all command constructors change shape (`{"family":"…","command":"…",…}`).
+
+#### `EventKind` / views — Compatible (richer payloads)
+
+**What:** `ProjectCreated` carries the repo location + the **resolved** `default_branch`;
+`GoalCreated` carries the involve overrides; `BeadCreated` carries the work detail. `ProjectView`
+surfaces `kind: ProjectKind` ("system" | "real") + the repo location; `BeadView` surfaces the detail
+and the typed `provision: BeadProvision | null` record. **Resume/idempotency:** unchanged — the
+activity log stores the richer payloads under the same per-`(project, topic)` sequence.
+
+### OPERATIONAL CHANGES
+
+#### The launch carrier + persona resolution
+
+**What:** Every launch resolves its persona through the typed order
+(`{project}/.orc/{stem}.md` > `{personas_dir}/{stem}.md`, additive) — the personas directory comes
+from **`ORC_PERSONAS_DIR`** (default `personas/`). The orchestration default config template is
+supplied by the composition root (`ServeConfig::orch_base`) until config-resolution loads
+`.orc/config` per project. **Action:** none for defaults; set `ORC_PERSONAS_DIR` to relocate.
+
+---
+
 ## Phase 2 — State engine + domain persistence (`SCHEMA_VERSION` 1 → 2)
 
 Phase 2 turns the minimal Phase-0/1 store (a resume cursor + the write-intent journal) into the CQRS-lite

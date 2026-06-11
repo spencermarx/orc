@@ -35,9 +35,22 @@ const STEPS: &[Step] = &[
         name: "phase-2 state engine",
         up: step_2_state_engine,
     },
+    Step {
+        version: 3,
+        name: "live-execution model (typed project class, repo location, bead detail + identity)",
+        up: step_3_live_execution_model,
+    },
 ];
 
 /// Apply every pending step in order, each in its own transaction. Returns the version reached.
+///
+/// Foreign-key enforcement is disabled for the migration window (a `PRAGMA` is a no-op inside a
+/// transaction, so it must bracket the step transactions): a step may use the standard SQLite
+/// **table-rebuild** pattern (create-new → copy → drop-old → rename) to add table-level CHECKs,
+/// which would otherwise trip FK enforcement on the drop/rename. With FKs off, a rename does NOT
+/// rewrite children's `REFERENCES` clauses — they keep naming the (rebuilt) table. A
+/// `foreign_key_check` afterwards proves no orphaned reference was introduced before enforcement
+/// is restored.
 pub fn run(conn: &mut Connection) -> rusqlite::Result<i64> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY);",
@@ -47,6 +60,7 @@ pub fn run(conn: &mut Connection) -> rusqlite::Result<i64> {
         [],
         |r| r.get(0),
     )?;
+    conn.pragma_update(None, "foreign_keys", "OFF")?;
     for (expected, step) in (1i64..).zip(STEPS.iter()) {
         // Steps are a contiguous 1.. sequence; a gap/dupe is a programming error caught in tests.
         debug_assert_eq!(
@@ -63,6 +77,19 @@ pub fn run(conn: &mut Connection) -> rusqlite::Result<i64> {
             )?;
             tx.commit()?;
         }
+    }
+    let violations: i64 =
+        conn.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+            r.get(0)
+        })?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    if violations > 0 {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT),
+            Some(format!(
+                "migration left {violations} orphaned foreign-key reference(s)"
+            )),
+        ));
     }
     Ok(STEPS.last().map(|s| s.version).unwrap_or(0))
 }
@@ -240,30 +267,201 @@ fn step_2_state_engine(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Step 3 — the live-execution model: the **typed project class** (`kind ∈ {system, real}`) + the
+/// repository location (`repo_path`/`worktree_root` nullable, `default_branch` defaulted `main`)
+/// with the table-level CHECK "a real project has a repo" — added via the standard SQLite
+/// **table-rebuild** (a CHECK cannot be `ALTER`ed in), the seeded `proj-system` row backfilled
+/// `system` in the same step; the bead **work detail** (`description`/`acceptance_criteria`) and
+/// the **provision-recorded** identity (`branch`/`worktree`, NULL = not-yet-provisioned — a typed
+/// state making merge-before-provision unrepresentable); the goal **involve-override** carriers.
+fn step_3_live_execution_model(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE project_v3 (
+             id             TEXT PRIMARY KEY,
+             workspace      TEXT NOT NULL REFERENCES workspace(id),
+             name           TEXT NOT NULL,
+             autonomy       TEXT NOT NULL,             -- AutonomyPosture: 'Yolo' | 'Interactive'
+             kind           TEXT NOT NULL CHECK (kind IN ('system','real')),
+             repo_path      TEXT,                      -- nullable: the system project has no repo
+             worktree_root  TEXT,                      -- nullable: the system project has no repo
+             default_branch TEXT NOT NULL DEFAULT 'main',
+             CHECK (kind = 'system' OR (repo_path IS NOT NULL AND worktree_root IS NOT NULL))
+         );",
+    )?;
+    // Copy + backfill: the reserved system row is typed 'system'; anything else is 'real' (a
+    // pre-v3 real row without a repo would violate the CHECK loudly — repo paths are never invented).
+    conn.execute(
+        "INSERT INTO project_v3 (id, workspace, name, autonomy, kind)
+             SELECT id, workspace, name, autonomy,
+                    CASE WHEN id = ?1 THEN 'system' ELSE 'real' END
+             FROM project",
+        [SYSTEM_PROJECT_ID],
+    )?;
+    conn.execute_batch(
+        "DROP TABLE project;
+         ALTER TABLE project_v3 RENAME TO project;
+
+         -- Bead work detail + the provision-recorded identity (NULL until provisioned).
+         ALTER TABLE bead ADD COLUMN description TEXT NOT NULL DEFAULT '';
+         ALTER TABLE bead ADD COLUMN acceptance_criteria TEXT NOT NULL DEFAULT '';
+         ALTER TABLE bead ADD COLUMN branch TEXT;
+         ALTER TABLE bead ADD COLUMN worktree TEXT;
+
+         -- Per-goal involve-override carriers (NULL = the project config default applies).
+         ALTER TABLE goal ADD COLUMN involve_plan TEXT;
+         ALTER TABLE goal ADD COLUMN involve_goal_review TEXT;
+         ALTER TABLE goal ADD COLUMN involve_delivery TEXT;",
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn target_is_two() {
-        assert_eq!(target_version(), 2);
+    fn target_is_three() {
+        assert_eq!(target_version(), 3);
     }
 
     #[test]
     fn fresh_db_migrates_straight_to_target() {
         let mut conn = Connection::open_in_memory().unwrap();
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 2);
+        assert_eq!(reached, 3);
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(v, 2);
+        assert_eq!(v, 3);
     }
 
     #[test]
-    fn boots_a_v1_database_to_v2_applying_only_pending_steps() {
+    fn v3_types_the_system_project_and_enforces_real_has_repo() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run(&mut conn).unwrap();
+        // The seeded system row was backfilled to the typed discriminant in the same step.
+        let (kind, repo): (String, Option<String>) = conn
+            .query_row(
+                "SELECT kind, repo_path FROM project WHERE id = ?1",
+                [SYSTEM_PROJECT_ID],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(kind, "system");
+        assert_eq!(repo, None);
+        // A 'real' project without a repo location violates the table CHECK — the illegal state is
+        // unrepresentable at the schema, not prose-forbidden.
+        let err = conn.execute(
+            "INSERT INTO project (id, workspace, name, autonomy, kind)
+             VALUES ('p-bad', ?1, 'bad', 'Yolo', 'real')",
+            [SYSTEM_WORKSPACE_ID],
+        );
+        assert!(err.is_err(), "real ⇒ has repo must be schema-enforced");
+        // An unknown kind is rejected by the discriminant CHECK.
+        let err = conn.execute(
+            "INSERT INTO project (id, workspace, name, autonomy, kind, repo_path, worktree_root)
+             VALUES ('p-odd', ?1, 'odd', 'Yolo', 'imaginary', '/r', '/w')",
+            [SYSTEM_WORKSPACE_ID],
+        );
+        assert!(err.is_err(), "kind is a closed discriminant");
+        // A well-formed real project inserts cleanly with the defaulted base branch.
+        conn.execute(
+            "INSERT INTO project (id, workspace, name, autonomy, kind, repo_path, worktree_root)
+             VALUES ('p-ok', ?1, 'ok', 'Yolo', 'real', '/r', '/w')",
+            [SYSTEM_WORKSPACE_ID],
+        )
+        .unwrap();
+        let branch: String = conn
+            .query_row(
+                "SELECT default_branch FROM project WHERE id = 'p-ok'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(branch, "main");
+    }
+
+    #[test]
+    fn an_on_disk_v2_database_boots_through_db_open() {
+        // The deployed boot order end to end: migrate-write → integrity-check → rebuild-read.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("orc.sqlite");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);")
+                .unwrap();
+            step_1_baseline(&conn).unwrap();
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+                .unwrap();
+            step_2_state_engine(&conn).unwrap();
+            conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
+                .unwrap();
+        }
+        let db = crate::Db::open(&path).unwrap();
+        assert_eq!(db.schema_version().unwrap(), crate::SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn boots_an_on_disk_v2_database_to_v3_idempotently() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Simulate an on-disk v2 database: steps 1+2 applied (step 2 is NEVER edited — an on-disk
+        // v2 DB must take the v2→v3 path).
+        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);")
+            .unwrap();
+        step_1_baseline(&conn).unwrap();
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (1)", [])
+            .unwrap();
+        step_2_state_engine(&conn).unwrap();
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (2)", [])
+            .unwrap();
+        // A v2-era goal + bead must survive the v3 column adds with sound defaults.
+        conn.execute(
+            "INSERT INTO goal (id, project_id, name, branch, phase)
+             VALUES ('g1', ?1, 'g', 'orc/goal/g', 'Build')",
+            [SYSTEM_PROJECT_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bead (id, project_id, goal_id, title, status, assignee, merged_sha)
+             VALUES ('b1', ?1, 'g1', 't', 'Pending', NULL, NULL)",
+            [SYSTEM_PROJECT_ID],
+        )
+        .unwrap();
+
+        let reached = run(&mut conn).unwrap();
+        assert_eq!(reached, 3);
+        // The system project is typed; the v2 rows carry the new columns with sound defaults.
+        let kind: String = conn
+            .query_row(
+                "SELECT kind FROM project WHERE id = ?1",
+                [SYSTEM_PROJECT_ID],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kind, "system");
+        let (desc, branch): (String, Option<String>) = conn
+            .query_row(
+                "SELECT description, branch FROM bead WHERE id = 'b1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(desc, "");
+        assert_eq!(branch, None, "NULL = not-yet-provisioned");
+        let involve: Option<String> = conn
+            .query_row("SELECT involve_plan FROM goal WHERE id = 'g1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(involve, None, "NULL = the project config default");
+        // Idempotent: a re-run applies nothing and stays at v3.
+        assert_eq!(run(&mut conn).unwrap(), 3);
+    }
+
+    #[test]
+    fn boots_a_v1_database_to_target_applying_only_pending_steps() {
         let mut conn = Connection::open_in_memory().unwrap();
         // Simulate an on-disk v1 database: only step 1 applied.
         conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);")
@@ -279,7 +477,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 2);
+        assert_eq!(reached, 3);
         // The v2 write-model tables now exist.
         for t in [
             "workspace",

@@ -11,7 +11,7 @@ use ts_rs::TS;
 
 use super::agent::{AgentRole, EntityRef, Harness};
 use super::condition::{AutoResolveTrigger, ConditionKind};
-use super::entity::AutonomyPosture;
+use super::entity::{AutonomyPosture, InvolveOverrides};
 use super::ids::{BeadId, ConditionId, GoalId, ProjectId, RunId, WorkspaceId};
 use super::liveness::AwaitingKind;
 use super::phase::LifecyclePhase;
@@ -43,27 +43,35 @@ pub enum EventKind {
     AgentReaped { run: RunId },
 
     // ── Phase 2: entity-lifecycle activity events (populate the write model) ───────────────────────
-    /// A project was created under a workspace.
+    /// A project was created under a workspace, with the repository location it orchestrates
+    /// (`default_branch` is the **resolved** value — the seam fills the documented `main` default).
     ProjectCreated {
         project: ProjectId,
         workspace: WorkspaceId,
         name: String,
         autonomy: AutonomyPosture,
+        repo_path: String,
+        worktree_root: String,
+        default_branch: String,
     },
-    /// A goal was created on its own branch off the project's main branch.
+    /// A goal was created on its own branch off the project's default branch, carrying its
+    /// optional per-goal involve overrides.
     GoalCreated {
         goal: GoalId,
         project: ProjectId,
         name: String,
         branch: String,
         phase: LifecyclePhase,
+        involve: InvolveOverrides,
     },
-    /// A bead (work item) was created under a goal.
+    /// A bead (work item) was created under a goal, carrying its work detail.
     BeadCreated {
         bead: BeadId,
         goal: GoalId,
         project: ProjectId,
         title: String,
+        description: String,
+        acceptance_criteria: String,
     },
     /// A goal advanced to a lifecycle phase.
     GoalPhaseSet { goal: GoalId, phase: LifecyclePhase },
@@ -194,6 +202,9 @@ mod tests {
                 workspace: WorkspaceId::new("w1"),
                 name: "orc".into(),
                 autonomy: AutonomyPosture::Interactive,
+                repo_path: "/repos/orc".into(),
+                worktree_root: "/repos/orc-worktrees".into(),
+                default_branch: "main".into(),
             },
             EventKind::GoalCreated {
                 goal: GoalId::new("g1"),
@@ -201,12 +212,15 @@ mod tests {
                 name: "fix-auth".into(),
                 branch: "goal/fix-auth".into(),
                 phase: LifecyclePhase::Build,
+                involve: InvolveOverrides::default(),
             },
             EventKind::BeadCreated {
                 bead: BeadId::new("b1"),
                 goal: GoalId::new("g1"),
                 project: ProjectId::new("p1"),
                 title: "wire it up".into(),
+                description: "wire the seam".into(),
+                acceptance_criteria: "it spawns".into(),
             },
             EventKind::GoalPhaseSet {
                 goal: GoalId::new("g1"),

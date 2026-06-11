@@ -2,6 +2,7 @@
 import type { AutonomyPosture } from "./AutonomyPosture";
 import type { BeadId } from "./BeadId";
 import type { GoalId } from "./GoalId";
+import type { InvolveOverrides } from "./InvolveOverrides";
 import type { LifecyclePhase } from "./LifecyclePhase";
 import type { ProjectId } from "./ProjectId";
 import type { WorkspaceId } from "./WorkspaceId";
@@ -9,4 +10,16 @@ import type { WorkspaceId } from "./WorkspaceId";
 /**
  * A node in the persistent hierarchy.
  */
-export type Entity = { "entity": "Workspace", id: WorkspaceId, name: string, } | { "entity": "Project", id: ProjectId, workspace: WorkspaceId, name: string, autonomy: AutonomyPosture, } | { "entity": "Goal", id: GoalId, project: ProjectId, name: string, branch: string, phase: LifecyclePhase, } | { "entity": "Bead", id: BeadId, goal: GoalId, title: string, };
+export type Entity = { "entity": "Workspace", id: WorkspaceId, name: string, } | { "entity": "Project", id: ProjectId, workspace: WorkspaceId, name: string, autonomy: AutonomyPosture, 
+/**
+ * The repository root (absent only on the system project).
+ */
+repo_path: string | null, 
+/**
+ * Where per-bead worktrees are provisioned (absent only on the system project).
+ */
+worktree_root: string | null, 
+/**
+ * The base branch goal branches fork from (default `main`).
+ */
+default_branch: string, } | { "entity": "Goal", id: GoalId, project: ProjectId, name: string, branch: string, phase: LifecyclePhase, involve: InvolveOverrides, } | { "entity": "Bead", id: BeadId, goal: GoalId, title: string, description: string, acceptance_criteria: string, };

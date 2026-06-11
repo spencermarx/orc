@@ -203,6 +203,9 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
             workspace,
             name,
             autonomy,
+            repo_path,
+            worktree_root,
+            default_branch,
         } => {
             let project = ids::mint_project_id();
             let ev = EventKind::ProjectCreated {
@@ -210,6 +213,11 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
                 workspace: workspace.clone(),
                 name: name.clone(),
                 autonomy: *autonomy,
+                repo_path: repo_path.clone(),
+                worktree_root: worktree_root.clone(),
+                // The seam resolves the documented default; the event carries the resolved value
+                // (one home for the resolution — consumers never re-default).
+                default_branch: default_branch.clone().unwrap_or_else(|| "main".to_owned()),
             };
             Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
         }
@@ -218,6 +226,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
             name,
             branch,
             phase,
+            involve,
         } => {
             let goal = ids::mint_goal_id();
             let ev = EventKind::GoalCreated {
@@ -226,6 +235,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
                 name: name.clone(),
                 branch: branch.clone(),
                 phase: *phase,
+                involve: involve.clone(),
             };
             Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
         }
@@ -233,6 +243,8 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
             project,
             goal,
             title,
+            description,
+            acceptance_criteria,
         } => {
             let bead = ids::mint_bead_id();
             let ev = EventKind::BeadCreated {
@@ -240,6 +252,8 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
                 goal: goal.clone(),
                 project: project.clone(),
                 title: title.clone(),
+                description: description.clone(),
+                acceptance_criteria: acceptance_criteria.clone(),
             };
             Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
         }
