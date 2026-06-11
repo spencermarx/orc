@@ -30,6 +30,7 @@ fn client_messages() -> Vec<ClientMessage> {
                 )),
                 label: "build".into(),
                 persona: orc_protocol::domain::PersonaRef::Role(AgentRole::Engineer),
+                kickoff: None,
             }),
         }),
         ClientMessage::Command(Command {

@@ -237,9 +237,9 @@ const WORKER_SCRIPT: &str = r#"[
 const NEEDS_REVIEW_SCRIPT: &str = r#"[
     {"step":"await_keys","pattern":"Assignment"},
     {"step":"output","text":"BRIEF-RECEIVED"},
-    {"step":"signal","signal":{"signal":"Working"}},
+    {"step":"signal","signal":{"type":"worker_signal","signal":"Working"}},
     {"step":"output","text":"work landed"},
-    {"step":"signal","signal":{"signal":"NeedsReview"}},
+    {"step":"signal","signal":{"type":"worker_signal","signal":"NeedsReview"}},
     {"step":"idle"}
 ]"#;
 
@@ -248,12 +248,93 @@ const NEEDS_REVIEW_SCRIPT: &str = r#"[
 /// be held until `boot` returns — it serializes the env window across parallel tests in this binary
 /// (an async-aware mutex: the guard deliberately spans the boot await).
 async fn set_script(name: &str, script: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    set_scripts(name, script, None).await.0
+}
+
+/// As [`set_script`], optionally also scripting the **reviewer role** (`ORC_FAKE_SCRIPT_REVIEWER` —
+/// fake-agent resolves its script per `--role`). Returns the reviewer script's path so a test can
+/// rewrite its CONTENT between rounds (the env snapshot freezes the path, not the file). The
+/// role-scoped var is removed when unused so it can never leak into a sibling test's boot window.
+async fn set_scripts(
+    name: &str,
+    script: &str,
+    reviewer: Option<&str>,
+) -> (tokio::sync::MutexGuard<'static, ()>, std::path::PathBuf) {
     static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let guard = ENV.lock().await;
     let path = std::env::temp_dir().join(format!("orc-live-{}-{name}.json", std::process::id()));
     std::fs::write(&path, script).unwrap();
     std::env::set_var("ORC_FAKE_SCRIPT", &path);
-    guard
+    let reviewer_path = std::env::temp_dir().join(format!(
+        "orc-live-{}-{name}-reviewer.json",
+        std::process::id()
+    ));
+    match reviewer {
+        Some(script) => {
+            std::fs::write(&reviewer_path, script).unwrap();
+            std::env::set_var("ORC_FAKE_SCRIPT_REVIEWER", &reviewer_path);
+        }
+        None => std::env::remove_var("ORC_FAKE_SCRIPT_REVIEWER"),
+    }
+    (guard, reviewer_path)
+}
+
+/// Commit a real piece of work in a bead's provisioned worktree (what an engineer's labor leaves
+/// behind), so a later ff-merge moves the goal branch for real.
+fn commit_work(worktree: &str, file: &str) {
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(worktree)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    };
+    std::fs::write(std::path::Path::new(worktree).join(file), "the work\n").unwrap();
+    run(&["add", "."]);
+    run(&[
+        "-c",
+        "user.email=eng@orc",
+        "-c",
+        "user.name=eng",
+        "commit",
+        "-q",
+        "-m",
+        "feat: the bead's work",
+    ]);
+}
+
+/// A goal's first bead's recorded provision (branch + worktree), via the served read model.
+async fn bead_provision(
+    ws: &mut WsStream,
+    goal: &GoalId,
+    bead: &BeadId,
+) -> orc_protocol::domain::BeadProvision {
+    send(
+        ws,
+        ClientMessage::Query(Query {
+            id: "q-provision".into(),
+            kind: QueryKind::Beads { goal: goal.clone() },
+        }),
+    )
+    .await;
+    loop {
+        match recv(ws, DEADLINE).await.expect("beads result") {
+            ServerMessage::QueryResult(r) if r.id == "q-provision" => match r.kind {
+                QueryResultKind::Beads { beads } => {
+                    return beads
+                        .into_iter()
+                        .find(|b| b.id == *bead)
+                        .unwrap()
+                        .provision
+                        .expect("provision recorded at dispatch");
+                }
+                other => panic!("expected beads, got {other:?}"),
+            },
+            _ => continue,
+        }
+    }
 }
 
 /// The pane content of the (single) agent pane on the fixture's tmux server.
@@ -476,6 +557,7 @@ async fn provide_answer_resumes_a_questioning_worker_over_the_wire() {
             inhabits: EntityRef::Bead(bead.clone()),
             label: "engineer for b1".into(),
             persona: orc_protocol::domain::PersonaRef::Role(AgentRole::Engineer),
+            kickoff: None,
         }),
     )
     .await;
@@ -668,6 +750,191 @@ async fn a_needs_review_signal_enters_dev_review_and_spawns_a_reviewer() {
             DEADLINE,
         ),
         "engineer + reviewer are live panes"
+    );
+
+    server.shutdown().await;
+}
+
+/// An engineer that works its brief, signals NeedsReview, then — after the round-1 feedback —
+/// awaits the test's explicit "proceed" before re-signalling (so the test can swap the reviewer
+/// script deterministically between rounds; no sleeps, no races).
+const TWO_ROUND_ENGINEER_SCRIPT: &str = r#"[
+    {"step":"await_keys","pattern":"Assignment"},
+    {"step":"output","text":"BRIEF-RECEIVED"},
+    {"step":"signal","signal":{"type":"worker_signal","signal":"Working"}},
+    {"step":"signal","signal":{"type":"worker_signal","signal":"NeedsReview"}},
+    {"step":"await_keys","pattern":"Review feedback"},
+    {"step":"output","text":"FEEDBACK-RECEIVED"},
+    {"step":"await_keys","pattern":"proceed"},
+    {"step":"signal","signal":{"type":"worker_signal","signal":"Working"}},
+    {"step":"signal","signal":{"type":"worker_signal","signal":"NeedsReview"}},
+    {"step":"idle"}
+]"#;
+
+/// A reviewer that consumes its kickoff brief and requests changes (round 1)…
+const CHANGES_REQUESTED_REVIEWER_SCRIPT: &str = r#"[
+    {"step":"await_keys","pattern":"Review"},
+    {"step":"output","text":"REVIEWING"},
+    {"step":"signal","signal":{"type":"reviewer_verdict","verdict":"ChangesRequested","feedback":"tighten the types"}},
+    {"step":"idle"}
+]"#;
+
+/// …and one that approves (round 2; the test swaps the script file's content between rounds).
+const APPROVED_REVIEWER_SCRIPT: &str = r#"[
+    {"step":"await_keys","pattern":"Review"},
+    {"step":"output","text":"REVIEWING"},
+    {"step":"signal","signal":{"type":"reviewer_verdict","verdict":"Approved"}},
+    {"step":"idle"}
+]"#;
+
+/// **A review round closes end-to-end live** (the deployed gap, shut): the reviewer's verdict is
+/// observed from the recorded marker on the structured channel, produced as `EngineEvent::Reviewed`
+/// with the **spawn-bound round**, and folded — round 1's ChangesRequested delivers the feedback
+/// down-channel, resets the bead to Building, and **reaps the superseded reviewer**; round 2's
+/// Approved ff-merges against the REAL repo and the bead reaches Done. Real tmux + real git + real
+/// SQLite, two distinct reviewer runs, both consumed by their verdicts.
+#[tokio::test]
+async fn a_reviewer_verdict_closes_the_review_round_end_to_end() {
+    let (script, reviewer_script) = set_scripts(
+        "round",
+        TWO_ROUND_ENGINEER_SCRIPT,
+        Some(CHANGES_REQUESTED_REVIEWER_SCRIPT),
+    )
+    .await;
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot_with(
+        &fx,
+        dir.path(),
+        OrchestrationConfig {
+            harness: Harness::Fake,
+            ..OrchestrationConfig::default()
+        },
+        true, // the structured channel carries the domain signals
+    )
+    .await;
+    drop(script);
+    let mut ws = connect(&server).await;
+
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    let (project, goal, bead) =
+        create_hierarchy(&mut ws, AutonomyPosture::Yolo, repo.path(), &worktrees).await;
+    let outcome = command(
+        &mut ws,
+        "dispatch",
+        CommandKind::Entity(EntityCommand::SetGoalPhase {
+            project: project.clone(),
+            goal: goal.clone(),
+            phase: LifecyclePhase::Dispatch,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+
+    // The engineer spawns, is assigned, works, and signals NeedsReview → Reviewing (round 1)…
+    let engineer = await_delta(&mut ws, |e| match e {
+        EventKind::BeadAssigned {
+            bead: b,
+            run: Some(r),
+        } if *b == bead => Some(r.clone()),
+        _ => None,
+    })
+    .await;
+    await_delta(&mut ws, |e| match e {
+        EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
+            (*status == DomainStatusKind::Reviewing).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    // …and the round-1 reviewer spawns (its round bound at spawn, in the store).
+    let reviewer1 = await_delta(&mut ws, |e| match e {
+        EventKind::AgentSpawned { run, role, .. } if *role == AgentRole::Reviewer => {
+            Some(run.clone())
+        }
+        _ => None,
+    })
+    .await;
+
+    // Round 1 closes on the observed ChangesRequested verdict: the superseded reviewer is REAPED
+    // (via the existing Halt path — zero leaked round-1 reviewer)…
+    let reaped = await_delta(&mut ws, |e| match e {
+        EventKind::AgentReaped { run } => Some(run.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        reaped, reviewer1,
+        "the round-1 reviewer is reaped at RequestChanges"
+    );
+    // …the bead resets to Building, and the feedback reaches the ENGINEER down-channel.
+    await_delta(&mut ws, |e| match e {
+        EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
+            (*status == DomainStatusKind::Building).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(
+        wait_until(|| pane_contains(&fx, "FEEDBACK-RECEIVED"), DEADLINE),
+        "the verdict's feedback must reach the engineer and be consumed"
+    );
+
+    // The engineer's round-2 labor: a real commit in the RECORDED worktree (so the approval's
+    // ff-merge moves the goal branch for real).
+    let provision = bead_provision(&mut ws, &goal, &bead).await;
+    commit_work(&provision.worktree, "work.rs");
+
+    // Swap the reviewer behavior for round 2 (the file content; the env-snapshotted path is fixed),
+    // then release the engineer to re-signal.
+    std::fs::write(&reviewer_script, APPROVED_REVIEWER_SCRIPT).unwrap();
+    let outcome = command(
+        &mut ws,
+        "proceed",
+        CommandKind::AgentControl(AgentCommand::SendPrompt {
+            run: engineer.clone(),
+            text: "feedback addressed — proceed".into(),
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+
+    // Round 2: Reviewing again, a NEW reviewer run, its Approved verdict — reaped + YOLO ff-merge.
+    await_delta(&mut ws, |e| match e {
+        EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
+            (*status == DomainStatusKind::Reviewing).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    let reviewer2 = await_delta(&mut ws, |e| match e {
+        EventKind::AgentSpawned { run, role, .. } if *role == AgentRole::Reviewer => {
+            Some(run.clone())
+        }
+        _ => None,
+    })
+    .await;
+    assert_ne!(reviewer2, reviewer1, "each round launches a NEW reviewer");
+    let reaped = await_delta(&mut ws, |e| match e {
+        EventKind::AgentReaped { run } => Some(run.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(reaped, reviewer2, "the verdict consumes its reviewer");
+    await_delta(&mut ws, |e| match e {
+        EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
+            (*status == DomainStatusKind::Done).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    // The approval's ff-merge ran against the REAL repo: the goal branch advanced past main.
+    let goal_tip = repo.git(&["rev-parse", "orc/goal/g"]).unwrap();
+    let main_tip = repo.git(&["rev-parse", "main"]).unwrap();
+    assert_ne!(
+        goal_tip.stdout, main_tip.stdout,
+        "the approved work merged into the goal branch"
     );
 
     server.shutdown().await;

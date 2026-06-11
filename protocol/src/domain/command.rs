@@ -122,6 +122,11 @@ pub enum AgentCommand {
         label: String,
         /// The typed persona selector (resolved + injected additively at launch).
         persona: PersonaRef,
+        /// An optional kickoff brief delivered to the run right after spawn (readiness-gated) —
+        /// how a fold-launched ephemeral agent (a reviewer) receives *what* to do, since the fold
+        /// cannot know the run id before the spawn. `None` for runs briefed by another channel
+        /// (a dispatched engineer's brief rides its `BeadAssigned`).
+        kickoff: Option<String>,
     },
     /// Deliver a prompt to a running agent (readiness-gated bracketed paste + submit).
     SendPrompt { run: RunId, text: String },
@@ -333,6 +338,7 @@ mod tests {
                 inhabits: EntityRef::Bead(BeadId::new("b1")),
                 label: "build §3".into(),
                 persona: PersonaRef::Role(AgentRole::Engineer),
+                kickoff: None,
             },
             AgentCommand::SendPrompt {
                 run: RunId::new("r1"),

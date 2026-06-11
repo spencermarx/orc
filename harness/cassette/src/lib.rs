@@ -106,13 +106,20 @@ impl GrammarRule {
     }
 }
 
-/// The structured-observation profile a harness emits (Claude): transcript JSONL + hook events.
+/// The structured-observation profile a harness emits (Claude): transcript JSONL + hook events +
+/// the recorded **domain-signal marker lines**.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StructuredProfile {
     /// Lines appended to the transcript JSONL over a turn (the observation substrate).
     pub transcript: Vec<String>,
     /// Hook events the harness fires at lifecycle moments (e.g. `Stop`, `PreToolUse`).
     pub hooks: Vec<String>,
+    /// Domain-signal marker lines **recorded from the real CLI** (the spike: a persona-instructed
+    /// append to the supervisor-owned signals file) — the frozen `DomainSignal` wire shape the
+    /// observer parses and `fake-agent` replays verbatim. Defaults empty for cassettes recorded
+    /// before the domain-signal channel existed.
+    #[serde(default)]
+    pub domain_signals: Vec<String>,
 }
 
 impl Cassette {

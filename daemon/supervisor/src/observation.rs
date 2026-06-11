@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use orc_protocol::domain::{AgentObservation, AwaitingKind, WorkerSignal};
+use orc_protocol::domain::{AgentObservation, AwaitingKind, DomainSignal};
 
 /// Glyphs that spin/tick and must not be read as real activity. **Unambiguous** glyphs only — braille
 /// and block rotators. ASCII spinners are deliberately excluded because they collide with real text
@@ -62,32 +62,49 @@ pub fn observe_transcript_file(path: &Path) -> Option<AgentObservation> {
     observe_transcript(&src)
 }
 
-/// Derive a worker's **domain signal** from a structured transcript — the channel distinct from
-/// liveness (ADR-006: the supervisor reports facts; this is the worker's *asserted intent*, not a
-/// health observation). The **last** worker-signal line decides. Only Claude/`fake` structured
-/// harnesses emit these; capture-fallback harnesses produce none, so a domain verdict is **never**
-/// fabricated from a screen scrape — the worker stays on the liveness path (fail-safe-to-human).
-pub fn observe_worker_signal(jsonl: &str) -> Option<WorkerSignal> {
-    jsonl.lines().rev().find_map(classify_worker_signal_line)
+/// Derive an agent's **domain signal** from the structured substrate — the channel distinct from
+/// liveness (ADR-006: the supervisor reports facts; this is the agent's *asserted intent*, not a
+/// health observation). The **one** parser for the **one** [`DomainSignal`] union: each marker line
+/// IS the union's serde shape (`{"type":"worker_signal",…}` / `{"type":"reviewer_verdict",…}` —
+/// recorded from the real CLI), so classification is a direct tagged parse dispatching on `type` —
+/// no per-signal sibling pipelines, no marker→internal mapping layer. The **last** marker line
+/// decides. Only structured harnesses emit these; capture-fallback harnesses produce none, so a
+/// domain signal/verdict is **never** fabricated from a screen scrape — the agent stays on the
+/// liveness path (fail-safe-to-human).
+pub fn observe_domain_signal(jsonl: &str) -> Option<DomainSignal> {
+    jsonl.lines().rev().find_map(classify_domain_signal_line)
 }
 
-/// Read and classify a transcript file for the latest worker signal. `None` if absent/none present.
-pub fn observe_worker_signal_file(path: &Path) -> Option<WorkerSignal> {
+/// Read and classify a signals file for the latest domain signal. `None` if absent/none present.
+pub fn observe_domain_signal_file(path: &Path) -> Option<DomainSignal> {
     let src = std::fs::read_to_string(path).ok()?;
-    observe_worker_signal(&src)
+    observe_domain_signal(&src)
 }
 
-/// Classify one transcript line as a `WorkerSignal` — only a `{"type":"worker_signal",…}` line, whose
-/// remaining fields are the tagged `WorkerSignal` itself. A non-worker-signal line yields `None` (so it
-/// never collides with the liveness classifier, which in turn ignores `worker_signal` lines).
-fn classify_worker_signal_line(line: &str) -> Option<WorkerSignal> {
-    let mut v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    let obj = v.as_object_mut()?;
-    if obj.get("type")?.as_str()? != "worker_signal" {
-        return None;
-    }
-    obj.remove("type"); // leave the clean, `signal`-tagged WorkerSignal object
-    serde_json::from_value(v).ok()
+/// The **full ordered marker stream** — every domain signal in the substrate, in emission order.
+/// The producer consumes this behind a per-run cursor so each marker folds **exactly once per
+/// daemon run** (a repeated identical signal — an engineer re-signalling `NeedsReview` after
+/// addressing feedback — is a NEW marker line, not a suppressed "no change"; a latest-value edge
+/// trigger would silently swallow it and hang the review loop).
+pub fn observe_domain_signals(jsonl: &str) -> Vec<DomainSignal> {
+    jsonl
+        .lines()
+        .filter_map(classify_domain_signal_line)
+        .collect()
+}
+
+/// Read and classify a signals file into the full ordered marker stream (empty if absent).
+pub fn observe_domain_signals_file(path: &Path) -> Vec<DomainSignal> {
+    std::fs::read_to_string(path)
+        .map(|src| observe_domain_signals(&src))
+        .unwrap_or_default()
+}
+
+/// Classify one line as a [`DomainSignal`] — a strict tagged parse of the union's own serde shape.
+/// A non-marker line (incl. every liveness transcript line) yields `None`, so the two channels never
+/// collide; an unknown `type` is rejected, never defaulted.
+fn classify_domain_signal_line(line: &str) -> Option<DomainSignal> {
+    serde_json::from_str(line.trim()).ok()
 }
 
 fn classify_transcript_line(line: &str) -> Option<AgentObservation> {
@@ -229,48 +246,70 @@ mod tests {
     }
 
     #[test]
-    fn worker_signals_classify_off_the_structured_channel_and_dont_collide_with_liveness() {
-        // Each WorkerSignal round-trips through the transcript line shape fake-agent emits.
+    fn domain_signals_classify_off_the_structured_channel_and_dont_collide_with_liveness() {
+        use orc_protocol::domain::{ReviewVerdict, WorkerSignal};
+
+        // The ONE observer dispatches both union arms off the same substrate — the worker arm…
         let needs = r#"{"type":"worker_signal","signal":"NeedsReview"}"#;
         assert_eq!(
-            observe_worker_signal(needs),
-            Some(WorkerSignal::NeedsReview)
+            observe_domain_signal(needs),
+            Some(DomainSignal::Worker(WorkerSignal::NeedsReview))
         );
-
         let question = r#"{"type":"worker_signal","signal":"Question","text":"which db?"}"#;
         assert_eq!(
-            observe_worker_signal(question),
-            Some(WorkerSignal::Question {
+            observe_domain_signal(question),
+            Some(DomainSignal::Worker(WorkerSignal::Question {
                 text: "which db?".into()
-            })
+            }))
         );
-
+        // …including `Found` (discovery rides the worker arm — no separate scout channel)…
         let found =
             r#"{"type":"worker_signal","signal":"Found","kind":"OutOfScope","detail":"auth"}"#;
         assert_eq!(
-            observe_worker_signal(found),
-            Some(WorkerSignal::Found {
+            observe_domain_signal(found),
+            Some(DomainSignal::Worker(WorkerSignal::Found {
                 kind: orc_protocol::domain::FoundKind::OutOfScope,
                 detail: "auth".into(),
-            })
+            }))
+        );
+        // …and the reviewer-verdict arm, in the shape recorded from the real CLI (the spike).
+        let approved = r#"{"type":"reviewer_verdict","verdict":"Approved"}"#;
+        assert_eq!(
+            observe_domain_signal(approved),
+            Some(DomainSignal::ReviewerVerdict(ReviewVerdict::Approved))
+        );
+        let changes =
+            r#"{"type":"reviewer_verdict","verdict":"ChangesRequested","feedback":"add tests"}"#;
+        assert_eq!(
+            observe_domain_signal(changes),
+            Some(DomainSignal::ReviewerVerdict(
+                ReviewVerdict::ChangesRequested {
+                    feedback: "add tests".into()
+                }
+            ))
         );
 
-        // The last worker-signal line wins.
+        // The last marker line wins.
         let many = format!(
             "{}\n{}",
             r#"{"type":"worker_signal","signal":"Working"}"#,
-            r#"{"type":"worker_signal","signal":"Completed"}"#
+            r#"{"type":"reviewer_verdict","verdict":"Approved"}"#
         );
-        assert_eq!(observe_worker_signal(&many), Some(WorkerSignal::Completed));
-
-        // The two channels never collide: a worker-signal line is NOT a liveness observation, and a
-        // liveness line is NOT a worker signal.
-        assert_eq!(observe_transcript(needs), None);
         assert_eq!(
-            observe_worker_signal(r#"{"type":"assistant","text":"x"}"#),
+            observe_domain_signal(&many),
+            Some(DomainSignal::ReviewerVerdict(ReviewVerdict::Approved))
+        );
+
+        // The two channels never collide: a marker line is NOT a liveness observation, and a
+        // liveness line is NOT a domain signal; an unknown marker type is rejected, never defaulted.
+        assert_eq!(observe_transcript(needs), None);
+        assert_eq!(observe_transcript(approved), None);
+        assert_eq!(
+            observe_domain_signal(r#"{"type":"assistant","text":"x"}"#),
             None
         );
-        assert_eq!(observe_worker_signal(r#"{"type":"stop"}"#), None);
+        assert_eq!(observe_domain_signal(r#"{"type":"stop"}"#), None);
+        assert_eq!(observe_domain_signal(r#"{"type":"telepathy"}"#), None);
     }
 
     #[test]

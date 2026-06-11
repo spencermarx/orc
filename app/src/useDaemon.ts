@@ -48,6 +48,8 @@ export function useDaemon(url: string): DaemonView {
             inhabits: { entity: "Project", id: "proj-system" },
             label: "ui",
             persona: { persona: "Role", value: "Engineer" },
+            // A UI-launched fleet run is briefed interactively, not via a kickoff.
+            kickoff: null,
           },
         },
       });

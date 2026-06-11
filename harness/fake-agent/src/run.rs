@@ -17,7 +17,6 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use orc_cassette::{AwaitingKind, Cassette, GrammarRule};
-use orc_protocol::domain::WorkerSignal;
 
 use crate::script::{Script, Step};
 
@@ -76,11 +75,14 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
                 emit_transcript_line(opts, &transcript_cursor, text);
             }
             Step::Signal { signal } => {
-                // The structured worker-signal channel: a `{"type":"worker_signal",…}` transcript line
-                // (distinct from liveness output). The supervisor classifies it into a `WorkerSignal`.
+                // The structured domain-signal channel (distinct from liveness output): the marker
+                // line IS the union's own serde shape — the format recorded from the real CLI —
+                // so the supervisor's one classifier parses it directly.
                 let _ = writeln!(out, "[signal] {:?}", signal.tag());
                 let _ = out.flush();
-                transcript_append(opts, &worker_signal_line(signal));
+                if let Ok(line) = serde_json::to_string(signal) {
+                    transcript_append(opts, &line);
+                }
             }
             Step::Spinner { ticks } => {
                 let frames = cassette_working(opts);
@@ -123,6 +125,10 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
             Step::AwaitKeys { pattern } => {
                 // Read whole *submissions* — a bracketed paste is buffered as one block and submitted
                 // only on the trailing Enter, so a multi-line prompt never submits line-by-line.
+                // A real CLI marks the turn boundary in its transcript when it returns to its
+                // prompt — mirror that (the structured substrate must read TurnComplete here, or a
+                // readiness-gated delivery would see a forever-Producing transcript).
+                transcript_append(opts, r#"{"type":"stop"}"#);
                 let _ = writeln!(out, "fake-agent ready for input");
                 let _ = out.flush();
                 loop {
@@ -135,10 +141,14 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
                 let _ = writeln!(out, "received submission");
                 let _ = out.flush();
             }
-            Step::Idle { ms } => match ms {
-                Some(ms) => std::thread::sleep(Duration::from_millis(*ms)),
-                None => park_forever(),
-            },
+            Step::Idle { ms } => {
+                // An idle CLI has completed its turn — the transcript says so (real-CLI fidelity).
+                transcript_append(opts, r#"{"type":"stop"}"#);
+                match ms {
+                    Some(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+                    None => park_forever(),
+                }
+            }
             Step::Hang => park_forever(),
             Step::Crash { code } => {
                 // Abrupt: no alt-screen restore, no transcript stop — a real crash.
@@ -303,20 +313,6 @@ fn read_submission() -> Option<String> {
             return Some(cleaned.trim_end().to_string());
         }
     }
-}
-
-/// Build the structured worker-signal transcript line: the `WorkerSignal`'s own JSON (tagged on
-/// `signal`) with a `"type":"worker_signal"` marker injected so the supervisor's worker-signal
-/// classifier (not the liveness classifier) picks it up.
-fn worker_signal_line(signal: &WorkerSignal) -> String {
-    let mut v = serde_json::to_value(signal).unwrap_or_else(|_| serde_json::json!({}));
-    if let serde_json::Value::Object(map) = &mut v {
-        map.insert(
-            "type".into(),
-            serde_json::Value::String("worker_signal".into()),
-        );
-    }
-    serde_json::to_string(&v).unwrap_or_else(|_| r#"{"type":"worker_signal"}"#.into())
 }
 
 fn json_line(kind: &str, text: &str) -> String {

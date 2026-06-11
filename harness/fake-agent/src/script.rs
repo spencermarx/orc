@@ -4,7 +4,7 @@
 //! ticking spinners, permission/question prompts, the terminal bell, going idle, hanging
 //! (unresponsive), and crashing/exiting on cue.
 
-use orc_protocol::domain::WorkerSignal;
+use orc_protocol::domain::DomainSignal;
 use serde::{Deserialize, Serialize};
 
 /// One scripted step. Tagged on `step` (snake_case) → a discriminated union.
@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 pub enum Step {
     /// Print a line of transcript output.
     Output { text: String },
-    /// Emit a structured **worker signal** up to the supervisor (the domain channel, distinct from
-    /// liveness): written as a `{"type":"worker_signal",…}` transcript line the supervisor classifies.
-    Signal { signal: WorkerSignal },
+    /// Emit a structured **domain signal** up to the supervisor (the one typed union — worker
+    /// signals and reviewer verdicts — distinct from liveness): written verbatim as its own
+    /// serde marker line (`{"type":"worker_signal",…}` / `{"type":"reviewer_verdict",…}`, the
+    /// shape recorded from the real CLI) for the supervisor's one classifier.
+    Signal { signal: DomainSignal },
     /// Show a ticking spinner/counter for `ticks` frames (proves the idle detector doesn't churn).
     Spinner { ticks: u32 },
     /// Ring the terminal bell (BEL).

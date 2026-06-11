@@ -1,10 +1,18 @@
-//! The **parametric supervised-worker protocol** (ADR-004).
+//! The **parametric supervised-worker protocol** (ADR-004) and the **domain-signal channel** that
+//! produces it.
 //!
 //! The supervision protocol between an engineer and its captain is the *same definition* as the one
 //! between a captain and its project — modeled once via the tier-agnostic [`WorkerSignal`] /
 //! [`SupervisorDirective`] unions, and instantiated per [`SupervisionTier`] by binding the two
 //! roles. A change to the protocol applies to both tiers from this single source (no shotgun
 //! surgery).
+//!
+//! [`DomainSignal`] is the **one** typed union an agent emits over the structured channel (distinct
+//! from liveness): the worker arm (this protocol's upward signals) and the reviewer-verdict arm.
+//! Its serde shape **is** the marker line recorded from the real CLI (the spike recording committed
+//! in `harness/cassettes/claude.json`): `{"type":"worker_signal","signal":…}` /
+//! `{"type":"reviewer_verdict","verdict":…}` — one parser dispatches on the `type` tag, and a
+//! future signal is one new arm caught exhaustively everywhere.
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -95,6 +103,83 @@ impl WorkerSignalTag {
         WorkerSignalTag::Completed,
         WorkerSignalTag::Found,
     ];
+}
+
+/// A reviewer's structured verdict — the reviewer **reports**, the orchestrator (the engine fold)
+/// **decides** the mechanical outcome (ff-merge / feedback / escalation). Serializable as the
+/// **marker payload** of the domain-signal channel (the shape frozen from the real-CLI spike
+/// recording: `{"verdict":"Approved"}` / `{"verdict":"ChangesRequested","feedback":…}`); it does
+/// **not** enter `EventKind` or the WS wire — only the folded consequences are recorded there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "verdict")]
+pub enum ReviewVerdict {
+    /// The work passes review.
+    Approved,
+    /// Changes are requested; the feedback is delivered down-channel to the worker.
+    ChangesRequested { feedback: String },
+}
+
+/// The unit discriminant of [`ReviewVerdict`], for exhaustiveness checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+pub enum ReviewVerdictTag {
+    Approved,
+    ChangesRequested,
+}
+
+impl ReviewVerdict {
+    /// Exhaustive match (no catch-all) — adding a verdict fails to compile until it is tagged.
+    pub const fn tag(&self) -> ReviewVerdictTag {
+        match self {
+            ReviewVerdict::Approved => ReviewVerdictTag::Approved,
+            ReviewVerdict::ChangesRequested { .. } => ReviewVerdictTag::ChangesRequested,
+        }
+    }
+}
+
+impl ReviewVerdictTag {
+    pub const ALL: [ReviewVerdictTag; 2] = [
+        ReviewVerdictTag::Approved,
+        ReviewVerdictTag::ChangesRequested,
+    ];
+}
+
+/// The **one domain-signal union** — every signal an agent emits over the structured channel,
+/// distinct from liveness. Serde-tagged on `type` so a serialized value **is** the recorded marker
+/// line: the worker arm keeps the deployed `{"type":"worker_signal",…}` envelope byte-for-byte
+/// (incl. `Found` — discovery rides this arm; there is **no** separate scout channel), and the
+/// reviewer arm is the spike-recorded `{"type":"reviewer_verdict",…}`. One `observe_domain_signal`
+/// parser dispatches on the tag — no per-signal sibling pipelines, no marker→internal mapping layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "type")]
+pub enum DomainSignal {
+    /// A worker's upward protocol signal (both tiers; `Found` rides here).
+    #[serde(rename = "worker_signal")]
+    Worker(WorkerSignal),
+    /// A reviewer's structured verdict (dev review on a bead; goal review on a goal).
+    #[serde(rename = "reviewer_verdict")]
+    ReviewerVerdict(ReviewVerdict),
+}
+
+/// The unit discriminant of [`DomainSignal`], for exhaustiveness checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+pub enum DomainSignalTag {
+    Worker,
+    ReviewerVerdict,
+}
+
+impl DomainSignal {
+    /// Exhaustive match (no catch-all) — adding a signal arm fails to compile until it is tagged.
+    pub const fn tag(&self) -> DomainSignalTag {
+        match self {
+            DomainSignal::Worker(_) => DomainSignalTag::Worker,
+            DomainSignal::ReviewerVerdict(_) => DomainSignalTag::ReviewerVerdict,
+        }
+    }
+}
+
+impl DomainSignalTag {
+    pub const ALL: [DomainSignalTag; 2] =
+        [DomainSignalTag::Worker, DomainSignalTag::ReviewerVerdict];
 }
 
 /// A directive from a supervisor down to its worker. **One definition, used by every tier.**
@@ -212,6 +297,87 @@ mod tests {
             assert!(json.contains(r#""signal":"#), "tagged: {json}");
             assert_eq!(serde_json::from_str::<WorkerSignal>(&json).unwrap(), s);
             assert!(WorkerSignalTag::ALL.contains(&s.tag()));
+        }
+    }
+
+    #[test]
+    fn domain_signal_serde_is_the_recorded_marker_shape() {
+        // The union's serde shape IS the marker line: the worker arm keeps the deployed
+        // `{"type":"worker_signal",…}` envelope byte-for-byte…
+        let worker = DomainSignal::Worker(WorkerSignal::NeedsReview);
+        assert_eq!(
+            serde_json::to_string(&worker).unwrap(),
+            r#"{"type":"worker_signal","signal":"NeedsReview"}"#
+        );
+        // …and the reviewer arm is exactly the spike-recorded shape (see
+        // openspec/changes/wire-agent-domain-signals/spike-recording.md + cassettes/claude.json).
+        let approved = DomainSignal::ReviewerVerdict(ReviewVerdict::Approved);
+        assert_eq!(
+            serde_json::to_string(&approved).unwrap(),
+            r#"{"type":"reviewer_verdict","verdict":"Approved"}"#
+        );
+        let changes = DomainSignal::ReviewerVerdict(ReviewVerdict::ChangesRequested {
+            feedback: "add tests".into(),
+        });
+        assert_eq!(
+            serde_json::to_string(&changes).unwrap(),
+            r#"{"type":"reviewer_verdict","verdict":"ChangesRequested","feedback":"add tests"}"#
+        );
+    }
+
+    #[test]
+    fn every_domain_signal_round_trips_and_tags() {
+        let samples = [
+            DomainSignal::Worker(WorkerSignal::Found {
+                kind: FoundKind::OutOfScope,
+                detail: "auth too".into(),
+            }),
+            DomainSignal::ReviewerVerdict(ReviewVerdict::ChangesRequested {
+                feedback: "handle b == 0".into(),
+            }),
+        ];
+        assert_eq!(samples.len(), DomainSignalTag::ALL.len());
+        for s in samples {
+            let json = serde_json::to_string(&s).unwrap();
+            assert!(json.contains(r#""type":"#), "tagged: {json}");
+            assert_eq!(serde_json::from_str::<DomainSignal>(&json).unwrap(), s);
+            assert!(DomainSignalTag::ALL.contains(&s.tag()));
+        }
+        for v in [
+            ReviewVerdict::Approved,
+            ReviewVerdict::ChangesRequested {
+                feedback: "x".into(),
+            },
+        ] {
+            let json = serde_json::to_string(&v).unwrap();
+            assert_eq!(serde_json::from_str::<ReviewVerdict>(&json).unwrap(), v);
+            assert!(ReviewVerdictTag::ALL.contains(&v.tag()));
+        }
+        // An unknown type/verdict is rejected, never silently defaulted.
+        assert!(serde_json::from_str::<DomainSignal>(r#"{"type":"telepathy"}"#).is_err());
+        assert!(serde_json::from_str::<ReviewVerdict>(r#"{"verdict":"Maybe"}"#).is_err());
+        // A liveness transcript line is NOT a domain signal (the channels never collide).
+        assert!(
+            serde_json::from_str::<DomainSignal>(r#"{"type":"assistant","text":"x"}"#).is_err()
+        );
+        assert!(serde_json::from_str::<DomainSignal>(r#"{"type":"stop"}"#).is_err());
+    }
+
+    #[test]
+    fn the_recorded_spike_lines_parse_as_the_union() {
+        // The two marker lines recorded verbatim from the real Claude CLI (the spike) parse as the
+        // union — the schema was frozen FROM the recording, so this can never drift silently.
+        let approved = r#"{"type":"reviewer_verdict","verdict":"Approved"}"#;
+        assert_eq!(
+            serde_json::from_str::<DomainSignal>(approved).unwrap(),
+            DomainSignal::ReviewerVerdict(ReviewVerdict::Approved)
+        );
+        let changes = r#"{"type":"reviewer_verdict","verdict":"ChangesRequested","feedback":"1) div() does not handle division by zero — either guard b == 0 with a clear ValueError/documented behavior or document that ZeroDivisionError propagates. 2) No tests — add tests for div() covering normal division, negative/float inputs, and the b == 0 case."}"#;
+        match serde_json::from_str::<DomainSignal>(changes).unwrap() {
+            DomainSignal::ReviewerVerdict(ReviewVerdict::ChangesRequested { feedback }) => {
+                assert!(feedback.contains("division by zero"));
+            }
+            other => panic!("expected ChangesRequested, got {other:?}"),
         }
     }
 

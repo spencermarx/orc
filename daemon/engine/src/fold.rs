@@ -170,16 +170,10 @@ pub enum MergeAttempt {
     Diverged { conflict: bool },
 }
 
-/// A reviewer's structured verdict — the reviewer **reports**, the orchestrator (this fold) **decides**
-/// the mechanical outcome (ff-merge / feedback / escalation). Engine-internal: the reviewer's
-/// findings are sourced by the supervisor, and only the folded consequences are recorded on the wire.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ReviewVerdict {
-    /// The work passes review.
-    Approved,
-    /// Changes are requested; the feedback is delivered down-channel to the worker.
-    ChangesRequested { feedback: String },
-}
+// `ReviewVerdict` now lives in `protocol` (serializable as the domain-signal marker payload — the
+// shape frozen from the real-CLI spike recording — while staying off `EventKind`/the WS wire). The
+// fold's judgment over it is unchanged; re-exported here so the engine vocabulary stays complete.
+pub use orc_protocol::domain::ReviewVerdict;
 
 /// A git-topology op the shell executes against real git (the engine names beads/goals; the shell
 /// resolves branches + worktrees and runs the deployed serialized primitives). The provisioning ops
@@ -254,11 +248,16 @@ pub enum EngineEvent {
         signal: WorkerSignal,
         now_ms: u64,
     },
-    /// A reviewer's structured verdict for a bead (dev review) or a goal (goal review). For a bead the
-    /// `round` is the **authoritative** count (read by the shell from the `bead_review` column — never
-    /// recomputed); for a goal the engine tracks the round itself (the deployed model has no goal-review
-    /// column) and ignores the passed value. One event drives **both** review tiers (ADR-004).
+    /// A reviewer's structured verdict for a bead (dev review) or a goal (goal review), with the
+    /// **producing run** (the reviewer; reaped when its verdict supersedes it). For a bead the
+    /// `round` is the round **bound at the reviewer's spawn** (joined by the shell from the run
+    /// binding — never the agent echoing a round, never recomputed); the fold **drops** a verdict
+    /// whose bound round ≠ its read-model round (the projection of the authoritative `bead_review`
+    /// column over the same ordered stream). For a goal the engine tracks the round itself (the
+    /// deployed model has no goal-review column) and ignores the passed value. One event drives
+    /// **both** review tiers (ADR-004).
     Reviewed {
+        run: RunId,
         on: EntityRef,
         verdict: ReviewVerdict,
         round: u32,
@@ -363,11 +362,12 @@ pub fn fold(state: &EngineState, event: EngineEvent) -> (EngineState, Vec<Engine
             now_ms,
         } => orchestration::worker(&mut next.orch, run, on, signal, now_ms),
         EngineEvent::Reviewed {
+            run,
             on,
             verdict,
             round,
             now_ms,
-        } => orchestration::reviewed(&mut next.orch, on, verdict, round, now_ms),
+        } => orchestration::reviewed(&mut next.orch, run, on, verdict, round, now_ms),
         EngineEvent::Activity {
             project,
             event,

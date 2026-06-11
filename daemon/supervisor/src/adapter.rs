@@ -16,8 +16,8 @@ use std::path::Path;
 
 use orc_cassette::{builtin, Cassette, GrammarRule, PromptCassette};
 use orc_protocol::domain::{
-    AgentObservation, AwaitingKind, FidelityEntry, FidelityMatrix, Harness, ObservationSource,
-    PromptAnswer,
+    AgentObservation, AgentRole, AwaitingKind, FidelityEntry, FidelityMatrix, Harness,
+    ObservationSource, PromptAnswer,
 };
 
 /// The flags that must never appear in an interactive launch — a headless/one-shot mode would defeat
@@ -37,6 +37,10 @@ pub struct AdapterLaunch<'a> {
     /// writes to its own session path and the supervisor locates it from the session id + cwd.
     pub transcript: Option<&'a Path>,
     pub label: &'a str,
+    /// The run's role. A real CLI receives it through its persona; the deterministic `fake-agent`
+    /// additionally receives `--role <label>` so its script can be selected per role
+    /// (`ORC_FAKE_SCRIPT_<ROLE>` — an engineer and the reviewer it triggers behave differently).
+    pub role: AgentRole,
 }
 
 /// An interactive spawn command — a program plus argv guaranteed free of any headless flag.
@@ -96,6 +100,12 @@ pub trait HarnessAdapter: Send + Sync {
     fn submit_key(&self) -> &'static str {
         "Enter"
     }
+
+    /// Whether the spawn argv itself carries the signals-file path (`fake-agent --transcript`).
+    /// Where it does not (a real CLI writes no file at the supervisor's path natively), the launch
+    /// host names the path in the system-prompt addendum so the persona's marker-emission clause
+    /// has a concrete target — the spike-recorded mechanism (persona-instructed write).
+    fn transcript_in_argv(&self) -> bool;
 
     /// The committed cassette backing this adapter, if recorded.
     fn cassette(&self) -> Option<&Cassette>;
@@ -229,6 +239,10 @@ impl HarnessAdapter for Adapter {
         if let Some(profile) = self.profile {
             args.push("--profile".to_string());
             args.push(profile.to_string());
+            // The fake binary is role-aware (per-role script selection); real CLIs get the role
+            // through their persona instead, so the flag rides only the `--profile`-bearing fake.
+            args.push("--role".to_string());
+            args.push(launch.role.label().to_string());
         }
         if let (Some(flag), Some(id)) = (self.session_id_flag, launch.session_id) {
             args.push(flag.to_string());
@@ -278,6 +292,10 @@ impl HarnessAdapter for Adapter {
         let rule: &GrammarRule = prompt.rule_for(answer)?;
         // Concrete index/text comes from the caller's answer; the recorded keys give the shape.
         Some(specialize_keys(rule, answer))
+    }
+
+    fn transcript_in_argv(&self) -> bool {
+        self.transcript_flag.is_some()
     }
 
     fn cassette(&self) -> Option<&Cassette> {
@@ -365,6 +383,7 @@ mod tests {
             session_id: Some("11111111-1111-1111-1111-111111111111"),
             transcript: None,
             label: "build",
+            role: AgentRole::Engineer,
         }
     }
 

@@ -24,4 +24,11 @@ label: string,
 /**
  * The typed persona selector (resolved + injected additively at launch).
  */
-persona: PersonaRef, } | { "command": "SendPrompt", run: RunId, text: string, } | { "command": "AnswerPrompt", run: RunId, answer: PromptAnswer, } | { "command": "Halt", run: RunId, } | { "command": "Approve", on: EntityRef, } | { "command": "ProvideAnswer", on: EntityRef, text: string, };
+persona: PersonaRef, 
+/**
+ * An optional kickoff brief delivered to the run right after spawn (readiness-gated) —
+ * how a fold-launched ephemeral agent (a reviewer) receives *what* to do, since the fold
+ * cannot know the run id before the spawn. `None` for runs briefed by another channel
+ * (a dispatched engineer's brief rides its `BeadAssigned`).
+ */
+kickoff: string | null, } | { "command": "SendPrompt", run: RunId, text: string, } | { "command": "AnswerPrompt", run: RunId, answer: PromptAnswer, } | { "command": "Halt", run: RunId, } | { "command": "Approve", on: EntityRef, } | { "command": "ProvideAnswer", on: EntityRef, text: string, };

@@ -28,9 +28,9 @@ use tokio::task::JoinHandle;
 
 use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp};
 use orc_protocol::domain::{
-    AgentCommand, AgentObservation, AgentRole, CommandKind, ConditionKind, EntityCommand,
-    EntityRef, EventKind, Harness, IdempotencyKey, LivenessFact, PersonaRef, ProjectId,
-    PromptAnswer, RunId, RunState, WorkerSignal,
+    AgentCommand, AgentObservation, AgentRole, CommandKind, ConditionKind, DomainSignal,
+    EntityCommand, EntityRef, EventKind, Harness, IdempotencyKey, LivenessFact, PersonaRef,
+    ProjectId, PromptAnswer, RunId, RunState,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
@@ -94,10 +94,13 @@ pub trait AgentHost: Send + Sync + 'static {
     fn observe(&self, pane_id: &str) -> Result<Option<AgentObservation>>;
     /// The raw [`LivenessFact`] for a pane — the only health signal the api feeds the engine.
     fn liveness(&self, pane_id: &str) -> Result<LivenessFact>;
-    /// The latest structured **worker signal** observed from a pane — the domain channel, distinct from
-    /// liveness (it carries the worker's *asserted intent*, fed to the orchestration fold). `None` for a
-    /// harness with no structured channel — a domain verdict is never fabricated from a screen scrape.
-    fn worker_signal(&self, pane_id: &str) -> Result<Option<WorkerSignal>>;
+    /// The **ordered stream** of structured domain signals observed from a pane — the one typed
+    /// union (worker signals + reviewer verdicts), distinct from liveness (it carries the agent's
+    /// *asserted intent*, fed to the orchestration fold behind a per-run consumption cursor so a
+    /// repeated identical signal — `NeedsReview` re-signalled after feedback — still folds). Empty
+    /// for a harness with no structured channel — a domain signal/verdict is never fabricated from
+    /// a screen scrape.
+    fn domain_signals(&self, pane_id: &str) -> Result<Vec<DomainSignal>>;
     /// Capture a pane's current visible content.
     fn capture(&self, pane_id: &str) -> Result<String>;
     /// Whether the pane's process is still alive.
@@ -474,6 +477,7 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
                 inhabits,
                 label,
                 persona,
+                kickoff,
             } => launch_run(
                 state,
                 &mut inner,
@@ -483,6 +487,7 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
                 inhabits,
                 label,
                 persona,
+                kickoff.as_deref(),
                 0,
             ),
             AgentCommand::SendPrompt { run, text } => {
@@ -700,10 +705,20 @@ fn apply_domain<H: AgentHost>(
                 inhabits,
                 label,
                 persona,
+                kickoff,
             } => {
                 let key = fresh_key();
                 let _ = launch_run(
-                    state, inner, &key, harness, role, &inhabits, &label, &persona, now_ms,
+                    state,
+                    inner,
+                    &key,
+                    harness,
+                    role,
+                    &inhabits,
+                    &label,
+                    &persona,
+                    kickoff.as_deref(),
+                    now_ms,
                 );
             }
             AgentCommand::SendPrompt { run, text } => {
@@ -739,10 +754,12 @@ fn fresh_key() -> IdempotencyKey {
 /// **The one launch path** — every agent spawn, client-sent or fold-emitted, runs through here (one
 /// function, two callers — never a mirrored second implementation): spawn via the host, fold
 /// `AgentSpawned` into fleet health (computing `over_cap` → Capacity), persist the run→entity binding
-/// atomically (`apply_spawn`), and start `supervise_pane` — so every launched run is stall/Dead-
-/// detected from birth (zero-problematic-state; an un-health-folded launch would be an unsupervised
-/// orphan). A dispatched engineer is additionally **assigned** its bead, whose `BeadAssigned`
-/// activity drives the fold's brief delivery + Building transition.
+/// atomically (`apply_spawn` — recording the **bound review round** for a reviewer), and start
+/// `supervise_pane` — so every launched run is stall/Dead-detected from birth
+/// (zero-problematic-state; an un-health-folded launch would be an unsupervised orphan). A
+/// dispatched engineer is additionally **assigned** its bead, whose `BeadAssigned` activity drives
+/// the fold's brief delivery + Building transition; a launch carrying a **kickoff** brief has it
+/// delivered readiness-gated right after the spawn (how an ephemeral reviewer learns what to do).
 #[allow(clippy::too_many_arguments)]
 fn launch_run<H: AgentHost>(
     state: &Arc<AppState<H>>,
@@ -753,6 +770,7 @@ fn launch_run<H: AgentHost>(
     inhabits: &EntityRef,
     label: &str,
     persona: &PersonaRef,
+    kickoff: Option<&str>,
     now_ms: u64,
 ) -> CommandOutcome {
     let run_id = RunId::new(format!("run-{}", ulid::Ulid::new()));
@@ -814,6 +832,12 @@ fn launch_run<H: AgentHost>(
         }
         Err(e) => return rejected_str(e.to_string()),
     };
+    // A launch carrying a kickoff brief (a fold-launched ephemeral reviewer) has it delivered
+    // through the journaled, readiness-gated write path right after the spawn.
+    if let Some(text) = kickoff {
+        let intent = fresh_key();
+        let _ = deliver_prompt(state, inner, intent.as_str(), &run_id, text);
+    }
     // A dispatched engineer is assigned the bead it inhabits: the resulting `BeadAssigned` activity
     // folds into the brief delivery + the Building transition (ephemeral reviewers/resolvers also
     // inhabit the bead but never become its assignee — the assignee is the run *working* it).
@@ -1039,11 +1063,94 @@ fn apply_git<H: AgentHost>(state: &Arc<AppState<H>>, inner: &mut Inner, op: GitO
     }
 }
 
+/// Produce the fold input for one observed [`DomainSignal`] — **the live producer of the
+/// agent-observed non-liveness fold inputs** (`Worker` here since 3a; `Reviewed` closed by this
+/// function — the deployed gap where a review round could never close).
+///
+/// The reviewer arm is **round-bound and idempotent**: the round is joined from the run's
+/// **spawn-time binding** in the store (never the agent echoing one); a verdict whose bound round
+/// has gone stale (≠ the authoritative `bead_review` column) is dropped **and logged** here (the
+/// fold's read-model guard double-checks); and the durable **one-verdict-per-run claim** is taken
+/// *before* the fold applies, so a transcript re-read across a restart re-produces nothing.
+fn produce_domain_signal<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    project: &ProjectId,
+    run_id: &RunId,
+    signal: DomainSignal,
+    now_ms: u64,
+) {
+    let Ok(Some(on)) = inner.db.run_entity(run_id) else {
+        return; // an unbound run has no entity to fold against
+    };
+    match signal {
+        DomainSignal::Worker(signal) => apply_engine_at(
+            state,
+            inner,
+            project,
+            EngineEvent::Worker {
+                run: run_id.clone(),
+                on,
+                signal,
+                now_ms,
+            },
+            now_ms,
+        ),
+        DomainSignal::ReviewerVerdict(verdict) => {
+            // Join run → the round bound at spawn. A verdict from a run with no bound round has no
+            // review to close — never fabricate one.
+            let Ok(Some(bound)) = inner.db.bound_round(run_id) else {
+                tracing::warn!(run = %run_id, "reviewer verdict from a run with no bound round — dropped");
+                return;
+            };
+            // Drop + log a stale verdict (the authoritative column advanced past the bound round).
+            if let EntityRef::Bead(bead) = &on {
+                let current = inner.db.review_round(bead).ok().flatten();
+                if current != Some(bound) {
+                    tracing::warn!(
+                        run = %run_id, bead = %bead, bound, ?current,
+                        "stale reviewer verdict (bound round ≠ authoritative round) — dropped"
+                    );
+                    return;
+                }
+            }
+            // One verdict per reviewer run, durably: claim before applying so a transcript re-read
+            // (same process or across a restart) can never double-apply.
+            match inner.db.claim_reviewer_verdict(run_id) {
+                Ok(true) => {}
+                Ok(false) => return, // already produced — idempotent re-read
+                Err(e) => {
+                    tracing::warn!(run = %run_id, error = %e, "verdict claim failed — not produced");
+                    return;
+                }
+            }
+            apply_engine_at(
+                state,
+                inner,
+                project,
+                EngineEvent::Reviewed {
+                    run: run_id.clone(),
+                    on,
+                    verdict,
+                    round: bound,
+                    now_ms,
+                },
+                now_ms,
+            );
+        }
+    }
+}
+
 /// Supervise one agent: stream its output and fold its liveness facts through the `HealthPolicy` until
 /// it dies or is reaped. Re-reads the run's current pane each tick so respawn/reap are followed.
 async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
     let mut last = String::new();
-    let mut last_signal: Option<WorkerSignal> = None;
+    // The marker-stream consumption cursor: how many domain signals this loop has already fed to
+    // the fold. Each NEW marker line folds exactly once per daemon run — a repeated identical
+    // signal (an engineer re-signalling NeedsReview after addressing feedback) is a new line, never
+    // a suppressed "no change". Across a restart, verdict re-reads are absorbed by the durable
+    // one-verdict-per-run claim.
+    let mut consumed_signals: usize = 0;
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     let start = tokio::time::Instant::now();
     loop {
@@ -1063,9 +1170,9 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
             .host
             .liveness(&pane)
             .unwrap_or(LivenessFact::Heartbeat);
-        // The domain channel: a structured worker signal (distinct from liveness), fed to the
-        // orchestration fold only when it *changes* (the same edge-trigger as the output frame).
-        let signal = state.host.worker_signal(&pane).ok().flatten();
+        // The domain channel: the one structured marker stream (distinct from liveness), consumed
+        // in order behind the cursor.
+        let signals = state.host.domain_signals(&pane).unwrap_or_default();
         let mut inner = state.inner.lock().await;
         let project = inner.db.run_project(&run_id).unwrap_or(system_project());
         apply_engine_at(
@@ -1079,25 +1186,10 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
             },
             now_ms,
         );
-        if let Some(signal) = signal {
-            if last_signal.as_ref() != Some(&signal) {
-                last_signal = Some(signal.clone());
-                if let Ok(Some(on)) = inner.db.run_entity(&run_id) {
-                    apply_engine_at(
-                        &state,
-                        &mut inner,
-                        &project,
-                        EngineEvent::Worker {
-                            run: run_id.clone(),
-                            on,
-                            signal,
-                            now_ms,
-                        },
-                        now_ms,
-                    );
-                }
-            }
+        for signal in signals.iter().skip(consumed_signals).cloned() {
+            produce_domain_signal(&state, &mut inner, &project, &run_id, signal, now_ms);
         }
+        consumed_signals = consumed_signals.max(signals.len());
         // A Dead worker escalates through the orchestration safety net (worktree preserved).
         if matches!(inner.engine.run_state(&run_id), Some(RunState::Dead)) {
             if let Ok(Some(on)) = inner.db.run_entity(&run_id) {

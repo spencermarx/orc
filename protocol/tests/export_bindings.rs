@@ -11,9 +11,10 @@ use ts_rs::TS;
 
 use orc_protocol::domain::{
     Agent, AgentCommandTag, AgentObservation, AutoResolveTrigger, AutonomyPosture, CommandFamily,
-    Condition, DomainStatus, DomainStatusKind, Entity, EntityCommandTag, EventTag, FidelityMatrix,
-    LifecycleRail, LivenessFact, NeedsYou, NodeState, Routing, SupervisedWorker,
-    SupervisorDirective, WorkerSignal, WorkerSignalTag,
+    Condition, DomainSignal, DomainSignalTag, DomainStatus, DomainStatusKind, Entity,
+    EntityCommandTag, EventTag, FidelityMatrix, LifecycleRail, LivenessFact, NeedsYou, NodeState,
+    ReviewVerdictTag, Routing, SupervisedWorker, SupervisorDirective, WorkerSignal,
+    WorkerSignalTag,
 };
 use orc_protocol::wire::{ClientMessage, QueryResultTag, QueryTag, ServerMessage};
 
@@ -34,6 +35,11 @@ fn export_bindings() {
     WorkerSignal::export_all_to(&dir).unwrap();
     // `WorkerSignalTag` mirrors Command/Event tags; `FoundKind` lands transitively via `WorkerSignal`.
     WorkerSignalTag::export_all_to(&dir).unwrap();
+    // The one domain-signal union (the agent→supervisor marker channel; `ReviewVerdict` lands
+    // transitively — serializable as the marker payload, never on the WS wire/`EventKind`).
+    DomainSignal::export_all_to(&dir).unwrap();
+    DomainSignalTag::export_all_to(&dir).unwrap();
+    ReviewVerdictTag::export_all_to(&dir).unwrap();
     SupervisorDirective::export_all_to(&dir).unwrap();
     NodeState::export_all_to(&dir).unwrap();
     DomainStatus::export_all_to(&dir).unwrap();

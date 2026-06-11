@@ -72,6 +72,11 @@ struct BeadOrch {
     /// True from the moment the fold emits `Launch` until the bead is assigned — the in-flight guard
     /// that prevents double-dispatch within a wave before `BeadAssigned` confirms.
     dispatched: bool,
+    /// The read-model review-round counter — a **projection** of the authoritative `bead_review`
+    /// column over the same ordered activity stream (incremented on a non-Reviewing → Reviewing
+    /// transition, exactly the store's rule), never recomputed from anything else. The fold uses it
+    /// to **drop** a stale verdict (one whose spawn-bound round ≠ the current round).
+    review_round: u32,
     /// True while a conflict-resolver agent is settling this bead's merge (disambiguates a resolver's
     /// signal from the engineer's, by sub-state rather than role).
     resolving_conflict: bool,
@@ -139,6 +144,10 @@ impl OrchestrationState {
     /// A bead's domain status, if known.
     pub fn bead_status(&self, bead: &BeadId) -> Option<DomainStatusKind> {
         self.beads.get(bead).map(|b| b.status)
+    }
+    /// A bead's read-model review round (the projection of the authoritative column), if known.
+    pub fn bead_review_round(&self, bead: &BeadId) -> Option<u32> {
+        self.beads.get(bead).map(|b| b.review_round)
     }
     /// A goal's current lifecycle phase, if known.
     pub fn goal_phase(&self, goal: &GoalId) -> Option<LifecyclePhase> {
@@ -266,6 +275,7 @@ fn launch(
     role: AgentRole,
     inhabits: EntityRef,
     label: String,
+    kickoff: Option<String>,
 ) -> EngineCommand {
     EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::Launch {
         harness,
@@ -274,6 +284,7 @@ fn launch(
         label,
         // The fold launches by role; 3b's per-member disciplines ride `PersonaRef::Named` later.
         persona: orc_protocol::domain::PersonaRef::Role(role),
+        kickoff,
     }))
 }
 
@@ -362,6 +373,7 @@ pub fn activity(
                     assignee: None,
                     merged: false,
                     dispatched: false,
+                    review_round: 0,
                     resolving_conflict: false,
                     awaiting_merge_approval: false,
                 },
@@ -416,6 +428,14 @@ pub fn activity(
         }
         EventKind::BeadStatusSet { bead, status } => {
             if let Some(b) = orch.beads.get_mut(&bead) {
+                // Entering Reviewing from a non-Reviewing status is a new review round — the same
+                // rule the store applies to the authoritative `bead_review` column, folded over the
+                // same ordered stream (a projection that agrees by construction).
+                if matches!(status, DomainStatusKind::Reviewing)
+                    && b.status != DomainStatusKind::Reviewing
+                {
+                    b.review_round += 1;
+                }
                 b.status = status;
             }
             if matches!(status, DomainStatusKind::Done) {
@@ -481,6 +501,7 @@ fn on_enter_phase(
             role,
             on.clone(),
             format!("{} for goal {}", role.label(), goal.as_str()),
+            None,
         ));
     }
     if action.dispatches_on_entry {
@@ -743,8 +764,10 @@ fn found(
 }
 
 /// Enter the always-on dev review: move the bead to Reviewing (the store increments the authoritative
-/// round) and launch an ephemeral reviewer carrying the routed `review_instructions`. The review gate
-/// (`ask_before_reviewing`, default auto) does not block the always-on dev review.
+/// round) and launch an ephemeral reviewer whose **kickoff brief** carries the routed
+/// `review_instructions` (delivered readiness-gated right after the spawn — without it a real
+/// reviewer would park at its prompt forever). The review gate (`ask_before_reviewing`, default
+/// auto) does not block the always-on dev review.
 fn enter_dev_review(
     orch: &OrchestrationState,
     project: &ProjectId,
@@ -758,34 +781,42 @@ fn enter_dev_review(
             config.harness,
             AgentRole::Reviewer,
             EntityRef::Bead(bead.clone()),
-            review_brief(config),
+            format!("reviewer for bead {}", bead.as_str()),
+            Some(review_brief(config)),
         ),
     ]
 }
 
 // ── Review verdict (orchestrator-judged) — both tiers ─────────────────────────────────────────────────
 
-/// Fold a reviewer's verdict. The orchestrator (this fold) decides the mechanical outcome; the reviewer
-/// never gates the merge. A bead verdict uses the **authoritative** round; a goal verdict uses the
+/// Fold a reviewer's verdict, with the **producing run** (the ephemeral reviewer it consumes). The
+/// orchestrator (this fold) decides the mechanical outcome; the reviewer never gates the merge. A
+/// bead verdict carries the round **bound at the reviewer's spawn**; a goal verdict uses the
 /// engine-tracked goal round.
 pub fn reviewed(
     orch: &mut OrchestrationState,
+    run: RunId,
     on: EntityRef,
     verdict: ReviewVerdict,
     round: u32,
     _now_ms: u64,
 ) -> Vec<EngineCommand> {
     match on {
-        EntityRef::Bead(bead) => dev_reviewed(orch, bead, verdict, round),
+        EntityRef::Bead(bead) => dev_reviewed(orch, run, bead, verdict, round),
         EntityRef::Goal(goal) => goal_reviewed(orch, goal, verdict),
         EntityRef::Workspace(_) | EntityRef::Project(_) => vec![],
     }
 }
 
-/// A dev-review verdict for a bead. Approve → (merge-gated) ff-merge; ChangesRequested → feedback +
-/// reset to Building, until the authoritative round hits the cap → escalate exactly once.
+/// A dev-review verdict for a bead. A verdict whose spawn-bound round ≠ the current round is
+/// **dropped** (stale — it can never merge the wrong round; the shell logs the drop). Approve →
+/// (merge-gated) ff-merge; ChangesRequested → feedback + reset to Building, until the bound round
+/// hits the cap → escalate exactly once. Either verdict **consumes** the ephemeral reviewer run
+/// that produced it: it is reaped via the deployed Halt path (zero-problematic-state — no leaked
+/// round-N reviewer lingering into round N+1, no spurious staleness from a parked idle pane).
 fn dev_reviewed(
     orch: &mut OrchestrationState,
+    run: RunId,
     bead: BeadId,
     verdict: ReviewVerdict,
     round: u32,
@@ -793,9 +824,18 @@ fn dev_reviewed(
     let Some(b) = orch.beads.get(&bead) else {
         return vec![];
     };
+    if round != b.review_round {
+        // Stale: the round advanced past the one this reviewer was spawned to judge. Drop — emit
+        // nothing (the edge logs it; the one-verdict-per-run guard already absorbed re-deliveries).
+        return vec![];
+    }
     let project = b.project.clone();
     let goal = b.goal.clone();
     let config = config_for(orch, &project);
+    // The verdict consumes its reviewer: reap the ephemeral run through the existing Halt path.
+    let reap_reviewer = EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::Halt {
+        run: run.clone(),
+    }));
     match verdict {
         ReviewVerdict::Approved => {
             // The merge gate consults the posture: YOLO/auto ff-merges; Interactive/ask withholds until
@@ -804,32 +844,36 @@ fn dev_reviewed(
                 if let Some(b) = orch.beads.get_mut(&bead) {
                     b.awaiting_merge_approval = true;
                 }
-                vec![] // withheld; surfaced via the bead's approved-pending-merge read-model state
+                // Withheld; surfaced via the bead's approved-pending-merge read-model state.
+                vec![reap_reviewer]
             } else {
-                vec![EngineCommand::Git(GitOp::FfMerge {
-                    project,
-                    goal,
-                    bead,
-                })]
+                vec![
+                    reap_reviewer,
+                    EngineCommand::Git(GitOp::FfMerge {
+                        project,
+                        goal,
+                        bead,
+                    }),
+                ]
             }
         }
         ReviewVerdict::ChangesRequested { feedback } => {
+            let mut cmds = vec![reap_reviewer];
             if round >= config.max_review_rounds {
                 // Bounded: rounds exhausted → escalate exactly once (the single transition guarantees it).
-                safety_net(
+                cmds.extend(safety_net(
                     &project,
                     &EntityRef::Bead(bead.clone()),
                     SafetyTrigger::MaxRounds,
-                )
+                ));
             } else {
                 // Deliver the feedback down-channel and reset the worker so the loop CLOSES.
-                let mut cmds = vec![];
-                if let Some(run) = orch.beads.get(&bead).and_then(|b| b.assignee.clone()) {
-                    cmds.push(send_prompt(&run, feedback_brief(&feedback)));
+                if let Some(assignee) = orch.beads.get(&bead).and_then(|b| b.assignee.clone()) {
+                    cmds.push(send_prompt(&assignee, feedback_brief(&feedback)));
                 }
                 cmds.push(set_bead_status(&project, &bead, DomainStatusKind::Building));
-                cmds
             }
+            cmds
         }
     }
 }
@@ -935,6 +979,7 @@ pub fn ready(
                 AgentRole::Engineer,
                 inhabits,
                 format!("engineer for bead {}", bead.as_str()),
+                None, // the engineer's brief rides its BeadAssigned (the one dispatch channel)
             ));
             slots -= 1;
         }
@@ -993,6 +1038,7 @@ pub fn merge_outcome(
                 AgentRole::ConflictResolver,
                 EntityRef::Bead(bead.clone()),
                 format!("conflict-resolver for bead {}", bead.as_str()),
+                None,
             )]
         }
     }
@@ -1027,6 +1073,7 @@ pub fn rebased(
             AgentRole::ConflictResolver,
             EntityRef::Bead(bead.clone()),
             format!("conflict-resolver for bead {}", bead.as_str()),
+            None,
         )]
     }
 }

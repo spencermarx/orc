@@ -89,6 +89,37 @@ impl TmuxAgentHost {
         self
     }
 
+    /// Compose the launch system prompt: the resolved persona, plus — for a structured harness
+    /// whose argv does **not** carry the signals-file path natively — the **signals-file addendum**
+    /// naming the concrete path the persona's marker-emission clause targets (the spike-recorded
+    /// mechanism: the agent appends its typed marker lines there; the supervisor observes them).
+    fn compose_system_prompt(
+        &self,
+        adapter: &dyn HarnessAdapter,
+        persona: Option<String>,
+        transcript: Option<&Path>,
+    ) -> Option<String> {
+        let addendum = (adapter.observation_source()
+            == orc_protocol::domain::ObservationSource::Structured
+            && !adapter.transcript_in_argv())
+        .then_some(transcript)
+        .flatten()
+        .map(|path| {
+            format!(
+                "## Signals file\nEmit each structured domain-signal marker your persona \
+                 instructs (one JSON object per line, nothing else on the line) by appending to \
+                 this exact file:\n{}\n",
+                path.display()
+            )
+        });
+        match (persona, addendum) {
+            (Some(p), Some(a)) => Some(format!("{p}\n\n{a}")),
+            (Some(p), None) => Some(p),
+            (None, Some(a)) => Some(a),
+            (None, None) => None,
+        }
+    }
+
     fn fake_bin(&self) -> String {
         self.agent_bin.to_string_lossy().into_owned()
     }
@@ -146,6 +177,7 @@ impl TmuxAgentHost {
             session_id: session_id.as_deref(),
             transcript,
             label,
+            role,
         };
         AgentLaunch::interactive(adapter, run_id, role, &spec)
     }
@@ -172,8 +204,10 @@ impl AgentHost for TmuxAgentHost {
             }
         }
         // The deployed control-plane requirement, wired: resolve the typed persona selector and
-        // inject it additively (where the harness supports a system-prompt flag).
+        // inject it additively (where the harness supports a system-prompt flag), composed with
+        // the signals-file addendum where the argv does not carry the path natively.
         let persona = self.resolve_persona(&req.persona, req.project_root.as_deref());
+        let prompt = self.compose_system_prompt(&adapter, persona, transcript.as_deref());
         let spec = self.interactive_launch(
             RunId::new(&req.run_id),
             req.role,
@@ -181,7 +215,7 @@ impl AgentHost for TmuxAgentHost {
             &req.label,
             transcript.as_deref(),
             req.cwd.as_deref(),
-            persona.as_deref(),
+            prompt.as_deref(),
         );
         let pane = launch(&self.tmux, &spec)?;
         self.open_durable_log(&req.run_id, &pane)?;
@@ -231,18 +265,21 @@ impl AgentHost for TmuxAgentHost {
         })
     }
 
-    fn worker_signal(&self, pane_id: &str) -> Result<Option<orc_protocol::domain::WorkerSignal>> {
+    fn domain_signals(&self, pane_id: &str) -> Result<Vec<orc_protocol::domain::DomainSignal>> {
         // The domain channel rides the same structured substrate as liveness but is classified
-        // separately. A capture-fallback harness has no structured channel → no signal (fail-safe to
-        // a human via the liveness path); a domain verdict is never scraped from the screen.
+        // separately — ONE observer over the ONE `DomainSignal` union (worker signals + reviewer
+        // verdicts), returned as the full ordered marker stream (the api consumes it behind a
+        // cursor). A capture-fallback harness has no structured channel → no signals (fail-safe to
+        // a human via the liveness path); a domain signal/verdict is never scraped from the screen.
         let adapter = self.adapter_for_pane(pane_id)?;
         if adapter.observation_source() != ObservationSource::Structured {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         Ok(self
             .transcript_for_pane(pane_id)
             .as_deref()
-            .and_then(orc_supervisor::observe_worker_signal_file))
+            .map(orc_supervisor::observe_domain_signals_file)
+            .unwrap_or_default())
     }
 
     fn capture(&self, pane_id: &str) -> Result<String> {
@@ -325,12 +362,14 @@ impl AgentHost for TmuxAgentHost {
         // Re-resolve the role persona for the respawned run; the preserved worktree doubles as the
         // project root for the `.orc/` override (a worktree checkout carries the project's `.orc/`).
         let persona = self.resolve_persona(&PersonaRef::Role(role), cwd.as_deref());
+        let prompt = self.compose_system_prompt(&adapter, persona, transcript.as_deref());
         let spec = AdapterLaunch {
             worktree: cwd.as_deref().or(self.workdir.as_deref()),
-            persona: persona.as_deref(),
+            persona: prompt.as_deref(),
             session_id: session_id.as_deref(),
             transcript: transcript.as_deref(),
             label: "respawn",
+            role,
         };
         let relaunch = AgentLaunch::interactive(&adapter, RunId::new(run.clone()), role, &spec);
         let pane = launch(&self.tmux, &relaunch)?;

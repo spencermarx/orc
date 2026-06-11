@@ -40,9 +40,24 @@ fn generate_real_cassettes() {
         let fx = TmuxFixture::new();
         let harness = recipe.harness;
         match record_real(fx.server(), &recipe) {
-            Ok(cassette) => {
+            Ok(mut cassette) => {
                 let name = format!("{}.json", orc_harness::cassette_basename(harness));
                 let path = cassette_dir().join(&name);
+                // Preserve the committed structured profile (the domain-signal markers recorded by
+                // the dedicated `ORC_REAL_DOMAIN_SIGNALS` lane) — the startup recorder cannot
+                // produce it (it never runs an LLM turn) and must not silently erase it.
+                if let Ok(committed) = orc_cassette::Cassette::load(&path) {
+                    if cassette.structured.is_none() {
+                        cassette.structured = committed.structured;
+                        if let Some(s) = &cassette.structured {
+                            cassette.provenance.note = committed.provenance.note.clone();
+                            eprintln!(
+                                "record_cassettes: preserved {} committed domain-signal marker(s)",
+                                s.domain_signals.len()
+                            );
+                        }
+                    }
+                }
                 cassette.save(&path).expect("write real cassette");
                 eprintln!(
                     "record_cassettes: wrote {} (real {harness:?})",

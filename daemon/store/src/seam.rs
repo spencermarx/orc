@@ -161,14 +161,25 @@ fn do_resolve_condition(
 
 // ── Run → entity binding (persisted atomically at spawn) ────────────────────────────────────────────
 
-fn bind_run_tx(tx: &Connection, run: &RunId, inhabits: &EntityRef, project: &str) -> Result<()> {
+/// Persist the run→entity binding, recording the **round bound at spawn** for a review run (`None`
+/// for every other run). The bound round is what the `Reviewed` producer later joins — never the
+/// agent echoing a round, never recomputed.
+fn bind_run_tx(
+    tx: &Connection,
+    run: &RunId,
+    inhabits: &EntityRef,
+    project: &str,
+    bound_round: Option<u32>,
+) -> Result<()> {
     let (kind, id) = entity_parts(inhabits);
     tx.execute(
-        "INSERT INTO run_binding (run, project_id, entity_kind, entity_id) VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO run_binding (run, project_id, entity_kind, entity_id, bound_round)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(run) DO UPDATE SET project_id = excluded.project_id,
                                         entity_kind = excluded.entity_kind,
-                                        entity_id = excluded.entity_id",
-        params![run.as_str(), project, kind, id],
+                                        entity_id = excluded.entity_id,
+                                        bound_round = excluded.bound_round",
+        params![run.as_str(), project, kind, id, bound_round],
     )?;
     Ok(())
 }
@@ -388,7 +399,16 @@ impl Db {
         }
         let project =
             model::project_of(&tx, inhabits)?.unwrap_or_else(|| SYSTEM_PROJECT_ID.to_owned());
-        bind_run_tx(&tx, run, inhabits, &project)?;
+        // A reviewer spawned onto a bead is **bound to the round it judges** — read from the
+        // authoritative `bead_review` column in this same transaction (the `SetBeadStatus →
+        // Reviewing` increment precedes the fold-emitted reviewer `Launch` in command order).
+        let bound_round = match (role, inhabits) {
+            (AgentRole::Reviewer, EntityRef::Bead(bead)) => {
+                model::review_round(&tx, bead.as_str())?
+            }
+            _ => None,
+        };
+        bind_run_tx(&tx, run, inhabits, &project, bound_round)?;
         let mut deltas = vec![emit_plain(
             &tx,
             self.clock.as_ref(),
@@ -531,6 +551,36 @@ impl Db {
     /// The entity a run inhabits (resolving a run-scoped liveness fact to its bead/goal).
     pub fn run_entity(&self, run: &RunId) -> Result<Option<EntityRef>> {
         run_entity_tx(&self.conn, run)
+    }
+
+    /// The review round a run was **bound to at spawn** (`None` for a non-review run / unknown
+    /// run). The `Reviewed` producer joins run → this record — never the agent echoing a round.
+    pub fn bound_round(&self, run: &RunId) -> Result<Option<u32>> {
+        let round: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT bound_round FROM run_binding WHERE run = ?1",
+                [run.as_str()],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                other => Err(other),
+            })?;
+        Ok(round.flatten().map(|r| r as u32))
+    }
+
+    /// Claim the **one verdict per reviewer run**: atomically flips the run's `verdict_produced`
+    /// flag and returns whether THIS caller won the claim. A transcript re-read (same daemon run or
+    /// across a restart) finds the flag already set and produces nothing — idempotent by
+    /// construction, durably.
+    pub fn claim_reviewer_verdict(&mut self, run: &RunId) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE run_binding SET verdict_produced = 1 WHERE run = ?1 AND verdict_produced = 0",
+            [run.as_str()],
+        )?;
+        Ok(changed == 1)
     }
 
     /// The project an entity belongs to (scoping a wire-produced engine event like `Approve`).

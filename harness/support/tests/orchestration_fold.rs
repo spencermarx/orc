@@ -330,6 +330,7 @@ fn a_completed_bead_re_waves_ready() {
 
 fn reviewed(on: EntityRef, verdict: ReviewVerdict, round: u32) -> EngineEvent {
     EngineEvent::Reviewed {
+        run: RunId::new("rev-1"),
         on,
         verdict,
         round,
@@ -337,9 +338,42 @@ fn reviewed(on: EntityRef, verdict: ReviewVerdict, round: u32) -> EngineEvent {
     }
 }
 
+/// Advance a bead's read-model review round to `n` and leave it in Reviewing — the same
+/// non-Reviewing → Reviewing transitions the live path folds (the store's authoritative rule).
+fn in_review_round(mut s: EngineState, b: &str, n: u32) -> EngineState {
+    for i in 0..n {
+        if i > 0 {
+            s = fold(
+                &s,
+                act(EventKind::BeadStatusSet {
+                    bead: bead(b),
+                    status: DomainStatusKind::Building,
+                }),
+            )
+            .0;
+        }
+        s = fold(
+            &s,
+            act(EventKind::BeadStatusSet {
+                bead: bead(b),
+                status: DomainStatusKind::Reviewing,
+            }),
+        )
+        .0;
+    }
+    s
+}
+
+/// Does a command list reap `run` via the existing Halt path?
+fn reaps_run(cmds: &[EngineCommand], run: &str) -> bool {
+    cmds.iter().any(|c| {
+        matches!(c, EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::Halt { run: r })) if r.as_str() == run)
+    })
+}
+
 #[test]
-fn approved_review_ff_merges_under_an_auto_merge_posture() {
-    let s = seeded(yolo_cfg(), LifecyclePhase::Build, &["b1"]);
+fn approved_review_ff_merges_under_an_auto_merge_posture_and_reaps_the_reviewer() {
+    let s = in_review_round(seeded(yolo_cfg(), LifecyclePhase::Build, &["b1"]), "b1", 1);
     let (_, cmds) = fold(
         &s,
         reviewed(EntityRef::Bead(bead("b1")), ReviewVerdict::Approved, 1),
@@ -347,10 +381,12 @@ fn approved_review_ff_merges_under_an_auto_merge_posture() {
     assert!(cmds
         .iter()
         .any(|c| matches!(c, EngineCommand::Git(GitOp::FfMerge { .. }))));
+    // The verdict consumes its ephemeral reviewer — reaped via the existing Halt path.
+    assert!(reaps_run(&cmds, "rev-1"));
 }
 
 #[test]
-fn changes_requested_delivers_feedback_and_resets_to_building() {
+fn changes_requested_delivers_feedback_resets_to_building_and_reaps_the_superseded_reviewer() {
     // The bead must be assigned so feedback is delivered down-channel.
     let mut s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
     s = fold(
@@ -361,6 +397,7 @@ fn changes_requested_delivers_feedback_and_resets_to_building() {
         }),
     )
     .0;
+    s = in_review_round(s, "b1", 1);
     let (_, cmds) = fold(
         &s,
         reviewed(
@@ -378,12 +415,43 @@ fn changes_requested_delivers_feedback_and_resets_to_building() {
             if run.as_str() == "eng-1" && text.contains("tighten the types")
     )));
     assert!(emits_set_status(&cmds, DomainStatusKind::Building));
+    // No leaked round-N reviewer emitting into round N+1: the superseded reviewer is reaped.
+    assert!(reaps_run(&cmds, "rev-1"));
+}
+
+#[test]
+fn a_stale_round_verdict_is_dropped() {
+    // The round advanced past the one this reviewer was spawned to judge (bound 1, current 2): the
+    // verdict is DROPPED — no merge, no feedback, no status change, nothing (it can never merge the
+    // wrong round). The duplicate/replay case is the producer's one-verdict-per-run claim.
+    let s = in_review_round(seeded(yolo_cfg(), LifecyclePhase::Build, &["b1"]), "b1", 2);
+    let (next, cmds) = fold(
+        &s,
+        reviewed(EntityRef::Bead(bead("b1")), ReviewVerdict::Approved, 1),
+    );
+    assert!(
+        cmds.is_empty(),
+        "a stale verdict folds to nothing: {cmds:?}"
+    );
+    assert_eq!(
+        next.orch.bead_status(&bead("b1")),
+        Some(DomainStatusKind::Reviewing)
+    );
+    // The current-round verdict still lands normally afterwards.
+    let (_, cmds) = fold(
+        &next,
+        reviewed(EntityRef::Bead(bead("b1")), ReviewVerdict::Approved, 2),
+    );
+    assert!(cmds
+        .iter()
+        .any(|c| matches!(c, EngineCommand::Git(GitOp::FfMerge { .. }))));
 }
 
 #[test]
 fn max_review_rounds_escalates_exactly_once() {
-    let s = seeded(cfg(), LifecyclePhase::Build, &["b1"]); // max_review_rounds = 3
-                                                           // At the cap, a further ChangesRequested escalates instead of looping.
+    // max_review_rounds = 3: at the cap (bound round = current round = 3), a further
+    // ChangesRequested escalates instead of looping.
+    let s = in_review_round(seeded(cfg(), LifecyclePhase::Build, &["b1"]), "b1", 3);
     let (_, cmds) = fold(
         &s,
         reviewed(
@@ -411,6 +479,8 @@ fn max_review_rounds_escalates_exactly_once() {
         !emits_set_status(&cmds, DomainStatusKind::Building),
         "it does not request another round"
     );
+    // The exhausted-round reviewer is consumed too (zero-problematic-state).
+    assert!(reaps_run(&cmds, "rev-1"));
 }
 
 #[test]
@@ -452,6 +522,42 @@ fn goal_review_gates_delivery_then_passes_to_deliver() {
 }
 
 #[test]
+fn a_silent_reviewer_surfaces_to_a_human_and_never_auto_approves() {
+    // Capture-only / silent reviewer (no structured channel → no verdict): the bead must not hang
+    // silently in Reviewing — the deployed Stalled/Dead safety net surfaces it (the respawn-
+    // exhausted reviewer arrives here as AgentDead) — and NOTHING fabricates a verdict: no merge,
+    // no Done, no feedback. Fail-safe-to-human, never auto-approve.
+    let s = in_review_round(seeded(yolo_cfg(), LifecyclePhase::Build, &["b1"]), "b1", 1);
+    let (next, cmds) = fold(
+        &s,
+        EngineEvent::AgentDead {
+            run: RunId::new("rev-silent"),
+            on: EntityRef::Bead(bead("b1")),
+            now_ms: 0,
+        },
+    );
+    assert!(
+        emits_condition(&cmds, ConditionKind::Escalation),
+        "the silent reviewer's bead is surfaced for a human"
+    );
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, EngineCommand::Git(GitOp::FfMerge { .. }))),
+        "no fabricated approval"
+    );
+    assert!(
+        !emits_set_status(&cmds, DomainStatusKind::Done),
+        "the bead is not silently completed"
+    );
+    assert_eq!(
+        next.orch.bead_status(&bead("b1")),
+        Some(DomainStatusKind::Reviewing),
+        "the bead's state is honest (still in review, now escalated) — never auto-approved"
+    );
+}
+
+#[test]
 fn goal_review_failure_creates_corrective_beads_and_re_dispatches() {
     let config = OrchestrationConfig {
         goal_review: Hook::new("strict review"),
@@ -480,7 +586,7 @@ fn goal_review_failure_creates_corrective_beads_and_re_dispatches() {
 #[test]
 fn merge_gate_withholds_under_interactive_and_releases_on_approve() {
     // Interactive + the default merge gate (Ask): an approval withholds the ff-merge until Approve.
-    let mut s = seeded(cfg(), LifecyclePhase::Build, &["b1"]);
+    let mut s = in_review_round(seeded(cfg(), LifecyclePhase::Build, &["b1"]), "b1", 1);
     let (after, withheld) = fold(
         &s,
         reviewed(EntityRef::Bead(bead("b1")), ReviewVerdict::Approved, 1),
@@ -550,9 +656,10 @@ fn the_safety_net_escalates_under_every_posture_and_signal() {
             "{label}: out-of-scope"
         );
 
-        // Max review rounds → ESCALATION.
+        // Max review rounds → ESCALATION (the bead actually at the capped round).
+        let s3 = in_review_round(s.clone(), "b1", 3);
         let (_, c) = fold(
-            &s,
+            &s3,
             reviewed(
                 EntityRef::Bead(bead("b1")),
                 ReviewVerdict::ChangesRequested {
@@ -599,7 +706,11 @@ fn the_safety_net_escalates_under_every_posture_and_signal() {
         );
 
         // Unsettled conflict → ESCALATION: a resolver that reports Blocked while resolving.
-        let mut sc = seeded(config.clone(), LifecyclePhase::Build, &["b2"]);
+        let mut sc = in_review_round(
+            seeded(config.clone(), LifecyclePhase::Build, &["b2"]),
+            "b2",
+            1,
+        );
         sc = fold(
             &sc,
             reviewed(EntityRef::Bead(bead("b2")), ReviewVerdict::Approved, 1),

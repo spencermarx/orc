@@ -665,3 +665,105 @@ fn inbox_rebuild_equals_incremental() {
     assert_eq!(rebuilt.len(), 1, "only B's Blocked remains open");
     assert_eq!(rebuilt[0].condition.kind, ConditionKind::Blocked);
 }
+
+// ── The domain-signal review rails (wire-agent-domain-signals): the round bound at spawn + the
+// one-verdict-per-run claim ─────────────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_reviewer_spawn_binds_the_round_it_judges_and_other_runs_bind_none() {
+    let mut db = db();
+    let project = create_project(&mut db, "k-p");
+    let goal = create_goal(&mut db, "k-g", &project);
+    let bead = create_bead(&mut db, "k-b", &project, &goal);
+
+    // The bead enters Reviewing — the authoritative round becomes 1 — BEFORE the reviewer spawns
+    // (the fold's command order: SetBeadStatus(Reviewing), then Launch).
+    db.apply_command(
+        &key("k-reviewing"),
+        &EntityCommand::SetBeadStatus {
+            project: project.clone(),
+            bead: bead.clone(),
+            status: DomainStatusKind::Reviewing,
+        },
+    )
+    .unwrap();
+    let reviewer = RunId::new("run-reviewer");
+    db.apply_spawn(
+        &key("k-spawn-rev"),
+        &reviewer,
+        &EntityRef::Bead(bead.clone()),
+        AgentRole::Reviewer,
+        Harness::Fake,
+        false,
+    )
+    .unwrap();
+    // The reviewer is bound to the round it was launched to judge — the producer joins THIS record,
+    // never the agent echoing a round.
+    assert_eq!(db.bound_round(&reviewer).unwrap(), Some(1));
+
+    // A non-review run binds no round (there is no review for it to close).
+    let engineer = RunId::new("run-engineer");
+    db.apply_spawn(
+        &key("k-spawn-eng"),
+        &engineer,
+        &EntityRef::Bead(bead.clone()),
+        AgentRole::Engineer,
+        Harness::Fake,
+        false,
+    )
+    .unwrap();
+    assert_eq!(db.bound_round(&engineer).unwrap(), None);
+    assert_eq!(db.bound_round(&RunId::new("run-unknown")).unwrap(), None);
+}
+
+#[test]
+fn one_verdict_per_reviewer_run_holds_durably_across_a_restart() {
+    // The claim is a durable uniqueness guarantee: the first producer wins, every re-read — in the
+    // same daemon run or after a restart re-reads the transcript — produces nothing.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("orc.sqlite");
+    let bead;
+    let reviewer = RunId::new("run-reviewer");
+    {
+        let mut db = Db::open(&path).unwrap();
+        let project = create_project(&mut db, "k-p");
+        let goal = create_goal(&mut db, "k-g", &project);
+        bead = create_bead(&mut db, "k-b", &project, &goal);
+        db.apply_command(
+            &key("k-reviewing"),
+            &EntityCommand::SetBeadStatus {
+                project: project.clone(),
+                bead: bead.clone(),
+                status: DomainStatusKind::Reviewing,
+            },
+        )
+        .unwrap();
+        db.apply_spawn(
+            &key("k-spawn"),
+            &reviewer,
+            &EntityRef::Bead(bead.clone()),
+            AgentRole::Reviewer,
+            Harness::Fake,
+            false,
+        )
+        .unwrap();
+        assert!(
+            db.claim_reviewer_verdict(&reviewer).unwrap(),
+            "first claim wins"
+        );
+        assert!(
+            !db.claim_reviewer_verdict(&reviewer).unwrap(),
+            "a re-read claims nothing"
+        );
+    }
+    // Restart: the claim survives — idempotent by construction, not by in-memory state.
+    let mut db = Db::open(&path).unwrap();
+    assert!(
+        !db.claim_reviewer_verdict(&reviewer).unwrap(),
+        "a transcript re-read across a restart cannot double-produce"
+    );
+    // The binding (and its bound round) also survives for the join.
+    assert_eq!(db.bound_round(&reviewer).unwrap(), Some(1));
+    // An unknown run can never claim (no fabricated verdicts for unbound runs).
+    assert!(!db.claim_reviewer_verdict(&RunId::new("run-ghost")).unwrap());
+}

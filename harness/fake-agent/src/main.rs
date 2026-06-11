@@ -12,9 +12,14 @@
 //! harness's behavior.
 //!
 //! Usage:
-//!   fake-agent [--label L] [--script PATH] [--profile generic|claude]
+//!   fake-agent [--label L] [--script PATH] [--profile generic|claude] [--role LABEL]
 //!              [--transcript PATH] [--cassette PATH] [--no-bracketed-paste]
 //!              [--append-system-prompt TEXT]
+//!
+//! Script resolution: `--script` wins; else the **role-scoped** `ORC_FAKE_SCRIPT_<ROLE>` (e.g.
+//! `ORC_FAKE_SCRIPT_REVIEWER` when launched `--role reviewer`); else `ORC_FAKE_SCRIPT`; else the
+//! built-in default. Role scoping lets one daemon-spawned fleet behave per role (the engineer works
+//! its brief while the reviewer it triggers reviews and emits its verdict).
 
 mod run;
 mod script;
@@ -32,7 +37,8 @@ fn main() {
 
 fn real_main() -> i32 {
     let mut label = "agent".to_string();
-    let mut script_path: Option<PathBuf> = std::env::var_os("ORC_FAKE_SCRIPT").map(PathBuf::from);
+    let mut script_flag: Option<PathBuf> = None;
+    let mut role: Option<String> = None;
     let mut profile = Profile::Generic;
     let mut transcript: Option<PathBuf> =
         std::env::var_os("ORC_FAKE_TRANSCRIPT").map(PathBuf::from);
@@ -45,7 +51,8 @@ fn real_main() -> i32 {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--label" => label = args.next().unwrap_or(label),
-            "--script" => script_path = args.next().map(PathBuf::from),
+            "--script" => script_flag = args.next().map(PathBuf::from),
+            "--role" => role = args.next(),
             "--transcript" => transcript = args.next().map(PathBuf::from),
             "--cassette" => cassette_path = args.next().map(PathBuf::from),
             "--no-bracketed-paste" => bracketed_paste = false,
@@ -63,6 +70,16 @@ fn real_main() -> i32 {
             }
         }
     }
+
+    // Script resolution: explicit flag > role-scoped env > generic env > built-in default.
+    let script_path: Option<PathBuf> = script_flag
+        .or_else(|| {
+            role.as_deref().and_then(|r| {
+                std::env::var_os(format!("ORC_FAKE_SCRIPT_{}", r.to_ascii_uppercase()))
+                    .map(PathBuf::from)
+            })
+        })
+        .or_else(|| std::env::var_os("ORC_FAKE_SCRIPT").map(PathBuf::from));
 
     let cassette = match &cassette_path {
         Some(path) => match Cassette::load(path) {

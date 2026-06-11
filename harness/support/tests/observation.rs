@@ -96,12 +96,13 @@ fn claude_observed_from_transcript_not_screen_scraping() {
     let dir = tempfile::tempdir().unwrap();
     let transcript = dir.path().join("r-struct.jsonl");
 
-    // A claude-profile fake that writes an assistant turn to the transcript, with on-screen text that
-    // matches no cassette signature.
+    // A claude-profile fake that writes an assistant turn to the transcript, with on-screen text
+    // that matches no cassette signature. It then hangs MID-TURN (no turn-stop marker — `idle`
+    // would honestly write one, as a real CLI's transcript does at its prompt).
     let (_pane, _f) = launch_scripted(
         server,
         "r-struct",
-        r#"[{"step":"output","text":"plain prose, no signature"},{"step":"idle"}]"#,
+        r#"[{"step":"output","text":"plain prose, no signature"},{"step":"hang"}]"#,
         &[
             "--profile",
             "claude",
@@ -124,11 +125,12 @@ fn claude_observed_from_transcript_not_screen_scraping() {
 }
 
 #[test]
-fn worker_signal_sourced_from_the_real_fake_agent_transcript() {
-    // End-to-end (real tmux + the real fake-agent binary): a `signal` step writes the structured
-    // worker-signal transcript line, and the supervisor classifies it back into the typed WorkerSignal
-    // — the keystone up-channel that feeds the orchestration fold (no screen-scraping a domain verdict).
-    use orc_protocol::domain::WorkerSignal;
+fn domain_signals_sourced_from_the_real_fake_agent_transcript() {
+    // End-to-end (real tmux + the real fake-agent binary): `signal` steps write the structured
+    // marker lines — BOTH union arms — and the supervisor's ONE classifier parses them back into
+    // the typed DomainSignal (the up-channel that feeds the orchestration fold; no screen-scraping
+    // a domain signal or verdict).
+    use orc_protocol::domain::{DomainSignal, ReviewVerdict, WorkerSignal};
     let fx = TmuxFixture::new();
     let server = fx.server();
     let dir = tempfile::tempdir().unwrap();
@@ -137,7 +139,11 @@ fn worker_signal_sourced_from_the_real_fake_agent_transcript() {
     let (_pane, _f) = launch_scripted(
         server,
         "r-signal",
-        r#"[{"step":"output","text":"working on it"},{"step":"signal","signal":{"signal":"NeedsReview"}},{"step":"idle"}]"#,
+        r#"[{"step":"output","text":"working on it"},
+            {"step":"signal","signal":{"type":"worker_signal","signal":"NeedsReview"}},
+            {"step":"await_keys","pattern":"verdict please"},
+            {"step":"signal","signal":{"type":"reviewer_verdict","verdict":"ChangesRequested","feedback":"add tests"}},
+            {"step":"idle"}]"#,
         &[
             "--profile",
             "claude",
@@ -146,19 +152,91 @@ fn worker_signal_sourced_from_the_real_fake_agent_transcript() {
         ],
     );
 
+    // The worker arm lands first…
     assert!(
         wait_until(
-            || orc_supervisor::observe_worker_signal_file(&transcript)
-                == Some(WorkerSignal::NeedsReview),
+            || orc_supervisor::observe_domain_signal_file(&transcript)
+                == Some(DomainSignal::Worker(WorkerSignal::NeedsReview)),
             T
         ),
         "the worker signal must be sourced from the structured transcript"
     );
-    // The two channels stay distinct: the liveness classifier never reads the worker-signal line as a
-    // health observation (its last decisive liveness event is the assistant turn → Producing).
+    // …then the reviewer-verdict arm (the last marker line decides), through the SAME observer.
+    server.send_text(&_pane, "verdict please").unwrap();
+    server.send_enter(&_pane).unwrap();
+    assert!(
+        wait_until(
+            || orc_supervisor::observe_domain_signal_file(&transcript)
+                == Some(DomainSignal::ReviewerVerdict(
+                    ReviewVerdict::ChangesRequested {
+                        feedback: "add tests".into()
+                    }
+                )),
+            T
+        ),
+        "the reviewer verdict must be sourced from the same structured channel"
+    );
+    // The two channels stay distinct: the liveness classifier never reads a marker line as a
+    // health observation (its last decisive liveness event is the idle turn-stop → TurnComplete,
+    // never the verdict marker).
     assert_eq!(
         orc_supervisor::observe_transcript_file(&transcript),
-        Some(AgentObservation::Producing)
+        Some(AgentObservation::TurnComplete)
+    );
+}
+
+#[test]
+fn a_capture_only_harness_yields_no_domain_signal_even_with_markers_on_disk() {
+    // The capture-only fallback never fabricates: a harness with no structured channel yields NO
+    // domain signal — even when a marker-shaped file exists at the supervisor's path — so the agent
+    // stays on the liveness fail-safe-to-human path. The host keys off the pane's `@orc_harness`
+    // identity (the adapter's observation source), never off file presence.
+    use orc_api::AgentHost;
+    let fx = TmuxFixture::new();
+    let server = fx.server();
+    let dir = tempfile::tempdir().unwrap();
+    let transcripts = dir.path().join("transcripts");
+    std::fs::create_dir_all(&transcripts).unwrap();
+    let host = orcd::TmuxAgentHost::new(server.clone(), fake_agent_bin())
+        .with_transcripts_dir(Some(transcripts.clone()));
+
+    // The same marker stream on disk for two runs; only the harness identity differs.
+    for run in ["r-capture", "r-structured"] {
+        std::fs::write(
+            transcripts.join(format!("{run}.jsonl")),
+            "{\"type\":\"worker_signal\",\"signal\":\"NeedsReview\"}\n\
+             {\"type\":\"reviewer_verdict\",\"verdict\":\"Approved\"}\n",
+        )
+        .unwrap();
+    }
+    // A pane stamped with a capture-only harness identity (gemini) running the fake binary — the
+    // transport cannot tell; the OBSERVATION POLICY is what is under test.
+    let script = r#"[{"step":"idle"}]"#;
+    let mut f = std::fs::File::create(dir.path().join("idle.json")).unwrap();
+    f.write_all(script.as_bytes()).unwrap();
+    let spawn = |run: &str, token: &str| {
+        server
+            .spawn_pane(
+                run,
+                "engineer",
+                token,
+                None,
+                &fake_agent_bin().to_string_lossy(),
+                &["--script", &dir.path().join("idle.json").to_string_lossy()],
+            )
+            .unwrap()
+    };
+    let capture_pane = spawn("r-capture", "gemini");
+    let structured_pane = spawn("r-structured", "fake");
+
+    // Capture-only → NO domain signal (nothing to fabricate from), despite the on-disk markers…
+    assert_eq!(host.domain_signals(&capture_pane).unwrap(), Vec::new());
+    // …while the structured harness reads the same stream through the one observer.
+    let signals = host.domain_signals(&structured_pane).unwrap();
+    assert_eq!(
+        signals.len(),
+        2,
+        "the structured stream is observed: {signals:?}"
     );
 }
 

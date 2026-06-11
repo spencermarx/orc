@@ -3,7 +3,7 @@
   "schema": 1,
   "provenance": {
     "recorded_from_real_cli": true,
-    "note": "recorded from the real Claude CLI in tmux (startup → ready); working is detected at runtime via the activity watchdog"
+    "note": "recorded from the real Claude CLI in tmux (startup → ready); working is detected at runtime via the activity watchdog; domain_signals recorded from a real Claude reviewer run (v2.1.153, 2026-06-11): persona-instructed append of the typed marker to the supervisor-owned signals file — both verdict arms, verbatim"
   },
   "ready": {
     "render": "  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents                                                ◉ xhigh · /effort",
@@ -40,5 +40,12 @@
       ]
     }
   ],
-  "structured": null
+  "structured": {
+    "transcript": [],
+    "hooks": [],
+    "domain_signals": [
+      "{\"type\":\"reviewer_verdict\",\"verdict\":\"Approved\"}",
+      "{\"type\":\"reviewer_verdict\",\"verdict\":\"ChangesRequested\",\"feedback\":\"1) div() does not handle division by zero — either guard b == 0 with a clear ValueError/documented behavior or document that ZeroDivisionError propagates. 2) No tests — add tests for div() covering normal division, negative/float inputs, and the b == 0 case. 3) Commit message \\\"stuff\\\" violates the repo convention (e.g. feat: add()); use something like feat: div(). 4) Missing docstring — replace the # divide comment with a docstring matching add.py style. 5) unused_helper() is dead code out of scope for this commit — remove it. 6) PEP 8: add two blank lines between top-level function definitions.\"}"
+    ]
+  }
 }

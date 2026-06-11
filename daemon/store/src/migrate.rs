@@ -40,6 +40,11 @@ const STEPS: &[Step] = &[
         name: "live-execution model (typed project class, repo location, bead detail + identity)",
         up: step_3_live_execution_model,
     },
+    Step {
+        version: 4,
+        name: "domain-signal channel (the round bound at reviewer spawn + one verdict per run)",
+        up: step_4_domain_signal_channel,
+    },
 ];
 
 /// Apply every pending step in order, each in its own transaction. Returns the version reached.
@@ -315,26 +320,38 @@ fn step_3_live_execution_model(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Step 4 — the domain-signal channel's review safety rails on `run_binding`: the **round bound at
+/// reviewer spawn** (`bound_round`, NULL for non-review runs — the `Reviewed` producer joins
+/// run → bound round, never the agent echoing one) and the **one-verdict-per-run** claim
+/// (`verdict_produced`, a durable uniqueness guarantee that makes transcript re-reads across a
+/// restart idempotent by construction).
+fn step_4_domain_signal_channel(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "ALTER TABLE run_binding ADD COLUMN bound_round INTEGER;
+         ALTER TABLE run_binding ADD COLUMN verdict_produced INTEGER NOT NULL DEFAULT 0;",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn target_is_three() {
-        assert_eq!(target_version(), 3);
+    fn target_is_four() {
+        assert_eq!(target_version(), 4);
     }
 
     #[test]
     fn fresh_db_migrates_straight_to_target() {
         let mut conn = Connection::open_in_memory().unwrap();
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 3);
+        assert_eq!(reached, 4);
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(v, 3);
+        assert_eq!(v, 4);
     }
 
     #[test]
@@ -431,7 +448,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 3);
+        assert_eq!(reached, 4);
         // The system project is typed; the v2 rows carry the new columns with sound defaults.
         let kind: String = conn
             .query_row(
@@ -457,7 +474,37 @@ mod tests {
             .unwrap();
         assert_eq!(involve, None, "NULL = the project config default");
         // Idempotent: a re-run applies nothing and stays at v3.
-        assert_eq!(run(&mut conn).unwrap(), 3);
+        assert_eq!(run(&mut conn).unwrap(), 4);
+    }
+
+    #[test]
+    fn v4_adds_the_review_rails_to_existing_bindings_with_sound_defaults() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Simulate an on-disk v3 database with a live run binding.
+        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);")
+            .unwrap();
+        step_1_baseline(&conn).unwrap();
+        step_2_state_engine(&conn).unwrap();
+        step_3_live_execution_model(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version) VALUES (1),(2),(3);
+             INSERT INTO run_binding (run, project_id, entity_kind, entity_id)
+                 VALUES ('r1', 'proj-system', 'Project', 'proj-system');",
+        )
+        .unwrap();
+
+        assert_eq!(run(&mut conn).unwrap(), 4);
+        // The pre-v4 binding carries the new rails with sound defaults: no bound round (not a
+        // review run), no verdict produced.
+        let (bound, produced): (Option<i64>, i64) = conn
+            .query_row(
+                "SELECT bound_round, verdict_produced FROM run_binding WHERE run = 'r1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bound, None, "NULL = not a round-bound run");
+        assert_eq!(produced, 0, "no verdict produced yet");
     }
 
     #[test]
@@ -477,7 +524,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 3);
+        assert_eq!(reached, 4);
         // The v2 write-model tables now exist.
         for t in [
             "workspace",

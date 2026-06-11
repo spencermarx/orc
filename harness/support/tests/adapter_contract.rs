@@ -31,6 +31,7 @@ fn launch_spec() -> AdapterLaunch<'static> {
         session_id: Some(SESSION),
         transcript: None,
         label: "contract",
+        role: AgentRole::Engineer,
     }
 }
 

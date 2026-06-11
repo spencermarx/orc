@@ -133,6 +133,7 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
                 ),
                 label: "wsk".into(),
                 persona: orc_protocol::domain::PersonaRef::Role(AgentRole::Engineer),
+                kickoff: None,
             }),
         }),
     )
