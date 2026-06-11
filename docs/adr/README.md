@@ -10,10 +10,10 @@ competing source.
 | [001](ADR-001-cqrs-lite-vs-event-sourcing.md) | CQRS-lite vs full event sourcing | **Accepted** | `state-store`/`command-seam`/`read-projections` (Phase 2; record-authoritative provision in the live execution path) |
 | [002](ADR-002-work-tracking-sqlite-vs-dolt.md) | Work-tracking in SQLite vs Dolt | **Accepted** | `work-tracking` (Phase 2; the done definition live since the live execution path) |
 | [003](ADR-003-conditions-as-data.md) | Conditions as data-driven descriptors | Proposed | `domain-model` |
-| [004](ADR-004-parametric-supervised-worker.md) | Parametric supervised-worker protocol | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, both tiers) |
+| [004](ADR-004-parametric-supervised-worker.md) | Parametric supervised-worker protocol | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, both tiers); production half in `agent-domain-signals` (M1) |
 | [005](ADR-005-lifecycle-phases-as-data.md) | Lifecycle phases as data | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, generic rail) |
 | [006](ADR-006-liveness-facts-vs-health-policy.md) | Supervision liveness-facts vs engine health-policy | **Accepted** | `agent-test-harness` |
-| [007](ADR-007-cost-bounded-context.md) | Cost as a bounded context | Proposed | cost capability (Phase 3) |
+| [007](ADR-007-cost-bounded-context.md) | Cost as a bounded context | Proposed | cost capability (Phase 3); its `BudgetConfig` slice defined by `config-resolution` (M1) |
 | [008](ADR-008-anti-slop-typed-primitives.md) | Anti-slop as enforceable typed primitives | Proposed | design system (Phase 4) |
 | [009](ADR-009-shared-core-two-shells.md) | Shared core + two responsive shells | Proposed | shell (Phase 4) |
 | [010](ADR-010-backend-language-rust.md) | Backend language = Rust | **Accepted** | `workspace-foundation` |
@@ -29,3 +29,14 @@ ADR-002; Phase 3a accepted ADR-004 and ADR-005. The archived
 change **realized ADR-001/002/004/005/013 on the live path** — real tmux spawns through one launch
 path, real git provisioning with the record-authoritative bead identity, and the additive persona at
 launch (each ADR carries its realization note).
+
+The archived **M1-closure pair** —
+[`wire-agent-domain-signals`](../../openspec/changes/archive/2026-06-11-wire-agent-domain-signals/proposal.md)
+and
+[`add-config-resolution`](../../openspec/changes/archive/2026-06-11-add-config-resolution/proposal.md)
+— landed the two new capabilities
+([`agent-domain-signals`](../../openspec/specs/agent-domain-signals/spec.md),
+[`config-resolution`](../../openspec/specs/config-resolution/spec.md)) and closed **M1**: the
+headless golden path (`CreateProject → … → reviewer verdict → ff-merge → GOAL_COMPLETE`) runs green
+on real tmux + git, driven end to end by a real YOLO `.orc/config` (realization notes on
+ADR-004/006/007/013).

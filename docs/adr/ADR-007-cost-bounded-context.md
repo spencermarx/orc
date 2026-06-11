@@ -12,5 +12,12 @@ the core engine.
 Keep cost as its **own bounded context** (`cost/`): a `session → bead → goal` FK rollup chain,
 restart-idempotent ingestion, and availability typed as a `Known | Estimated | Unavailable` union.
 
+## Seam (config resolution — M1)
+The context's **budget inputs now exist**: the
+[`config-resolution` spec](../../openspec/specs/config-resolution/spec.md) defines the
+`BudgetConfig` slice (the workspace monthly cap — root-tier-only — per-project caps, the alert
+threshold), produced by the one `.orc/config` loader. Phase 3c consumes this slice; it never grows
+its own loader.
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

@@ -30,5 +30,18 @@ mirror), and the down-channel gained its wire producers — `Approve{on}` releas
 Both tiers now run against real, supervised tmux workers (proven by the `live_execution`
 integration suite), not only in the pure fold.
 
+## Realization (the domain-signal channel — M1)
+The protocol's **production half** is owned by the
+[`agent-domain-signals` spec](../../openspec/specs/agent-domain-signals/spec.md): every signal an
+agent emits rides **one serde-tagged `DomainSignal` union** (`Worker(WorkerSignal) |
+ReviewerVerdict(…)` — discovery rides the worker arm; no scout channel) whose serde shape **is**
+the marker line recorded from the real Claude CLI, observed by **one** `observe_domain_signal`
+parser. The previously-unproduced `EngineEvent::Reviewed` gained its live producer: the round is
+**bound at reviewer spawn in the store** and joined at production (never the agent echoing one), a
+stale-round verdict is dropped, one verdict per reviewer run holds durably across restarts, and the
+verdict **consumes** its ephemeral reviewer (reaped via the existing Halt path). A full review loop
+(`ChangesRequested → feedback → re-review → Approved → ff-merge`) closes end-to-end live — the M1
+golden path runs headlessly on real tmux + git.
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

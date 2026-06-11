@@ -32,5 +32,18 @@ became **affirmative** (turn-complete or awaiting-input): a just-spawned pane th
 its prompt is mid-startup, not ready — a paste landing before the CLI's alt-screen init was
 wiped/unread.
 
+## Realization (domain signals + config resolution — M1)
+The adapter gained the **domain-signal substrate** and the **resolved launch knobs**. Domain
+signals ([`agent-domain-signals`](../../openspec/specs/agent-domain-signals/spec.md)): the marker
+mechanism was **spike-recorded from the real Claude CLI** (a persona-instructed append of the typed
+JSON marker to the supervisor-owned signals file; both verdict arms committed in `claude.json`'s
+`structured.domain_signals`, re-verified by the LLM-turn-gated `ORC_REAL_DOMAIN_SIGNALS` lane); a
+harness whose argv cannot carry the signals path natively receives it as a system-prompt addendum
+at launch. Config resolution ([`config-resolution`](../../openspec/specs/config-resolution/spec.md)):
+the launch carrier's knobs are seeded from each project's resolved `LaunchConfig` — the adapter
+maps the YOLO posture onto its **recorded per-harness auto-accept flags** (overridable via
+`yolo_flags`), appends `agent_flags` with the interactive invariant enforced structurally (a
+headless flag is dropped, never emitted), and a respawn preserves its project's knobs.
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

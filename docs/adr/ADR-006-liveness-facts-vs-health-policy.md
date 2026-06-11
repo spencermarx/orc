@@ -24,5 +24,14 @@ triple: `CommandKind::Halt` (user) → `EngineCommand::Reap` → `EventKind::Age
 zero-problematic-state invariant is proven by tests that induce each failure mode (hung/zombie/
 stalled/orphaned/unanswered) in real tmux and drive it to a defined exit under virtualized time.
 
+## Realization (the domain-signal sibling — M1)
+The liveness boundary held when the **domain-signal channel** landed
+([`agent-domain-signals` spec](../../openspec/specs/agent-domain-signals/spec.md)): agent *intent*
+(worker signals, reviewer verdicts) rides the same structured substrate as liveness but is a
+**distinct content stream with its own single observer** — a marker line is never a liveness
+observation and vice versa, and a capture-only harness yields **no** domain signal (nothing is
+fabricated from a screen scrape; the agent stays on this liveness fail-safe-to-human path — a
+silent reviewer surfaces through the Stalled/Dead net, never an auto-approval).
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

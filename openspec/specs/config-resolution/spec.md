@@ -1,0 +1,70 @@
+# config-resolution Specification
+
+## Purpose
+TBD - created by archiving change add-config-resolution. Update Purpose after archive.
+## Requirements
+### Requirement: The `.orc/config` schema and three-tier resolution
+Configuration SHALL be loaded from on-disk **`.orc/config`** resolved across **three tiers, nearer wins**:
+**`{project}/.orc/config` > `{project}/.orc/config.local` (machine-local) > root/global defaults**, merged
+field-by-field over **`Option`s** — an **absent** field falls through to the outer tier; a **present**
+field (including an explicit off/skip value) wins. **Meaningful emptiness is banned in the resolved
+config**: skip/always/off semantics are typed values (`Option<Hook>`, `InvolveGate`, review settings),
+never an empty string the fold tests for control flow. **Workspace-scope fields** (the workspace monthly
+budget cap) are valid **only at the root/global tier** — a project-tier value for a workspace-scope field
+fails loud. A missing file at any tier contributes nothing (not an error); an invalid typed field fails
+loudly, naming the field + tier.
+
+#### Scenario: Three-tier Option-merge with typed emptiness
+- **WHEN** a field is set at project tier, another only at local, a third only at root — and one field is
+  explicitly set to its off value at the project tier
+- **THEN** the resolved config is the nearest-present-wins merge; the explicit off wins over the outer
+  tiers (absent ≠ explicitly-off); NL hooks pass through verbatim; a workspace-scope field at the project
+  tier fails loud
+
+### Requirement: The complete field set, typed and sliced per consumer
+The schema SHALL carry as **typed** fields: the autonomy **posture**; the **gate modes** (dispatch, merge,
+**review**); the **dev and goal review-round limits**; the **plan / goal-review / delivery involve gates**
+(per-project defaults; the per-goal override carrier lives on the goal model); the **worker cap**; the
+**harness** (`agent_cmd`) + launch knobs (yolo/agent flags, template); the **budgets** (workspace monthly
+cap — root tier only; per-project caps; alert threshold); the **on-completion pipeline**; the **board
+roster**. It SHALL carry as **opaque NL-hook strings** (routed, never parsed): branching, worktree-setup,
+assignment brief, dev/goal review instructions, bead-creation, tickets strategy, the judgment-criteria
+hooks, involve-me. **Every** v1 knob SHALL map to a field, be owned by a named sibling change, or be
+recorded as intentionally dropped. The loader SHALL produce **one resolved document sliced per consumer**
+— `OrchestrationConfig` (only what the fold reads), `BudgetConfig` (cost, 3c), `LaunchConfig` (the
+supervisor launch knobs), the roster (the board, 3b) — so the engine's config type never carries fields
+the fold doesn't read.
+
+#### Scenario: One loader, sliced consumers
+- **WHEN** a `.orc/config` sets posture, gates, round limits, the harness, the worker cap, budgets, a
+  roster, and NL hooks
+- **THEN** one resolution produces the typed slices: the fold receives `OrchestrationConfig`, cost receives
+  `BudgetConfig`, the launch seam receives `LaunchConfig`, the board its roster — none carrying another's fields
+
+### Requirement: Config is the source of truth for settings; the store projects it
+Posture SHALL have **one home** — config files are the source of truth for *settings*; the store is the
+source of truth for *state*. `autonomy` is **dropped from `CreateProject`/`ProjectCreated`** (direct
+cutover of the placeholder carrier); after resolving, the loader SHALL emit a typed
+**`ProjectConfigResolved{posture, …}`** event through the transactional seam, updating the project row's
+`autonomy` column in the same transaction — the column becomes an honest **materialized projection of
+resolved config**, the activity log records every resolution, and boot-replay ordering is safe **by
+construction** (no precedence rule, no reconciliation test). `ProjectView` continues to surface it.
+
+#### Scenario: One home for posture; replay-safe by construction
+- **WHEN** a project's `.orc/config` sets YOLO and the daemon boots (or the project reloads)
+- **THEN** the loader emits `ProjectConfigResolved{posture: Yolo}` through the seam; the column, the view,
+  and the fold all reflect it; no `CreateProject` autonomy exists to fight it on replay
+
+### Requirement: The loader seeds each consumer at the edge; the cap is read per project
+The resolved slices SHALL be seeded at **project load + daemon boot** (re-seed on (re)load; one
+**re-resolve entry point** exposed so a later Settings surface can trigger it without a restart): the fold
+via `configure` (config as **data**, no file I/O in the fold); the launch seam with `LaunchConfig`; cost
+with `BudgetConfig`. The **worker cap is per-project config read by the fold from the project's
+`OrchestrationConfig`** (dispatch consults `config_for(project)`); the fleet `HealthPolicy` keeps only
+health timing (stall/restart/respawns) — the cap does not live in a second, fleet-singleton home.
+
+#### Scenario: The live daemon runs each project's config; the cap is per-project
+- **WHEN** two projects configure different worker caps and the daemon boots
+- **THEN** each project's dispatch honors its own cap (read from its config slice, not a fleet singleton),
+  the NL hooks route from the resolved config, and the fold performed no file I/O
+
