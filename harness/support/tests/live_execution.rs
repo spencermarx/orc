@@ -92,6 +92,26 @@ async fn await_delta<T>(ws: &mut WsStream, mut pick: impl FnMut(&EventKind) -> O
 /// Boot a daemon over a tmux fixture with the fake harness as the orchestration default and a
 /// personas dir carrying a deterministic engineer persona (role-resolved, injected additively).
 async fn boot(fx: &TmuxFixture, dir: &std::path::Path) -> RunningServer {
+    boot_with(
+        fx,
+        dir,
+        OrchestrationConfig {
+            harness: Harness::Fake,
+            ..OrchestrationConfig::default()
+        },
+        false,
+    )
+    .await
+}
+
+/// As [`boot`], with the orchestration base template + the structured-transcript channel toggled
+/// (the worker-signal substrate — enabled for the tests that drive `WorkerSignal`s).
+async fn boot_with(
+    fx: &TmuxFixture,
+    dir: &std::path::Path,
+    orch_base: OrchestrationConfig,
+    transcripts: bool,
+) -> RunningServer {
     let personas = dir.join("personas");
     std::fs::create_dir_all(&personas).unwrap();
     std::fs::write(
@@ -99,19 +119,18 @@ async fn boot(fx: &TmuxFixture, dir: &std::path::Path) -> RunningServer {
         "You are TEST-PERSONA, the Orc engineer.\n",
     )
     .unwrap();
+    let host = orcd::TmuxAgentHost::new(fx.server().clone(), fake_agent_bin())
+        .with_personas_dir(Some(personas))
+        .with_transcripts_dir(transcripts.then(|| dir.join("transcripts")));
     serve(
         ServeConfig {
             token: "test-token".into(),
             db: Db::open(&dir.join("orc.sqlite")).unwrap(),
             version: "test".into(),
             // The composition root's seam: fold-emitted launches use the fake harness here.
-            orch_base: OrchestrationConfig {
-                harness: Harness::Fake,
-                ..OrchestrationConfig::default()
-            },
+            orch_base,
         },
-        orcd::TmuxAgentHost::new(fx.server().clone(), fake_agent_bin())
-            .with_personas_dir(Some(personas)),
+        host,
         0,
     )
     .await
@@ -202,27 +221,39 @@ async fn create_hierarchy(
     (project, goal, bead)
 }
 
-/// Script every fake-agent spawned by these tests as a real *worker*: it draws its ready prompt,
-/// consumes the pasted brief (a real CLI awaits input — the write path's affirmative readiness gate
-/// keys on the drawn prompt), confirms it, then awaits the down-channel answer. Set once for the
-/// whole test process (panes inherit the env via the per-test private tmux server).
-fn script_engineers() {
-    static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    ONCE.get_or_init(|| {
-        let path = std::env::temp_dir().join(format!("orc-live-exec-{}.json", std::process::id()));
-        std::fs::write(
-            &path,
-            r#"[
-                {"step":"await_keys","pattern":"Assignment"},
-                {"step":"output","text":"BRIEF-RECEIVED"},
-                {"step":"await_keys","pattern":"postgres"},
-                {"step":"output","text":"ANSWER-RECEIVED"},
-                {"step":"idle"}
-            ]"#,
-        )
-        .unwrap();
-        std::env::set_var("ORC_FAKE_SCRIPT", &path);
-    });
+/// The worker script most tests use: the fake-agent draws its ready prompt, consumes the pasted
+/// brief (a real CLI awaits input — the write path's affirmative readiness gate keys on the drawn
+/// prompt), confirms it, then awaits the down-channel answer.
+const WORKER_SCRIPT: &str = r#"[
+    {"step":"await_keys","pattern":"Assignment"},
+    {"step":"output","text":"BRIEF-RECEIVED"},
+    {"step":"await_keys","pattern":"postgres"},
+    {"step":"output","text":"ANSWER-RECEIVED"},
+    {"step":"idle"}
+]"#;
+
+/// An engineer that works its brief then signals **NeedsReview** over the structured channel —
+/// the M1 worker shape (an ephemeral reviewer spawned with the same script parks at its prompt).
+const NEEDS_REVIEW_SCRIPT: &str = r#"[
+    {"step":"await_keys","pattern":"Assignment"},
+    {"step":"output","text":"BRIEF-RECEIVED"},
+    {"step":"signal","signal":{"signal":"Working"}},
+    {"step":"output","text":"work landed"},
+    {"step":"signal","signal":{"signal":"NeedsReview"}},
+    {"step":"idle"}
+]"#;
+
+/// Script every fake-agent the NEXT-booted daemon's tmux server spawns. The tmux server snapshots
+/// its environment at server start (during the daemon's boot reconcile), so the returned guard must
+/// be held until `boot` returns — it serializes the env window across parallel tests in this binary
+/// (an async-aware mutex: the guard deliberately spans the boot await).
+async fn set_script(name: &str, script: &str) -> tokio::sync::MutexGuard<'static, ()> {
+    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = ENV.lock().await;
+    let path = std::env::temp_dir().join(format!("orc-live-{}-{name}.json", std::process::id()));
+    std::fs::write(&path, script).unwrap();
+    std::env::set_var("ORC_FAKE_SCRIPT", &path);
+    guard
 }
 
 /// The pane content of the (single) agent pane on the fixture's tmux server.
@@ -246,10 +277,11 @@ fn pane_contains(fx: &TmuxFixture, needle: &str) -> bool {
 /// the bead, and receives the fold-composed brief via the fold-emitted `SendPrompt`.
 #[tokio::test]
 async fn a_fold_dispatched_bead_spawns_a_supervised_engineer_via_the_one_path() {
-    script_engineers();
+    let script = set_script("dispatch", WORKER_SCRIPT).await;
     let fx = TmuxFixture::new();
     let dir = tempfile::tempdir().unwrap();
     let server = boot(&fx, dir.path()).await;
+    drop(script);
     let mut ws = connect(&server).await;
 
     let repo = GitFixture::new().unwrap();
@@ -416,10 +448,11 @@ async fn a_fold_dispatched_bead_spawns_a_supervised_engineer_via_the_one_path() 
 /// is delivered down-channel to the assigned run, and the bead resumes to Building.
 #[tokio::test]
 async fn provide_answer_resumes_a_questioning_worker_over_the_wire() {
-    script_engineers();
+    let script = set_script("answer", WORKER_SCRIPT).await;
     let fx = TmuxFixture::new();
     let dir = tempfile::tempdir().unwrap();
     let server = boot(&fx, dir.path()).await;
+    drop(script);
     let mut ws = connect(&server).await;
 
     let repo = GitFixture::new().unwrap();
@@ -568,6 +601,162 @@ async fn approve_releases_a_withheld_gate_over_the_wire() {
     )
     .await;
     assert_eq!(outcome, CommandOutcome::Applied);
+
+    server.shutdown().await;
+}
+
+/// **The worker-signal slice of the golden path**: a dispatched engineer that signals
+/// `NeedsReview` over the structured channel enters the always-on dev review — the bead moves to
+/// Reviewing and the fold-emitted reviewer `Launch` ACTUALLY SPAWNS through the one launch path
+/// (the reviewer-verdict producer is `wire-agent-domain-signals`' half; the spawn is this change's).
+#[tokio::test]
+async fn a_needs_review_signal_enters_dev_review_and_spawns_a_reviewer() {
+    let script = set_script("review", NEEDS_REVIEW_SCRIPT).await;
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot_with(
+        &fx,
+        dir.path(),
+        OrchestrationConfig {
+            harness: Harness::Fake,
+            ..OrchestrationConfig::default()
+        },
+        true, // the structured transcript channel carries the worker signals
+    )
+    .await;
+    drop(script);
+    let mut ws = connect(&server).await;
+
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    let (project, goal, bead) =
+        create_hierarchy(&mut ws, AutonomyPosture::Yolo, repo.path(), &worktrees).await;
+    let outcome = command(
+        &mut ws,
+        "dispatch",
+        CommandKind::Entity(EntityCommand::SetGoalPhase {
+            project: project.clone(),
+            goal: goal.clone(),
+            phase: LifecyclePhase::Dispatch,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+
+    // The engineer spawns, works its brief, and signals NeedsReview → the bead enters Reviewing…
+    await_delta(&mut ws, |e| match e {
+        EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
+            (*status == DomainStatusKind::Reviewing).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    // …and the fold-emitted reviewer Launch SPAWNS — a real, supervised, bead-bound run (previously
+    // the silent drop meant a bead could park in Reviewing forever with no reviewer).
+    await_delta(&mut ws, |e| match e {
+        EventKind::AgentSpawned { role, .. } if *role == AgentRole::Reviewer => Some(()),
+        _ => None,
+    })
+    .await;
+    assert!(
+        wait_until(
+            || fx
+                .server()
+                .agent_panes()
+                .map(|p| p.iter().filter(|p| !p.dead).count() >= 2)
+                .unwrap_or(false),
+            DEADLINE,
+        ),
+        "engineer + reviewer are live panes"
+    );
+
+    server.shutdown().await;
+}
+
+/// **M1 — the "headless golden path"** (the integration milestone this change is the largest part
+/// of): a YOLO fake-agent goal runs `CreateProject → CreateGoal → CreateBead → dispatch (real
+/// spawn, worktree cwd, persona) → work → NeedsReview → reviewer verdict → ff-merge → Done →
+/// Deliver → GOAL_COMPLETE` on real tmux + git.
+///
+/// Everything through the reviewer SPAWN is live today (this change). The remaining links are the
+/// two sibling cores: `wire-agent-domain-signals` (the reviewer-verdict producer — nothing builds
+/// `EngineEvent::Reviewed` on the live path yet, so the run parks in Reviewing) and
+/// `add-config-resolution` (the `.orc/config` seed this test emulates via the composition root's
+/// `orch_base` + the per-goal involve override). Un-ignore when both land.
+#[tokio::test]
+#[ignore = "M1 is gated on the sibling cores: wire-agent-domain-signals (reviewer-verdict producer) + add-config-resolution (.orc/config seed)"]
+async fn m1_headless_golden_path() {
+    let script = set_script("m1", NEEDS_REVIEW_SCRIPT).await;
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot_with(
+        &fx,
+        dir.path(),
+        // The YOLO `.orc/config` shape, emulated at the composition-root seam until the
+        // config-resolution loader seeds it per project.
+        OrchestrationConfig {
+            harness: Harness::Fake,
+            delivery: orc_engine::Hook::new("announce completion to the user"),
+            involve_in_delivery: orc_engine::InvolveGate::Never,
+            ..OrchestrationConfig::default()
+        },
+        true,
+    )
+    .await;
+    drop(script);
+    let mut ws = connect(&server).await;
+
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    let (project, goal, bead) =
+        create_hierarchy(&mut ws, AutonomyPosture::Yolo, repo.path(), &worktrees).await;
+
+    // Dispatch: real spawn in the provisioned worktree, with the resolved persona.
+    let outcome = command(
+        &mut ws,
+        "dispatch",
+        CommandKind::Entity(EntityCommand::SetGoalPhase {
+            project: project.clone(),
+            goal: goal.clone(),
+            phase: LifecyclePhase::Dispatch,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+
+    // work → NeedsReview → reviewer spawn → (verdict: the domain-signals sibling) → YOLO ff-merge
+    // → Done — the cross-system "done" definition lands on the wire.
+    await_delta(&mut ws, |e| match e {
+        EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
+            (*status == DomainStatusKind::Done).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    // All beads done → (no goal review configured) → Deliver, and the configured pipeline with the
+    // opted-out involve gate completes the goal: GOAL_COMPLETE.
+    await_delta(&mut ws, |e| match e {
+        EventKind::GoalPhaseSet { goal: g, phase } if *g == goal => {
+            (*phase == LifecyclePhase::Deliver).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    await_delta(&mut ws, |e| match e {
+        EventKind::ConditionEmitted {
+            kind: ConditionKind::GoalComplete,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+    // The goal branch contains the bead's work (the ff-merge ran against the REAL repo).
+    let goal_tip = repo.git(&["rev-parse", "orc/goal/g"]).unwrap();
+    let main_tip = repo.git(&["rev-parse", "main"]).unwrap();
+    assert_ne!(
+        goal_tip.stdout, main_tip.stdout,
+        "work merged into the goal branch"
+    );
 
     server.shutdown().await;
 }

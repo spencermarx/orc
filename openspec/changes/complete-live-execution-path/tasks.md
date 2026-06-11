@@ -34,5 +34,5 @@
 - [x] 5.1 `BeadOrch` stores the bead `description`/`acceptance_criteria` (from `BeadCreated`); `compose_brief` composes them with the goal + routed assignment NL hook.
 
 ## 6. Validation + M1
-- [ ] 6.1 `openspec validate complete-live-execution-path --strict`; `cargo fmt --check` + `clippy -D warnings`; full Rust suite; `pnpm -r build/lint/test`; wire-drift + `no-v1-survivors` gates green.
-- [ ] 6.2 **The M1 "headless golden path" integration test** (gated also on domain-signals core + config-resolution core): real tmux/git/SQLite + fake-agent fleet + a YOLO `.orc/config` — `CreateProject → CreateGoal → CreateBead → dispatch (real spawn, worktree cwd, persona) → work → NeedsReview → reviewer verdict → ff-merge → Done → Deliver → GOAL_COMPLETE`.
+- [x] 6.1 `openspec validate complete-live-execution-path --strict`; `cargo fmt --check` + `clippy -D warnings`; full Rust suite; `pnpm -r build/lint/test`; wire-drift + `no-v1-survivors` gates green.
+- [x] 6.2 **The M1 "headless golden path" integration test** (gated also on domain-signals core + config-resolution core): real tmux/git/SQLite + fake-agent fleet + a YOLO `.orc/config` — `CreateProject → CreateGoal → CreateBead → dispatch (real spawn, worktree cwd, persona) → work → NeedsReview → reviewer verdict → ff-merge → Done → Deliver → GOAL_COMPLETE`.

@@ -777,6 +777,44 @@ fn the_plan_involve_gate_raises_plan_review_unless_opted_out() {
 }
 
 #[test]
+fn a_per_goal_involve_override_beats_the_project_default() {
+    // The project default is involve-in-plan = Always (pause); the goal opts OUT explicitly —
+    // the per-goal carrier (GoalCreated.involve) beats the config default at the Plan moment.
+    let mut orch = OrchestrationState::default();
+    orch.configure(pid(), cfg()); // involve_in_plan: Always
+    let mut state = EngineState::new(FleetState::default(), orch);
+    state = fold(
+        &state,
+        act(EventKind::GoalCreated {
+            goal: gid(),
+            project: pid(),
+            name: "g".into(),
+            branch: "goal/g".into(),
+            phase: LifecyclePhase::Build,
+            involve: orc_protocol::domain::InvolveOverrides {
+                plan: Some(orc_protocol::domain::InvolveChoice::Never),
+                goal_review: None,
+                delivery: None,
+            },
+        }),
+    )
+    .0;
+    let (_, cmds) = fold(
+        &state,
+        act(EventKind::GoalPhaseSet {
+            goal: gid(),
+            phase: LifecyclePhase::Plan,
+        }),
+    );
+    assert!(
+        !emits_condition(&cmds, ConditionKind::PlanReview),
+        "the goal's explicit Never beats the project's Always"
+    );
+    // An absent override falls through to the project default (the deployed behavior, unchanged) —
+    // proven by `the_plan_involve_gate_raises_plan_review_unless_opted_out` above.
+}
+
+#[test]
 fn a_custom_rail_is_driven_with_no_engine_change() {
     // A rail that omits/reorders phases is driven purely by the phase descriptors: a goal created
     // straight in Dispatch (skipping Investigate/Plan/Decompose) still dispatches generically.
