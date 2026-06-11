@@ -182,9 +182,20 @@ pub enum ReviewVerdict {
 }
 
 /// A git-topology op the shell executes against real git (the engine names beads/goals; the shell
-/// resolves branches + worktrees and runs the deployed serialized primitives).
+/// resolves branches + worktrees and runs the deployed serialized primitives). The provisioning ops
+/// put branch/worktree creation on the **live** path: the shell records the resolved bead identity
+/// on the bead row in the same transaction, and every later op reads that record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitOp {
+    /// Provision the goal's branch off the project's `default_branch` (emitted at goal creation).
+    CreateGoalBranch { project: ProjectId, goal: GoalId },
+    /// Provision the bead's worktree + branch off the goal branch (emitted at dispatch, before the
+    /// engineer's launch — the recorded identity becomes the launch cwd).
+    CreateBeadWorktree {
+        project: ProjectId,
+        goal: GoalId,
+        bead: BeadId,
+    },
     /// Fast-forward-merge an approved bead's branch into its goal branch (`reconcilable_ff_merge`).
     FfMerge {
         project: ProjectId,
@@ -198,6 +209,19 @@ pub enum GitOp {
         goal: GoalId,
         bead: BeadId,
     },
+}
+
+impl GitOp {
+    /// The project the op executes under (the shell resolves its repo by the typed class
+    /// discriminant — never executed for a system project). Exhaustive match (no catch-all).
+    pub const fn project(&self) -> &ProjectId {
+        match self {
+            GitOp::CreateGoalBranch { project, .. }
+            | GitOp::CreateBeadWorktree { project, .. }
+            | GitOp::FfMerge { project, .. }
+            | GitOp::Rebase { project, .. } => project,
+        }
+    }
 }
 
 /// A typed input to the fold. The only **health** inputs are [`Self::AgentSpawned`]/[`Self::Liveness`]/

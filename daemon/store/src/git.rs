@@ -22,10 +22,11 @@ use std::sync::{Arc, Mutex};
 use rusqlite::{params, OptionalExtension};
 use thiserror::Error;
 
+use orc_engine::{GitOp, MergeAttempt};
 use orc_protocol::domain::{BeadId, BeadProvision, GoalId, ProjectId};
 
 use crate::model::RepoLocation;
-use crate::{ids, model, work, Db, Result};
+use crate::{ids, model, work, Db, Result, StoreError};
 
 #[derive(Debug, Error)]
 pub enum GitError {
@@ -389,6 +390,132 @@ pub fn reconcilable_ff_merge(
             Err(e.into())
         }
     }
+}
+
+/// The fold-facing feedback of an executed git op — the shell maps it onto `EngineEvent::Merge`/
+/// `Rebased` (stamping `now_ms` at the edge). Provisioning ops produce no feedback (their outcome
+/// is the recorded identity).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitFeedback {
+    /// The fold-facing outcome of an approved bead's ff-merge attempt.
+    Merge { bead: BeadId, outcome: MergeAttempt },
+    /// The outcome of a rebase (`ok = false` ⇒ it conflicted; the worktree was left clean).
+    Rebased { bead: BeadId, ok: bool },
+}
+
+/// Execute one engine-emitted [`GitOp`] against the **real** project repository. Exhaustive over
+/// the op union (no catch-all):
+///
+/// - **`CreateGoalBranch`** — the goal's recorded branch off the project's `default_branch`
+///   (idempotent: an already-existing branch is a no-op, so a crash-window replay rolls forward).
+/// - **`CreateBeadWorktree`** — resolved through the ONE [`bead_identity`] rule, executed, and
+///   **recorded on the bead row** (the same transaction as the provision outcome); a bead with a
+///   record is already provisioned (the record is authoritative, the rule never re-consulted), and
+///   a crash between the git op and the record rolls forward by re-recording the existing
+///   branch+worktree.
+/// - **`FfMerge`** — reads the **recorded** branch (merge-before-provision is a typed rejection,
+///   never a git invocation), runs the reconcilable two-phase merge, and classifies a non-ff via
+///   `detect_conflict` into the fold's `Diverged { conflict }` decision input.
+/// - **`Rebase`** — rebases the **recorded** worktree onto the goal branch (`ok = false` on a
+///   conflict; the primitive aborts the partial rebase so the worktree stays clean).
+pub fn execute_git_op(
+    db: &mut Db,
+    git: &GitTopology,
+    loc: &RepoLocation,
+    op: &GitOp,
+) -> Result<Option<GitFeedback>> {
+    match op {
+        GitOp::CreateGoalBranch { goal, .. } => {
+            let branch = require_goal_branch(db, goal)?;
+            if git.branch_tip(&branch).is_ok() {
+                return Ok(None); // already provisioned (crash-window replay / idempotent re-entry)
+            }
+            git.create_goal_branch(&branch, &loc.default_branch)?;
+            Ok(None)
+        }
+        GitOp::CreateBeadWorktree { goal, bead, .. } => {
+            if db.bead_provision(bead)?.is_some() {
+                return Ok(None); // the record is authoritative: already provisioned
+            }
+            let goal_branch = require_goal_branch(db, goal)?;
+            let identity = bead_identity(&loc.worktree_root, bead);
+            let worktree = PathBuf::from(&identity.worktree);
+            std::fs::create_dir_all(&loc.worktree_root)
+                .map_err(|e| StoreError::Git(GitError::Io(e.to_string())))?;
+            match git.create_bead_worktree(&identity.branch, &goal_branch, &worktree) {
+                Ok(()) => {}
+                // Roll forward a crash between the git op and the record: the branch + worktree
+                // already exist from the interrupted provision — record reality.
+                Err(e) => {
+                    let already = git.branch_tip(&identity.branch).is_ok() && worktree.is_dir();
+                    if !already {
+                        return Err(e.into());
+                    }
+                }
+            }
+            db.record_bead_provisioned(bead, &identity)?;
+            Ok(None)
+        }
+        GitOp::FfMerge {
+            project,
+            goal,
+            bead,
+        } => {
+            let provision = require_provision(db, bead)?;
+            let goal_branch = require_goal_branch(db, goal)?;
+            match reconcilable_ff_merge(db, git, project, &goal_branch, &provision.branch, bead) {
+                Ok(_outcome) => Ok(Some(GitFeedback::Merge {
+                    bead: bead.clone(),
+                    outcome: MergeAttempt::Merged,
+                })),
+                // Not a fast-forward: classify the divergence for the fold's decision (a clean
+                // divergence rebases; a true content conflict spawns the resolver agent).
+                Err(StoreError::Git(GitError::NotFastForward { .. })) => {
+                    let conflict = git.detect_conflict(&goal_branch, &provision.branch)?;
+                    Ok(Some(GitFeedback::Merge {
+                        bead: bead.clone(),
+                        outcome: MergeAttempt::Diverged { conflict },
+                    }))
+                }
+                Err(StoreError::Git(GitError::Conflict { .. })) => Ok(Some(GitFeedback::Merge {
+                    bead: bead.clone(),
+                    outcome: MergeAttempt::Diverged { conflict: true },
+                })),
+                Err(e) => Err(e),
+            }
+        }
+        GitOp::Rebase { goal, bead, .. } => {
+            let provision = require_provision(db, bead)?;
+            let goal_branch = require_goal_branch(db, goal)?;
+            match git.rebase(Path::new(&provision.worktree), &goal_branch) {
+                Ok(()) => Ok(Some(GitFeedback::Rebased {
+                    bead: bead.clone(),
+                    ok: true,
+                })),
+                Err(GitError::Conflict { .. }) => Ok(Some(GitFeedback::Rebased {
+                    bead: bead.clone(),
+                    ok: false,
+                })),
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+}
+
+/// The goal's recorded branch — a git op against an unknown goal is a typed rejection.
+fn require_goal_branch(db: &Db, goal: &GoalId) -> Result<String> {
+    db.goal_branch(goal)?
+        .ok_or_else(|| StoreError::Rejected(format!("goal {goal} has no recorded branch")))
+}
+
+/// The bead's **recorded** identity — merge/rebase-before-provision is a typed rejection, never a
+/// recomputation from the rule (`NULL` = not-yet-provisioned).
+fn require_provision(db: &Db, bead: &BeadId) -> Result<BeadProvision> {
+    db.bead_provision(bead)?.ok_or_else(|| {
+        StoreError::Rejected(format!(
+            "bead {bead} is not provisioned (no recorded identity)"
+        ))
+    })
 }
 
 /// **Boot reconcile**: for each interrupted `merging` intent, compare the recorded `expected_sha`

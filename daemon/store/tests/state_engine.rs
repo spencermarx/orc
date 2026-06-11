@@ -106,7 +106,10 @@ fn created_entities_carry_the_live_execution_fields_end_to_end() {
         } => {
             assert_eq!(repo_path, "/repos/fields");
             assert_eq!(worktree_root, "/repos/fields-wt");
-            assert_eq!(default_branch, "main", "the event carries the RESOLVED default");
+            assert_eq!(
+                default_branch, "main",
+                "the event carries the RESOLVED default"
+            );
             project.clone()
         }
         other => panic!("expected ProjectCreated, got {other:?}"),
@@ -158,7 +161,10 @@ fn created_entities_carry_the_live_execution_fields_end_to_end() {
         }
         other => panic!("expected GoalCreated, got {other:?}"),
     };
-    assert_eq!(db.goal_branch(&goal).unwrap().as_deref(), Some("orc/goal/g"));
+    assert_eq!(
+        db.goal_branch(&goal).unwrap().as_deref(),
+        Some("orc/goal/g")
+    );
 
     // CreateBead → BeadCreated carries the detail → row → view (provision None until provisioned).
     let r = db

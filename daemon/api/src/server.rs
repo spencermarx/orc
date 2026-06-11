@@ -202,6 +202,7 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
         }),
     });
 
+    reconcile_merges_at_boot(&state).await;
     resume_after_boot(&state, &reconciled).await;
 
     let app = Router::new()
@@ -225,6 +226,20 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
         shutdown,
         join,
     })
+}
+
+/// The boot **reconcile** of the cross-system merge journal: for every real project (the typed
+/// class discriminant — the system project has no repo), complete or roll forward any `merging`
+/// intent interrupted by a crash, so the read model never diverges from git.
+async fn reconcile_merges_at_boot<H: AgentHost>(state: &Arc<AppState<H>>) {
+    let mut inner = state.inner.lock().await;
+    let projects = inner.db.projects().unwrap_or_default();
+    for project in projects {
+        if let Ok(Some(loc)) = inner.db.project_git(&project.id) {
+            let git = orc_store::GitTopology::open(&loc.repo_path);
+            let _ = orc_store::reconcile_merges(&mut inner.db, &git);
+        }
+    }
 }
 
 /// Resume supervision after boot: replay journaled-but-unacked prompts exactly once, then spawn one
@@ -741,16 +756,33 @@ fn launch_run<H: AgentHost>(
     now_ms: u64,
 ) -> CommandOutcome {
     let run_id = RunId::new(format!("run-{}", ulid::Ulid::new()));
+    // The launch paths come from the MODEL: a bead-inhabiting run gets its **recorded** worktree as
+    // cwd (never recomputed from the rule), and the project's repo root scopes the `.orc/` persona
+    // override (`None` for the system project — the typed exemption).
+    let project_root = inner
+        .db
+        .entity_project(inhabits)
+        .ok()
+        .flatten()
+        .and_then(|p| inner.db.project_git(&p).ok().flatten())
+        .map(|loc| loc.repo_path);
+    let cwd = match inhabits {
+        EntityRef::Bead(bead) => inner
+            .db
+            .bead_provision(bead)
+            .ok()
+            .flatten()
+            .map(|p| PathBuf::from(p.worktree)),
+        EntityRef::Workspace(_) | EntityRef::Project(_) | EntityRef::Goal(_) => None,
+    };
     let req = LaunchRequest {
         run_id: run_id.as_str().to_owned(),
         harness,
         role,
         label: label.to_owned(),
         persona: persona.clone(),
-        // §4 of this change resolves these from the model: the bead's RECORDED worktree as the cwd
-        // and the project's repo root for the persona override.
-        cwd: None,
-        project_root: None,
+        cwd,
+        project_root,
         knobs: LaunchKnobs::default(),
     };
     let pane = match state.host.launch(&req) {
@@ -973,21 +1005,38 @@ fn event_project(event: &EventKind) -> Option<ProjectId> {
     }
 }
 
-/// Execute a fold-emitted git-topology op against the deployed serialized primitives, feeding the
-/// outcome back to the fold (`Merge`/`Rebased`).
+/// Execute a fold-emitted git-topology op against the **real** project repository, feeding the
+/// outcome back into the fold (`Merge`/`Rebased`, stamped with `now_ms`).
 ///
-/// **Integration seam:** wiring this requires a per-project [`orc_store::GitTopology`] + the goal/bead
-/// branch + worktree paths. The deployed `Project`/`Goal`/`Bead` write model carries no repository path,
-/// so the api cannot yet construct a `GitTopology` (a Phase-2-model concern, not 3a policy). The fold's
-/// git **decision** logic (ff-merge → Done+wave / clean-divergence → rebase / true-conflict → resolver,
-/// and escalate-if-unsettled) is proven by table-driven tests that inject `Merge`/`Rebased` directly.
-fn apply_git<H: AgentHost>(
-    _state: &Arc<AppState<H>>,
-    _inner: &mut Inner,
-    _op: GitOp,
-    _now_ms: u64,
-) {
-    // Pending the project-repo-path + worktree wiring described above (§4 of this change).
+/// The repo location is resolved off the **typed class discriminant** (`Db::project_git` yields
+/// `None` for `kind='system'`), so the executor is **never invoked** for the system project — the
+/// schema-enforced exemption, not a magic-id comparison. Provisioning records the resolved bead
+/// identity on the bead row; merge/rebase read the **record**. A failed op leaves the typed state
+/// untouched (unprovisioned / unmerged): nothing is fabricated, the bead's worker is still
+/// supervised, and the merge-intent journal + boot reconcile recover an interrupted merge.
+fn apply_git<H: AgentHost>(state: &Arc<AppState<H>>, inner: &mut Inner, op: GitOp, now_ms: u64) {
+    let project = op.project().clone();
+    let Ok(Some(loc)) = inner.db.project_git(&project) else {
+        return; // system project (typed exemption) or unknown — never executed
+    };
+    let git = orc_store::GitTopology::open(&loc.repo_path);
+    match orc_store::execute_git_op(&mut inner.db, &git, &loc, &op) {
+        Ok(Some(feedback)) => {
+            let event = match feedback {
+                orc_store::GitFeedback::Merge { bead, outcome } => EngineEvent::Merge {
+                    bead,
+                    outcome,
+                    now_ms,
+                },
+                orc_store::GitFeedback::Rebased { bead, ok } => {
+                    EngineEvent::Rebased { bead, ok, now_ms }
+                }
+            };
+            apply_engine_at(state, inner, &project, event, now_ms);
+        }
+        Ok(None) => {} // a provisioning op: its outcome IS the recorded identity
+        Err(_) => {}   // typed state untouched; recovery is the journal/reconcile path
+    }
 }
 
 /// Supervise one agent: stream its output and fold its liveness facts through the `HealthPolicy` until

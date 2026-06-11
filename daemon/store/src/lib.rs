@@ -30,8 +30,8 @@ pub mod work;
 pub use activity::{topic_key, Appended};
 pub use clock::{Clock, FixedClock, SystemClock};
 pub use git::{
-    bead_identity, reconcilable_ff_merge, reconcile_merges, GitError, GitTopology, MergeIntent,
-    MergeOutcome,
+    bead_identity, execute_git_op, reconcilable_ff_merge, reconcile_merges, GitError, GitFeedback,
+    GitTopology, MergeIntent, MergeOutcome,
 };
 pub use migrate::{SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID};
 pub use model::RepoLocation;

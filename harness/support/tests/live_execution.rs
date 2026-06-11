@@ -14,13 +14,16 @@ use tokio_tungstenite::tungstenite::Message;
 
 use orc_api::{serve, RunningServer, ServeConfig};
 use orc_engine::OrchestrationConfig;
-use orc_harness::{fake_agent_bin, wait_until, TmuxFixture};
+use orc_harness::{fake_agent_bin, wait_until, GitFixture, TmuxFixture};
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionKind, DomainStatusKind,
     EntityCommand, EntityRef, EventKind, GoalId, Harness, IdempotencyKey, LifecyclePhase,
     ProjectId, WorkspaceId,
 };
-use orc_protocol::wire::{ClientMessage, Command, CommandOutcome, ServerMessage, Subscribe, Topic};
+use orc_protocol::wire::{
+    ClientMessage, Command, CommandOutcome, Query, QueryKind, QueryResultKind, ServerMessage,
+    Subscribe, Topic,
+};
 use orc_store::{Db, SYSTEM_WORKSPACE_ID};
 
 type WsStream =
@@ -130,10 +133,13 @@ async fn connect(server: &RunningServer) -> WsStream {
     ws
 }
 
-/// Create project → goal → bead over the wire, returning their minted ids.
+/// Create project → goal → bead over the wire (the project orchestrating a REAL git repo),
+/// returning their minted ids.
 async fn create_hierarchy(
     ws: &mut WsStream,
     autonomy: AutonomyPosture,
+    repo: &std::path::Path,
+    worktree_root: &std::path::Path,
 ) -> (ProjectId, GoalId, BeadId) {
     let outcome = command(
         ws,
@@ -142,8 +148,8 @@ async fn create_hierarchy(
             workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
             name: "live".into(),
             autonomy,
-            repo_path: "/tmp/live-repo".into(),
-            worktree_root: "/tmp/live-worktrees".into(),
+            repo_path: repo.to_string_lossy().into_owned(),
+            worktree_root: worktree_root.to_string_lossy().into_owned(),
             default_branch: None,
         }),
     )
@@ -246,7 +252,15 @@ async fn a_fold_dispatched_bead_spawns_a_supervised_engineer_via_the_one_path() 
     let server = boot(&fx, dir.path()).await;
     let mut ws = connect(&server).await;
 
-    let (project, goal, bead) = create_hierarchy(&mut ws, AutonomyPosture::Yolo).await;
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    let (project, goal, bead) =
+        create_hierarchy(&mut ws, AutonomyPosture::Yolo, repo.path(), &worktrees).await;
+
+    // Creating the goal provisioned its branch off the default branch — on the REAL repo.
+    let goal_tip = repo.git(&["rev-parse", "orc/goal/g"]).unwrap();
+    let main_tip = repo.git(&["rev-parse", "main"]).unwrap();
+    assert_eq!(goal_tip.stdout, main_tip.stdout, "goal branch off main");
 
     // Entering Dispatch evaluates `ready` and the fold emits AgentControl(Launch) for the bead —
     // previously silently dropped by the store seam; now THE client launch path.
@@ -326,6 +340,59 @@ async fn a_fold_dispatched_bead_spawns_a_supervised_engineer_via_the_one_path() 
     .await;
     let () = streamed;
 
+    // The bead's worktree was provisioned off the goal branch and RECORDED on the row — and the
+    // engineer runs IN the recorded worktree (its cwd; the record, never the rule, is read).
+    send(
+        &mut ws,
+        ClientMessage::Query(Query {
+            id: "q-beads".into(),
+            kind: QueryKind::Beads { goal: goal.clone() },
+        }),
+    )
+    .await;
+    let provision = loop {
+        match recv(&mut ws, DEADLINE).await.expect("beads result") {
+            ServerMessage::QueryResult(r) if r.id == "q-beads" => match r.kind {
+                QueryResultKind::Beads { beads } => {
+                    break beads
+                        .into_iter()
+                        .find(|b| b.id == bead)
+                        .unwrap()
+                        .provision
+                        .expect("provision recorded at dispatch");
+                }
+                other => panic!("expected beads, got {other:?}"),
+            },
+            _ => continue,
+        }
+    };
+    assert_eq!(provision.branch, format!("orc/bead/{}", bead.as_str()));
+    assert!(
+        std::path::Path::new(&provision.worktree).is_dir(),
+        "a real provisioned worktree"
+    );
+    let want = std::fs::canonicalize(&provision.worktree).unwrap();
+    assert!(
+        wait_until(
+            || {
+                fx.server()
+                    .agent_panes()
+                    .ok()
+                    .and_then(|panes| {
+                        panes
+                            .iter()
+                            .find(|p| p.run_id.as_deref() == Some(run.as_str()))
+                            .map(|p| p.pane_id.clone())
+                    })
+                    .and_then(|pane| fx.server().pane_current_path(&pane).ok())
+                    .map(|cwd| std::fs::canonicalize(cwd).ok() == Some(want.clone()))
+                    .unwrap_or(false)
+            },
+            DEADLINE,
+        ),
+        "the engineer's cwd must be the RECORDED worktree"
+    );
+
     // The fold-emitted SendPrompt DELIVERED the composed brief, and the worker consumed it.
     assert!(
         wait_until(|| pane_contains(&fx, "BRIEF-RECEIVED"), DEADLINE),
@@ -355,7 +422,15 @@ async fn provide_answer_resumes_a_questioning_worker_over_the_wire() {
     let server = boot(&fx, dir.path()).await;
     let mut ws = connect(&server).await;
 
-    let (project, _goal, bead) = create_hierarchy(&mut ws, AutonomyPosture::Interactive).await;
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    let (project, _goal, bead) = create_hierarchy(
+        &mut ws,
+        AutonomyPosture::Interactive,
+        repo.path(),
+        &worktrees,
+    )
+    .await;
 
     // A client-launched engineer inhabiting the bead goes through the SAME one launch path —
     // spawned, bound, assigned, supervised.
@@ -433,7 +508,15 @@ async fn approve_releases_a_withheld_gate_over_the_wire() {
     let server = boot(&fx, dir.path()).await;
     let mut ws = connect(&server).await;
 
-    let (project, goal, _bead) = create_hierarchy(&mut ws, AutonomyPosture::Interactive).await;
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    let (project, goal, _bead) = create_hierarchy(
+        &mut ws,
+        AutonomyPosture::Interactive,
+        repo.path(),
+        &worktrees,
+    )
+    .await;
 
     // Entering Deliver under the default involve-me gate parks: DELIVERY surfaces, nothing executes.
     let outcome = command(

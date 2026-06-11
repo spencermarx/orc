@@ -5,13 +5,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use orc_engine::{GitOp, MergeAttempt};
 use orc_protocol::domain::{
     AutonomyPosture, BeadId, EntityCommand, EventKind, GoalId, IdempotencyKey, LifecyclePhase,
     ProjectId, WorkspaceId,
 };
 use orc_store::{
-    reconcilable_ff_merge, reconcile_merges, Db, FixedClock, GitError, GitTopology, MergeOutcome,
-    WorkTracking, SYSTEM_WORKSPACE_ID,
+    execute_git_op, reconcilable_ff_merge, reconcile_merges, Db, FixedClock, GitError, GitFeedback,
+    GitTopology, MergeOutcome, RepoLocation, WorkTracking, SYSTEM_WORKSPACE_ID,
 };
 use tempfile::TempDir;
 
@@ -314,4 +315,323 @@ fn never_merges_to_main_unasked() {
         main_before,
         "main is untouched"
     );
+}
+
+// ── §4 of complete-live-execution-path: the live git-op EXECUTOR over the real repo ────────────────
+
+/// A project whose persisted repo location is a REAL temp repo (+ a real worktree root), with one
+/// goal + bead created through the command seam — the executor resolves everything from the rows.
+fn live_project(
+    db: &mut Db,
+    repo_path: &Path,
+    worktree_root: &Path,
+) -> (ProjectId, GoalId, BeadId, RepoLocation) {
+    let p = match &db
+        .apply_command(
+            &IdempotencyKey::new("lp"),
+            &EntityCommand::CreateProject {
+                workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
+                name: "live".into(),
+                autonomy: AutonomyPosture::Yolo,
+                repo_path: repo_path.to_string_lossy().into_owned(),
+                worktree_root: worktree_root.to_string_lossy().into_owned(),
+                default_branch: None,
+            },
+        )
+        .unwrap()
+        .deltas[0]
+        .event
+    {
+        EventKind::ProjectCreated { project, .. } => project.clone(),
+        _ => unreachable!(),
+    };
+    let g = match &db
+        .apply_command(
+            &IdempotencyKey::new("lg"),
+            &EntityCommand::CreateGoal {
+                project: p.clone(),
+                name: "g".into(),
+                branch: "orc/goal/g".into(),
+                phase: LifecyclePhase::Build,
+                involve: Default::default(),
+            },
+        )
+        .unwrap()
+        .deltas[0]
+        .event
+    {
+        EventKind::GoalCreated { goal, .. } => goal.clone(),
+        _ => unreachable!(),
+    };
+    let b = match &db
+        .apply_command(
+            &IdempotencyKey::new("lb"),
+            &EntityCommand::CreateBead {
+                project: p.clone(),
+                goal: g.clone(),
+                title: "b".into(),
+                description: "build it".into(),
+                acceptance_criteria: "it works".into(),
+            },
+        )
+        .unwrap()
+        .deltas[0]
+        .event
+    {
+        EventKind::BeadCreated { bead, .. } => bead.clone(),
+        _ => unreachable!(),
+    };
+    let loc = db.project_git(&p).unwrap().expect("a real project");
+    (p, g, b, loc)
+}
+
+fn provision(
+    db: &mut Db,
+    git: &GitTopology,
+    loc: &RepoLocation,
+    p: &ProjectId,
+    g: &GoalId,
+    b: &BeadId,
+) {
+    assert_eq!(
+        execute_git_op(
+            db,
+            git,
+            loc,
+            &GitOp::CreateGoalBranch {
+                project: p.clone(),
+                goal: g.clone()
+            }
+        )
+        .unwrap(),
+        None
+    );
+    assert_eq!(
+        execute_git_op(
+            db,
+            git,
+            loc,
+            &GitOp::CreateBeadWorktree {
+                project: p.clone(),
+                goal: g.clone(),
+                bead: b.clone()
+            }
+        )
+        .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn provisioning_executes_records_and_the_merge_reads_the_record() {
+    let (_dir, path) = repo();
+    let wt_root = tempfile::tempdir().unwrap();
+    let mut db = db();
+    let (p, g, b, loc) = live_project(&mut db, &path, wt_root.path());
+    let git = GitTopology::open(&path);
+
+    provision(&mut db, &git, &loc, &p, &g, &b);
+    // The goal branch exists off main; the bead worktree+branch exist off the goal branch.
+    assert_eq!(
+        run(&path, &["rev-parse", "orc/goal/g"]),
+        run(&path, &["rev-parse", "main"])
+    );
+    // The resolved identity was RECORDED on the bead row in the provisioning transaction…
+    let recorded = db
+        .bead_provision(&b)
+        .unwrap()
+        .expect("recorded at provision");
+    assert_eq!(recorded.branch, format!("orc/bead/{}", b.as_str()));
+    assert!(Path::new(&recorded.worktree).is_dir(), "a real worktree");
+    // …and re-provisioning is a no-op (the record is authoritative — never re-derived).
+    provision(&mut db, &git, &loc, &p, &g, &b);
+
+    // Work lands in the worktree; the executed ff-merge reads the RECORDED branch.
+    let wt = PathBuf::from(&recorded.worktree);
+    std::fs::write(wt.join("work.txt"), "done\n").unwrap();
+    run(&wt, &["add", "-A"]);
+    commit(&wt, "bead work");
+    let feedback = execute_git_op(
+        &mut db,
+        &git,
+        &loc,
+        &GitOp::FfMerge {
+            project: p.clone(),
+            goal: g.clone(),
+            bead: b.clone(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        feedback,
+        Some(GitFeedback::Merge {
+            bead: b.clone(),
+            outcome: MergeAttempt::Merged
+        })
+    );
+    // git reality: the goal branch fast-forwarded to the bead tip; the journal + done-half recorded.
+    assert_eq!(
+        run(&path, &["rev-parse", "orc/goal/g"]),
+        run(&path, &["rev-parse", &recorded.branch])
+    );
+    let view = db
+        .beads(&g)
+        .unwrap()
+        .into_iter()
+        .find(|v| v.id == b)
+        .unwrap();
+    assert!(view.merged, "the done-half (merged_sha) was recorded");
+    let _ = p;
+}
+
+#[test]
+fn a_clean_divergence_classifies_then_rebases_then_ff_merges() {
+    let (_dir, path) = repo();
+    let wt_root = tempfile::tempdir().unwrap();
+    let mut db = db();
+    let (p, g, b, loc) = live_project(&mut db, &path, wt_root.path());
+    let git = GitTopology::open(&path);
+    provision(&mut db, &git, &loc, &p, &g, &b);
+    let recorded = db.bead_provision(&b).unwrap().unwrap();
+
+    // The bead commits one file; the goal branch advances with a DIFFERENT file (clean divergence).
+    let wt = PathBuf::from(&recorded.worktree);
+    std::fs::write(wt.join("bead.txt"), "bead\n").unwrap();
+    run(&wt, &["add", "-A"]);
+    commit(&wt, "bead work");
+    let goal_wt = wt_root.path().join("goal-advance");
+    run(
+        &path,
+        &["worktree", "add", goal_wt.to_str().unwrap(), "orc/goal/g"],
+    );
+    std::fs::write(goal_wt.join("other.txt"), "other\n").unwrap();
+    run(&goal_wt, &["add", "-A"]);
+    commit(&goal_wt, "goal advanced");
+
+    // Not a fast-forward → the executor classifies the divergence as conflict-free…
+    let ff = || GitOp::FfMerge {
+        project: p.clone(),
+        goal: g.clone(),
+        bead: b.clone(),
+    };
+    assert_eq!(
+        execute_git_op(&mut db, &git, &loc, &ff()).unwrap(),
+        Some(GitFeedback::Merge {
+            bead: b.clone(),
+            outcome: MergeAttempt::Diverged { conflict: false }
+        })
+    );
+    // …the rebase (in the RECORDED worktree) replays cleanly…
+    assert_eq!(
+        execute_git_op(
+            &mut db,
+            &git,
+            &loc,
+            &GitOp::Rebase {
+                project: p.clone(),
+                goal: g.clone(),
+                bead: b.clone()
+            }
+        )
+        .unwrap(),
+        Some(GitFeedback::Rebased {
+            bead: b.clone(),
+            ok: true
+        })
+    );
+    // …and the retried ff-merge lands.
+    assert_eq!(
+        execute_git_op(&mut db, &git, &loc, &ff()).unwrap(),
+        Some(GitFeedback::Merge {
+            bead: b.clone(),
+            outcome: MergeAttempt::Merged
+        })
+    );
+}
+
+#[test]
+fn a_true_conflict_is_classified_for_the_resolver() {
+    let (_dir, path) = repo();
+    let wt_root = tempfile::tempdir().unwrap();
+    let mut db = db();
+    let (p, g, b, loc) = live_project(&mut db, &path, wt_root.path());
+    let git = GitTopology::open(&path);
+    provision(&mut db, &git, &loc, &p, &g, &b);
+    let recorded = db.bead_provision(&b).unwrap().unwrap();
+
+    // Both sides edit the SAME file → a true content conflict.
+    let wt = PathBuf::from(&recorded.worktree);
+    std::fs::write(wt.join("README.md"), "bead version\n").unwrap();
+    run(&wt, &["add", "-A"]);
+    commit(&wt, "bead edit");
+    let goal_wt = wt_root.path().join("goal-conflict");
+    run(
+        &path,
+        &["worktree", "add", goal_wt.to_str().unwrap(), "orc/goal/g"],
+    );
+    std::fs::write(goal_wt.join("README.md"), "goal version\n").unwrap();
+    run(&goal_wt, &["add", "-A"]);
+    commit(&goal_wt, "goal edit");
+
+    assert_eq!(
+        execute_git_op(
+            &mut db,
+            &git,
+            &loc,
+            &GitOp::FfMerge {
+                project: p.clone(),
+                goal: g.clone(),
+                bead: b.clone()
+            }
+        )
+        .unwrap(),
+        Some(GitFeedback::Merge {
+            bead: b.clone(),
+            outcome: MergeAttempt::Diverged { conflict: true }
+        })
+    );
+    // The rebase (the resolver path's precursor) surfaces the conflict and leaves the worktree clean.
+    assert_eq!(
+        execute_git_op(
+            &mut db,
+            &git,
+            &loc,
+            &GitOp::Rebase {
+                project: p.clone(),
+                goal: g.clone(),
+                bead: b.clone()
+            }
+        )
+        .unwrap(),
+        Some(GitFeedback::Rebased {
+            bead: b.clone(),
+            ok: false
+        })
+    );
+    let status = run(&wt, &["status", "--porcelain"]);
+    assert!(
+        status.is_empty(),
+        "the aborted rebase leaves the worktree clean"
+    );
+}
+
+#[test]
+fn merge_before_provision_is_a_typed_rejection_never_a_git_invocation() {
+    let (_dir, path) = repo();
+    let wt_root = tempfile::tempdir().unwrap();
+    let mut db = db();
+    let (p, g, b, loc) = live_project(&mut db, &path, wt_root.path());
+    let git = GitTopology::open(&path);
+    // No provisioning happened: the bead row records NULL — the merge is unrepresentable.
+    let err = execute_git_op(
+        &mut db,
+        &git,
+        &loc,
+        &GitOp::FfMerge {
+            project: p,
+            goal: g,
+            bead: b,
+        },
+    );
+    assert!(matches!(err, Err(orc_store::StoreError::Rejected(_))));
 }

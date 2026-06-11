@@ -319,9 +319,9 @@ pub fn activity(
             ..
         } => {
             orch.goals.insert(
-                goal,
+                goal.clone(),
                 GoalOrch {
-                    project: p,
+                    project: p.clone(),
                     phase,
                     involve,
                     run: None,
@@ -330,7 +330,13 @@ pub fn activity(
                     delivered: false,
                 },
             );
-            vec![]
+            // Provision the goal branch off the project's default branch on the LIVE path (the
+            // shell executes against the real repo; never for a system project — the shell keys
+            // off the typed class discriminant).
+            vec![EngineCommand::Git(GitOp::CreateGoalBranch {
+                project: p,
+                goal,
+            })]
         }
         EventKind::BeadCreated {
             bead,
@@ -910,7 +916,16 @@ pub fn ready(
         }
         if let Some(b) = orch.beads.get_mut(&bead) {
             b.dispatched = true;
+            let goal = b.goal.clone();
             let inhabits = EntityRef::Bead(bead.clone());
+            // Provision the bead's worktree + branch off the goal branch BEFORE the launch — the
+            // shell records the resolved identity on the bead row and the launch reads the record
+            // as the engineer's cwd (in-order execution of this command list).
+            cmds.push(EngineCommand::Git(GitOp::CreateBeadWorktree {
+                project: project.clone(),
+                goal,
+                bead: bead.clone(),
+            }));
             cmds.push(launch(
                 config.harness,
                 AgentRole::Engineer,

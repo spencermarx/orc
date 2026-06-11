@@ -25,10 +25,10 @@
 - [x] 3.3 The command seam builds events/rows/views with the new fields; tested on a fresh DB and a prior-schema v2 DB through the deployed boot order; `migrations/CHANGELOG.md` entry.
 
 ## 4. Live git-execution path
-- [ ] 4.1 The fold emits **`GitOp::CreateGoalBranch`** (goal create, off `default_branch`) and **`GitOp::CreateBeadWorktree`** (bead Setup/dispatch, off the goal branch).
-- [ ] 4.2 `apply_git` constructs the `GitTopology` from the project's repo location and executes ALL ops against **real git**; **provisioning records the resolved bead branch/worktree on the bead row in the same transaction**; merge/rebase/reconcile + the merge-intent journal read the **recorded** value. Never invoked for `kind='system'`.
-- [ ] 4.3 **Launch in the bead worktree**: the launch resolves the **recorded** worktree as the run `cwd`; the engineer (and its `worktree.setup_instructions` hook) run there.
-- [ ] 4.4 Real-git integration tests (temp repos): provision → work → ff-merge / rebase-on-divergence → reconcile (the full divergence/conflict matrix may trail the first provision→merge slice).
+- [x] 4.1 The fold emits **`GitOp::CreateGoalBranch`** (goal create, off `default_branch`) and **`GitOp::CreateBeadWorktree`** (bead Setup/dispatch, off the goal branch).
+- [x] 4.2 `apply_git` constructs the `GitTopology` from the project's repo location and executes ALL ops against **real git**; **provisioning records the resolved bead branch/worktree on the bead row in the same transaction**; merge/rebase/reconcile + the merge-intent journal read the **recorded** value. Never invoked for `kind='system'`.
+- [x] 4.3 **Launch in the bead worktree**: the launch resolves the **recorded** worktree as the run `cwd`; the engineer (and its `worktree.setup_instructions` hook) run there.
+- [x] 4.4 Real-git integration tests (temp repos): provision → work → ff-merge / rebase-on-divergence → reconcile (the full divergence/conflict matrix may trail the first provision→merge slice).
 
 ## 5. Dispatch brief (fold)
 - [ ] 5.1 `BeadOrch` stores the bead `description`/`acceptance_criteria` (from `BeadCreated`); `compose_brief` composes them with the goal + routed assignment NL hook.
