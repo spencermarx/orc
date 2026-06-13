@@ -643,11 +643,8 @@ mod tests {
             .unwrap();
         assert_eq!(role, None);
         // The durable signal cursor table exists and defaults to 0.
-        conn.execute(
-            "INSERT INTO run_signal_cursor (run) VALUES ('r1')",
-            [],
-        )
-        .unwrap();
+        conn.execute("INSERT INTO run_signal_cursor (run) VALUES ('r1')", [])
+            .unwrap();
         let consumed: i64 = conn
             .query_row(
                 "SELECT consumed FROM run_signal_cursor WHERE run = 'r1'",
