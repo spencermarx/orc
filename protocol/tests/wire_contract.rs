@@ -5,7 +5,7 @@
 
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AwaitingKind, CommandKind, EntityCommand, EventKind, Harness,
-    IdempotencyKey, PromptAnswer, RunId, RunState,
+    IdempotencyKey, ProjectId, PromptAnswer, RunId, RunState,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, Query, QueryKind, Seq,
@@ -99,12 +99,14 @@ fn client_messages() -> Vec<ClientMessage> {
             },
         }),
         ClientMessage::Subscribe(Subscribe {
+            project: ProjectId::new("p1"),
             topic: Topic::AgentStream {
                 run: RunId::new("r1"),
             },
             from: Some(Seq(7)),
         }),
         ClientMessage::Unsubscribe(Unsubscribe {
+            project: ProjectId::new("p1"),
             topic: Topic::Fleet,
         }),
     ]
@@ -121,10 +123,12 @@ fn server_messages() -> Vec<ServerMessage> {
             outcome: CommandOutcome::Duplicate,
         }),
         ServerMessage::Snapshot(Snapshot {
+            project: ProjectId::new("p1"),
             topic: Topic::Fleet,
             seq: Seq::ZERO,
         }),
         ServerMessage::Delta(Delta {
+            project: ProjectId::new("p1"),
             topic: Topic::AgentStream {
                 run: RunId::new("r1"),
             },
@@ -135,6 +139,7 @@ fn server_messages() -> Vec<ServerMessage> {
             },
         }),
         ServerMessage::Delta(Delta {
+            project: ProjectId::new("p1"),
             topic: Topic::Fleet,
             seq: Seq(2),
             event: EventKind::AgentRunStateChanged {
@@ -143,6 +148,7 @@ fn server_messages() -> Vec<ServerMessage> {
             },
         }),
         ServerMessage::Delta(Delta {
+            project: ProjectId::new("p1"),
             topic: Topic::Fleet,
             seq: Seq(3),
             event: EventKind::AgentAwaitingInput {
@@ -151,6 +157,7 @@ fn server_messages() -> Vec<ServerMessage> {
             },
         }),
         ServerMessage::Delta(Delta {
+            project: ProjectId::new("p1"),
             topic: Topic::Fleet,
             seq: Seq(4),
             event: EventKind::AgentRespawned {
@@ -158,6 +165,7 @@ fn server_messages() -> Vec<ServerMessage> {
             },
         }),
         ServerMessage::Delta(Delta {
+            project: ProjectId::new("p1"),
             topic: Topic::Fleet,
             seq: Seq(5),
             event: EventKind::AgentReaped {

@@ -193,29 +193,36 @@ impl QueryResultTag {
     ];
 }
 
-/// A subscription request. `from` is the resume cursor; absent means "from the start".
+/// A subscription request for one **`(project, topic)` pair**. `from` is the resume cursor for that
+/// pair; absent means "from the start". The project scope is mandatory: a client subscribes once per
+/// pair (each with its own `from`), so two projects' independent sequence spaces are demuxable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Subscribe {
+    pub project: ProjectId,
     pub topic: Topic,
     pub from: Option<Seq>,
 }
 
-/// Cancel a subscription.
+/// Cancel a subscription for a `(project, topic)` pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Unsubscribe {
+    pub project: ProjectId,
     pub topic: Topic,
 }
 
-/// The initial snapshot for a subscription: the cursor the deltas continue from.
+/// The initial snapshot for a `(project, topic)` subscription: the cursor the deltas continue from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Snapshot {
+    pub project: ProjectId,
     pub topic: Topic,
     pub seq: Seq,
 }
 
-/// A delta on a topic, carrying the per-topic monotonic sequence.
+/// A delta on a `(project, topic)` pair, carrying that pair's monotonic sequence. The project scope
+/// is what lets a multi-project client demux interleaved deltas (each pair its own sequence space).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct Delta {
+    pub project: ProjectId,
     pub topic: Topic,
     pub seq: Seq,
     pub event: EventKind,
