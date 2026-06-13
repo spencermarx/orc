@@ -1,7 +1,14 @@
 # agent-domain-signals Specification
 
 ## Purpose
-TBD - created by archiving change wire-agent-domain-signals. Update Purpose after archive.
+The **production/observation half** of the supervised-worker protocol — the sibling of the
+liveness-only `agent-observation`. It owns how an agent *emits* its domain intent (worker signals +
+reviewer verdicts) over a structured channel and how the supervisor *observes* it as the
+corresponding `EngineEvent`: one serde-tagged `DomainSignal` union whose shape is recorded from the
+real CLI, one observer, the round-bound idempotent verdict producer that closes a review round live
+(the deployed gap where `EngineEvent::Reviewed` was folded but never produced), the
+capture-only fail-safe-to-human fallback, and the closed producer-owner table guaranteeing no fold
+input is left unreachable.
 ## Requirements
 ### Requirement: A domain-signal channel distinct from liveness, as one typed union
 An agent SHALL emit its **domain signals** over a structured channel observed **distinctly from** the

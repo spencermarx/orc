@@ -39,9 +39,10 @@ lifecycle fold — the Plan phase invokes the board. `cost` is `add-rewrite-phas
   wire variants for board state/deliberation/plan-input mode (companion `*Tag` + `ALL`; `ts-rs` + drift gate).
 - **Depends on:** `add-rewrite-phase-3a-orchestration-core` (the lifecycle fold + supervisor launch path),
   **`complete-live-execution-path`** (the `CreateBead` description/acceptance fields, the live command
-  path, and the launch seam's `PersonaRef::Named` the member personas ride), and
-  **`add-config-resolution`** (the roster source — the type is defined there; the default roster is the
-  no-config fallback). **Out of scope:** rendering the co-planning surface (Phase 4–5) — this is the
-  headless board logic + artifacts.
+  path, and the launch seam's `PersonaRef::Named` the member personas ride), **`add-config-resolution`**
+  (the roster source — the type is defined there; the default roster is the no-config fallback), and
+  **`add-restart-and-resume-continuity`** (long-running deliberations require mid-goal restart continuity
+  — a daemon restart must not strand a deliberating board). **Out of scope:** rendering the co-planning
+  surface (Phase 4–5) — this is the headless board logic + artifacts.
 - **Decision (b) — RESOLVED (full multi-agent).** Not a single planner presenting board-styled output:
   the board genuinely runs multiple agent sub-sessions that converge.

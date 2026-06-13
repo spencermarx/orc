@@ -1,7 +1,17 @@
 # config-resolution Specification
 
 ## Purpose
-TBD - created by archiving change add-config-resolution. Update Purpose after archive.
+The on-disk **`.orc/config`** schema and its edge loader — the per-project control-plane inputs the
+deployed `control-plane` routes but nothing loaded (the live daemon ran `OrchestrationConfig::default()`
+for every project). It owns the complete typed + opaque-hook field set (no v1 knob silently dropped),
+the three-tier Option-merge resolution (`{project}/.orc/config` > `config.local` > root/global; absent
+falls through, present — incl. explicit off — wins; meaningful emptiness banned; workspace-scope fields
+root-tier-only; fail-loud naming field + tier), the one resolved document **sliced per consumer**
+(`OrchestrationConfig` for the fold, `BudgetConfig` for cost, `LaunchConfig` for the launch seam, the
+roster for the board), the per-project seed at load + boot through one re-resolve entry point, the
+**posture single-home** cutover (config is the settings source; the `autonomy` column is a replay-safe
+projection via `ProjectConfigResolved`), and the **per-project worker cap** (read at dispatch; the fleet
+`HealthPolicy` keeps timing only).
 ## Requirements
 ### Requirement: The `.orc/config` schema and three-tier resolution
 Configuration SHALL be loaded from on-disk **`.orc/config`** resolved across **three tiers, nearer wins**:

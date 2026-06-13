@@ -1,20 +1,30 @@
-# Tasks — Make GOAL_REVIEW a blocking human involve-gate
+# Tasks — The goal-review gate + durable gates-as-data (M2)
 
-> Corrects the toothless deployed behavior (GOAL_REVIEW emitted on Review entry but gating nothing). Pure-
-> fold policy + one config field; no new wire types. Real-collaborator engine tests; no sleeps. The field
-> is loaded by `add-config-resolution`.
+> Re-grounded post-M1: the config field/override/hooks are DEPLOYED (consume, don't add); this change owns
+> the fold semantics + the **durable gate record** continuity rebuilds from + the dead goal-tier verdict
+> path. Real-collaborator tests, virtualized time, no sleeps; direct cutover (the booleans and the dead
+> standing arm are deleted here).
 
-## 1. The involve gate
-- [ ] 1.1 Consume **`involve_in_goal_review: InvolveGate`** (the field + `.orc/config` loading are added by `add-config-resolution`'s complete field set; same polarity as `involve_in_plan`/`involve_in_delivery`: empty/`always` → pause, `never` → proceed).
-- [ ] 1.2 Add **`InvolveMoment::GoalReview`** and set `PhaseAction::for_phase(Review).involve` so `GoalReview` routes through the **involve arm** when the gate pauses — **replacing** the current unconditional standing-condition emit (no double-emit).
-- [ ] 1.3 **Gate Review→Deliver**: when involved, Deliver waits for `GoalReviewApproved`; compose with the orchestrator's reviewer-verdict path so both clear (no double-advance); when `never`, the reviewer verdict advances as today.
-- [ ] 1.4 **Delete the dead arm**: the now-unreachable unconditional standing-condition emit for Review goes in this change (direct cutover — no second emit mechanism).
+## 1. The GOAL_REVIEW involve gate
+- [ ] 1.1 Add **`InvolveMoment::GoalReview`** + set the Review `PhaseAction.involve`; resolution via the deployed `involve_gate(g.involve.goal_review, &config.involve_in_goal_review)` (override beats default; polarity as deployed).
+- [ ] 1.2 **Delete the dead standing-condition arm** (the involve arm replaces the unconditional Review-entry emit; no second emit mechanism).
+- [ ] 1.3 **Compose** Deliver: when involved, wait for `GoalReviewApproved`; both the human approval and the reviewer-verdict path clear before Deliver; `never` → the verdict advances as today. One emit, no double-advance.
 
-## 2. Gates-as-data (board-mandated decomplecting)
-- [ ] 2.1 Replace the per-gate booleans (`awaiting_merge_approval`, `delivery_pending`, the goal-review composition, the budget flag) with **one `withheld: (GateKind, EntityRef)` collection** + one generic release keyed by `EngineEvent::Approve{on}` — adding this gate *removes* state-shapes.
-- [ ] 2.2 One exhaustive **`involve_gate(moment) → &InvolveGate`** accessor; `on_enter_phase` consults it generically (no per-moment match arms).
-- [ ] 2.3 **Durable goal-review round**: persist the counter (column or accreting log event the fold reads back) — the same treatment as the bead round; a restart cannot un-bound the loop.
+## 2. Gates-as-data, durable (the record continuity consumes)
+- [ ] 2.1 Replace the **two** gate booleans (`awaiting_merge_approval`, `delivery_pending` — the complete inventory) with one **`withheld (GateKind, EntityRef)`** collection; `GateKind = Dispatch | Merge | GoalReview | Delivery`; **at most one withheld gate per entity** (enforced invariant).
+- [ ] 2.2 **Persist it through the seam**: `WithholdGate`/`ReleaseGate` entity-commands + paired activity events + the authoritative record (a versioned-step migration); companion `*Tag`+`ALL`; `ts-rs` regen + drift/round-trip gates. A withheld gate survives restart.
+- [ ] 2.3 **Wire the dispatch gate**: `ready()` consults `gates.dispatch` via the same `withheld` discipline before launching (closing the deployed Approve-dispatch requirement).
+- [ ] 2.4 The **generic release**: `EngineEvent::Approve{on}` releases the matching withheld gate AND resolves the paired open condition via its descriptor's `AutoResolveTrigger` (fixes the open-`DELIVERY` leak; covers `GOAL_REVIEW`/`GoalReviewApproved`). Fix the stale `EngineEvent::Approve` doc comment.
+- [ ] 2.5 One exhaustive **`involve_gate(moment)`** accessor (delete the per-moment match arms).
 
-## 3. Validation
-- [ ] 3.1 Table-driven fold tests: involve-pause → one GOAL_REVIEW + Deliver blocked until `GoalReviewApproved`; `never` → reviewer verdict advances; goal-review hook absent → no Review phase (unchanged); generic gate release for every GateKind; round survives restart.
-- [ ] 3.2 `openspec validate add-goal-review-gate --strict`; `cargo fmt --check` + `clippy -D warnings`; engine lane + gates green.
+## 3. The durable goal round + the live goal-tier verdict
+- [ ] 3.1 The **authoritative goal-review round** record, incremented on the **non-Review → Review `GoalPhaseSet` transition** (mirror of the bead rule); `max_goal_rounds` comparison re-based; the fold reads the record (the in-memory counter is deleted).
+- [ ] 3.2 **Bind the goal-tier verdict**: `apply_spawn` binds `(Reviewer, EntityRef::Goal)` → the goal's authoritative round; extend the producer's staleness check to goals — the goal reviewer's verdict folds live (today it is warn-dropped on a NULL bound round).
+
+## 4. The goal-review hooks
+- [ ] 4.1 Launch the Review-entry reviewer with the routed **`config.goal_review`** + **`goal_review_judgment`** as its kickoff (never `kickoff: None` — a real reviewer parks); route **`goal_review_feedback`** into the corrective-bead brief. Verbatim, never parsed.
+
+## 5. Validation
+- [ ] 5.1 Table-driven fold tests: involve-pause → one GOAL_REVIEW + Deliver blocked until approved; `never` → verdict advances; per-goal override beats default; generic release for every GateKind incl. paired-condition resolve; dispatch gate withholds/releases; at-most-one-gate invariant.
+- [ ] 5.2 Live tests: a withheld merge gate **survives a daemon restart** and releases; a goal-tier review round closes live (verdict not dropped) and its round survives restart; the goal reviewer receives its kickoff.
+- [ ] 5.3 `openspec validate add-goal-review-gate --strict`; `cargo fmt --check` + `clippy -D warnings`; all lanes + wire gates green; `migrations/CHANGELOG.md` entry.

@@ -379,7 +379,8 @@ Authored as **Phase 0's twin of the wire contract** (board BLOCKER): the contrac
   feedback→re-spin loop, plan.md/plan.json companion artifacts, decision-points rail, approve→internal
   decomposition. This is the riskiest *new* domain concept and gets dedicated modeling.
 - **Review loop:** bounded rounds (default 3) → escalate; dev-review always-on, goal-review opt-in;
-  the **orchestrator** judges pass/fail (not the reviewer). **Round counter is an authoritative column.**
+  the **orchestrator** judges pass/fail (not the reviewer). **Round counter is an authoritative column —
+  at both tiers** (the bead round since Phase 2; the goal round lands with the goal-review gate, M2).
 - **Branch topology:** goal branch off main; bead branches off goal; approved beads ff-merge; divergence
   rebases; a true conflict spawns the Conflict-resolver. **ff-merge is serialized** (a git-layer concern).
   Real git, real worktrees.
@@ -550,6 +551,14 @@ decompose/dispatch/setup/build/review/deliver; bounded review loop; gates + non-
 conflict-resolver; persona layering; the **`cost/` bounded context** (telemetry ingest Claude-first,
 availability union, restart-idempotent FK rollups, budgets→pause/escalate). *t-spec must nail:* the
 table-driven policy suite; the deterministic phase transitions; cost grain + idempotency key.
+*Post-3a execution wave (OpenSpec is the canonical record):* `complete-live-execution-path` ✓ →
+`wire-agent-domain-signals` ✓ ∥ `add-config-resolution` ✓ (= **M1**, the headless golden path, green) →
+`add-goal-review-gate` (M2 — the GOAL_REVIEW involve gate + **durable gates-as-data** (`withheld` via the
+seam) + the durable goal round + the live goal-tier verdict binding) → **`add-restart-and-resume-
+continuity`** (boot **hydrates** the orchestration state from the durable record — consuming M2's
+gate/round records, hence the ordering — and reconciles it with the live fleet so a mid-goal restart
+continues the goal; per-`(project, topic)` WS resume completes the deployed wire-protocol requirement for
+every project — both MUST land before 3b's long-running deliberations) → 3b (board) ∥ 3c (cost).
 
 **Phase 4 — Design system + shell + WS client (frontend).** Tailwind v4 `@theme` + `cva` port; the
 **enforceable anti-slop primitives** + lint/visual gates; component primitives (status atoms, terminal
@@ -558,7 +567,9 @@ spike**); the 3-zone shell + navigation (sidebar/breadcrumb/drill/⌘K); the **r
 boundary** — BOTH the desktop (sidebar + dock + multi-pane) and mobile (bottom-tabs + conversation-bar/
 sheet + stacked/segmented) shells over one shared core, **selected by breakpoint from day one** (mobile
 is responsive-first, not deferred); the **layered render/logic separation + Storybook-first** workflow
-(§5.5); the WS→TanStack-Query bridge **with reconnect/resume**; Storybook/axe/RTL.
+(§5.5); the WS→TanStack-Query bridge **with reconnect/resume** (the daemon-side per-`(project, topic)`
+resume cursors are a Phase-3-wave predecessor — `add-restart-and-resume-continuity` — Phase 4 only
+consumes them); Storybook/axe/RTL.
 Runs against the **`fake-agent`-driven daemon**, not a stub. *t-spec must nail:* the DAG layout algorithm
 acceptance criteria, the a11y-primitive decision, theme-token purity + Fantastical label indirection.
 
@@ -571,7 +582,9 @@ Per-surface Playwright e2e at desktop and mobile viewports.
 
 **Phase 6 — Integration & E2E hardening.** Full backend↔frontend join over the real wire; golden-path
 Playwright journeys (create→co-plan→dispatch→build→review→deliver; question/blocked/escalation;
-stall→restart→dead); multi-agent fleet performance + backpressure under load.
+stall→restart→dead); multi-agent fleet performance + backpressure under load; **real-CLI launch-fidelity
+completion** — adapters apply **`LaunchKnobs.template`** (the user's custom launch command template,
+carried + seeded since `config-resolution` but not yet applied; recorded in that change's knob audit).
 
 **Phase 7 — Native mobile packaging + polish.** Because the mobile *layout* ships responsively from
 P4–P5, this phase is the **native-platform** work, not "build mobile": the Tauri-mobile (iOS/Android)
