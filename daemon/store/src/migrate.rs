@@ -45,6 +45,11 @@ const STEPS: &[Step] = &[
         name: "domain-signal channel (the round bound at reviewer spawn + one verdict per run)",
         up: step_4_domain_signal_channel,
     },
+    Step {
+        version: 5,
+        name: "goal-review gate (the durable goal-review round + the withheld-gate record)",
+        up: step_5_goal_review_gate,
+    },
 ];
 
 /// Apply every pending step in order, each in its own transaction. Returns the version reached.
@@ -332,26 +337,58 @@ fn step_4_domain_signal_channel(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Step 5 — the goal-review gate (M2): the **durable goal-review round** (`goal_review.round`, the
+/// goal-tier analog of `bead_review.round` — incremented on the non-Review → Review transition, the
+/// round a goal reviewer's verdict is bound to) and the **withheld-gate record** (the durable analog
+/// of the `condition` table; `add-restart-and-resume-continuity` rebuilds the in-flight gates from
+/// it). The two in-memory gate booleans (`awaiting_merge_approval`, `delivery_pending`) are gone —
+/// the gate is data now. **At most one withheld gate per entity** is enforced by the primary key.
+/// Existing goals backfill a round-0 review row in the same step (NULL would be a typed hole).
+fn step_5_goal_review_gate(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "-- The authoritative goal-review round counter (mirrors bead_review; never a projection).
+         CREATE TABLE goal_review (
+             goal_id    TEXT PRIMARY KEY REFERENCES goal(id),
+             project_id TEXT NOT NULL REFERENCES project(id),
+             round      INTEGER NOT NULL DEFAULT 0
+         );
+         -- Backfill a round-0 review row for every existing goal (born with the goal hereafter).
+         INSERT INTO goal_review (goal_id, project_id, round)
+             SELECT id, project_id, 0 FROM goal;
+
+         -- Withheld gates (authoritative; the durable analog of `condition`). The primary key makes
+         -- 'at most one withheld gate per entity' a schema invariant, not a prose rule.
+         CREATE TABLE withheld_gate (
+             project_id  TEXT NOT NULL REFERENCES project(id),
+             gate_kind   TEXT NOT NULL,         -- GateKind
+             on_kind     TEXT NOT NULL,         -- EntityRef tag
+             on_id       TEXT NOT NULL,         -- EntityRef id
+             emitted_seq INTEGER NOT NULL,      -- the total-order log_seq of the withhold (stable ordering)
+             PRIMARY KEY (project_id, on_kind, on_id)
+         );",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn target_is_four() {
-        assert_eq!(target_version(), 4);
+    fn target_is_five() {
+        assert_eq!(target_version(), 5);
     }
 
     #[test]
     fn fresh_db_migrates_straight_to_target() {
         let mut conn = Connection::open_in_memory().unwrap();
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 4);
+        assert_eq!(reached, 5);
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(v, 4);
+        assert_eq!(v, 5);
     }
 
     #[test]
@@ -448,7 +485,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 4);
+        assert_eq!(reached, 5);
         // The system project is typed; the v2 rows carry the new columns with sound defaults.
         let kind: String = conn
             .query_row(
@@ -474,7 +511,7 @@ mod tests {
             .unwrap();
         assert_eq!(involve, None, "NULL = the project config default");
         // Idempotent: a re-run applies nothing and stays at v3.
-        assert_eq!(run(&mut conn).unwrap(), 4);
+        assert_eq!(run(&mut conn).unwrap(), 5);
     }
 
     #[test]
@@ -493,7 +530,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 4);
+        assert_eq!(run(&mut conn).unwrap(), 5);
         // The pre-v4 binding carries the new rails with sound defaults: no bound round (not a
         // review run), no verdict produced.
         let (bound, produced): (Option<i64>, i64) = conn
@@ -505,6 +542,53 @@ mod tests {
             .unwrap();
         assert_eq!(bound, None, "NULL = not a round-bound run");
         assert_eq!(produced, 0, "no verdict produced yet");
+    }
+
+    #[test]
+    fn v5_backfills_a_goal_review_round_and_enforces_one_withheld_gate_per_entity() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Simulate an on-disk v4 database with an existing goal (no goal_review row yet).
+        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);")
+            .unwrap();
+        step_1_baseline(&conn).unwrap();
+        step_2_state_engine(&conn).unwrap();
+        step_3_live_execution_model(&conn).unwrap();
+        step_4_domain_signal_channel(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version) VALUES (1),(2),(3),(4);
+             INSERT INTO goal (id, project_id, name, branch, phase)
+                 VALUES ('g1', 'proj-system', 'g', 'orc/goal/g', 'Build');",
+        )
+        .unwrap();
+
+        assert_eq!(run(&mut conn).unwrap(), 5);
+        // The pre-v5 goal carries a backfilled round-0 review row (NULL would be a typed hole).
+        let round: i64 = conn
+            .query_row(
+                "SELECT round FROM goal_review WHERE goal_id = 'g1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(round, 0);
+        // The withheld-gate table enforces 'at most one withheld gate per entity' via its PK.
+        conn.execute(
+            "INSERT INTO withheld_gate (project_id, gate_kind, on_kind, on_id, emitted_seq)
+             VALUES ('proj-system', 'Merge', 'Goal', 'g1', 1)",
+            [],
+        )
+        .unwrap();
+        let dup = conn.execute(
+            "INSERT INTO withheld_gate (project_id, gate_kind, on_kind, on_id, emitted_seq)
+             VALUES ('proj-system', 'Delivery', 'Goal', 'g1', 2)",
+            [],
+        );
+        assert!(
+            dup.is_err(),
+            "a second gate on the same entity must be rejected"
+        );
+        // Idempotent: a re-run applies nothing and stays at v5.
+        assert_eq!(run(&mut conn).unwrap(), 5);
     }
 
     #[test]
@@ -524,7 +608,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 4);
+        assert_eq!(reached, 5);
         // The v2 write-model tables now exist.
         for t in [
             "workspace",

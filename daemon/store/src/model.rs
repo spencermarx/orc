@@ -88,6 +88,12 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
                     involve.delivery.as_ref().map(enc).transpose()?
                 ],
             )?;
+            // The authoritative goal-review round is born with the goal (round 0) — the goal-tier
+            // analog of `bead_review`, incremented on the non-Review → Review transition below.
+            tx.execute(
+                "INSERT INTO goal_review (goal_id, project_id, round) VALUES (?1, ?2, 0)",
+                params![goal.as_str(), p.as_str()],
+            )?;
         }
         EventKind::BeadCreated {
             bead,
@@ -125,6 +131,28 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
             )?;
         }
         EventKind::GoalPhaseSet { goal, phase } => {
+            // Entering Review from a non-Review phase is a new goal-review round — the authoritative
+            // goal-tier counter (the goal reviewer's verdict binds to it), mirroring the bead rule
+            // for `bead_review` exactly.
+            if matches!(phase, LifecyclePhase::Review) {
+                let old: Option<String> = tx
+                    .query_row(
+                        "SELECT phase FROM goal WHERE id = ?1",
+                        [goal.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let was_review = matches!(
+                    old.as_deref().map(dec::<LifecyclePhase>),
+                    Some(Ok(LifecyclePhase::Review))
+                );
+                if !was_review {
+                    tx.execute(
+                        "UPDATE goal_review SET round = round + 1 WHERE goal_id = ?1",
+                        [goal.as_str()],
+                    )?;
+                }
+            }
             tx.execute(
                 "UPDATE goal SET phase = ?2 WHERE id = ?1",
                 params![goal.as_str(), enc(phase)?],
@@ -173,8 +201,12 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
                 params![bead.as_str(), enc(status)?],
             )?;
         }
-        // Conditions own their authoritative table + the Inbox projection (crate::condition).
-        EventKind::ConditionEmitted { .. } | EventKind::ConditionResolved { .. } => {}
+        // Conditions own their authoritative table + the Inbox projection (crate::condition);
+        // withheld gates own their authoritative table (managed by the seam, like conditions).
+        EventKind::ConditionEmitted { .. }
+        | EventKind::ConditionResolved { .. }
+        | EventKind::GateWithheld { .. }
+        | EventKind::GateReleased { .. } => {}
         // Agent-liveness/spawn events carry no entity-row mutation here; the run→entity binding is the
         // seam's job, and the authoritative bead run_state is updated by the liveness path.
         EventKind::DaemonReady { .. }
@@ -194,6 +226,19 @@ pub fn review_round(conn: &Connection, bead: &str) -> Result<Option<u32>> {
         .query_row(
             "SELECT round FROM bead_review WHERE bead_id = ?1",
             [bead],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+        .map(|r| r as u32))
+}
+
+/// The authoritative goal-review-round counter for a goal (the goal-tier analog of
+/// [`review_round`] — the round a goal reviewer's verdict binds to; never a projection).
+pub fn goal_review_round(conn: &Connection, goal: &str) -> Result<Option<u32>> {
+    Ok(conn
+        .query_row(
+            "SELECT round FROM goal_review WHERE goal_id = ?1",
+            [goal],
             |r| r.get::<_, i64>(0),
         )
         .optional()?

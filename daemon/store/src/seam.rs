@@ -15,13 +15,13 @@ use rusqlite::{params, Connection};
 
 use orc_protocol::domain::{
     AgentRole, AutoResolveTrigger, AwaitingKind, ConditionKind, EntityCommand, EntityRef,
-    EventKind, Harness, IdempotencyKey, ProjectId, RunId, RunState,
+    EventKind, GateKind, Harness, IdempotencyKey, ProjectId, RunId, RunState,
 };
 use orc_protocol::wire::{CommandOutcome, Topic};
 
 use crate::activity;
 use crate::clock::Clock;
-use crate::enc::{entity_from_parts, entity_parts};
+use crate::enc::{enc, entity_from_parts, entity_parts};
 use crate::{condition, ids, model, projection, work, Db, Result, StoreError, SYSTEM_PROJECT_ID};
 
 /// One appended event, with the wire topic + the per-topic 64-bit seq — a delta to broadcast **after**
@@ -158,6 +158,77 @@ fn do_resolve_condition(
     let a = activity::append(tx, clock, project, FLEET, &event)?;
     condition::resolve_keyed(tx, project, trigger, on, a.log_seq)?;
     projection::apply_event(tx, project, a.log_seq, &event)?;
+    Ok(Some(AppendedEvent {
+        project: ProjectId::new(project),
+        topic: Topic::Fleet,
+        seq: a.seq,
+        event,
+    }))
+}
+
+// ── Withheld gates (the durable analog of conditions — at most one per entity) ──────────────────────
+
+/// Withhold a gate on an entity, persisting the authoritative record + appending `GateWithheld`.
+/// **At most one withheld gate per entity** (the `withheld_gate` primary key): a withhold onto an
+/// already-gated entity is a no-op (appends nothing) — the durable analog of the emit-once condition
+/// guard.
+fn do_withhold_gate(
+    tx: &Connection,
+    clock: &dyn Clock,
+    project: &str,
+    kind: GateKind,
+    on: &EntityRef,
+) -> Result<Option<AppendedEvent>> {
+    let (on_kind, on_id) = entity_parts(on);
+    let exists: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM withheld_gate WHERE project_id = ?1 AND on_kind = ?2 AND on_id = ?3",
+        params![project, on_kind, on_id],
+        |r| r.get(0),
+    )?;
+    if exists > 0 {
+        return Ok(None);
+    }
+    let event = EventKind::GateWithheld {
+        kind,
+        on: on.clone(),
+    };
+    let a = activity::append(tx, clock, project, FLEET, &event)?;
+    tx.execute(
+        "INSERT INTO withheld_gate (project_id, gate_kind, on_kind, on_id, emitted_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![project, enc(&kind)?, on_kind, on_id, a.log_seq],
+    )?;
+    Ok(Some(AppendedEvent {
+        project: ProjectId::new(project),
+        topic: Topic::Fleet,
+        seq: a.seq,
+        event,
+    }))
+}
+
+/// Release the withheld gate on an entity (the generic `Approve` release), deleting the authoritative
+/// record + appending `GateReleased`. A release with nothing withheld is a no-op (appends nothing),
+/// mirroring the keyed condition resolve.
+fn do_release_gate(
+    tx: &Connection,
+    clock: &dyn Clock,
+    project: &str,
+    kind: GateKind,
+    on: &EntityRef,
+) -> Result<Option<AppendedEvent>> {
+    let (on_kind, on_id) = entity_parts(on);
+    let deleted = tx.execute(
+        "DELETE FROM withheld_gate WHERE project_id = ?1 AND on_kind = ?2 AND on_id = ?3",
+        params![project, on_kind, on_id],
+    )?;
+    if deleted == 0 {
+        return Ok(None);
+    }
+    let event = EventKind::GateReleased {
+        kind,
+        on: on.clone(),
+    };
+    let a = activity::append(tx, clock, project, FLEET, &event)?;
     Ok(Some(AppendedEvent {
         project: ProjectId::new(project),
         topic: Topic::Fleet,
@@ -340,6 +411,16 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
                 .into_iter()
                 .collect(),
         ),
+        EntityCommand::WithholdGate { project, kind, on } => {
+            Ok(do_withhold_gate(tx, clock, project.as_str(), *kind, on)?
+                .into_iter()
+                .collect())
+        }
+        EntityCommand::ReleaseGate { project, kind, on } => {
+            Ok(do_release_gate(tx, clock, project.as_str(), *kind, on)?
+                .into_iter()
+                .collect())
+        }
     }
 }
 
@@ -403,12 +484,17 @@ impl Db {
         }
         let project =
             model::project_of(&tx, inhabits)?.unwrap_or_else(|| SYSTEM_PROJECT_ID.to_owned());
-        // A reviewer spawned onto a bead is **bound to the round it judges** — read from the
-        // authoritative `bead_review` column in this same transaction (the `SetBeadStatus →
-        // Reviewing` increment precedes the fold-emitted reviewer `Launch` in command order).
+        // A reviewer spawned onto a bead/goal is **bound to the round it judges** — read from the
+        // authoritative `bead_review`/`goal_review` column in this same transaction (the
+        // `SetBeadStatus → Reviewing` / `SetGoalPhase → Review` increment precedes the fold-emitted
+        // reviewer `Launch` in command order). The goal-tier binding is what makes the goal reviewer's
+        // verdict fold live (it was warn-dropped on a NULL bound round).
         let bound_round = match (role, inhabits) {
             (AgentRole::Reviewer, EntityRef::Bead(bead)) => {
                 model::review_round(&tx, bead.as_str())?
+            }
+            (AgentRole::Reviewer, EntityRef::Goal(goal)) => {
+                model::goal_review_round(&tx, goal.as_str())?
             }
             _ => None,
         };
@@ -667,6 +753,35 @@ impl Db {
     /// The authoritative review-round counter for a bead (read from its column).
     pub fn review_round(&self, bead: &orc_protocol::domain::BeadId) -> Result<Option<u32>> {
         model::review_round(&self.conn, bead.as_str())
+    }
+
+    /// The authoritative goal-review-round counter for a goal (read from its column) — the goal-tier
+    /// analog of [`Db::review_round`]; the `Reviewed` producer joins a goal reviewer's run → this.
+    pub fn goal_review_round(&self, goal: &orc_protocol::domain::GoalId) -> Result<Option<u32>> {
+        model::goal_review_round(&self.conn, goal.as_str())
+    }
+
+    /// Every withheld gate for a project, as `(kind, entity)` pairs — the durable record
+    /// `add-restart-and-resume-continuity` rebuilds the in-flight gates from (and the M2 restart
+    /// test asserts survives a reopen).
+    pub fn withheld_gates(&self, project: &ProjectId) -> Result<Vec<(GateKind, EntityRef)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT gate_kind, on_kind, on_id FROM withheld_gate WHERE project_id = ?1
+             ORDER BY emitted_seq",
+        )?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map([project.as_str()], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        rows.into_iter()
+            .map(|(kind, on_kind, on_id)| {
+                Ok((
+                    crate::enc::dec::<GateKind>(&kind)?,
+                    entity_from_parts(&on_kind, &on_id)?,
+                ))
+            })
+            .collect()
     }
 
     /// Record a bead's branch ff-merge (the second half of the "done" definition; called by git topology).

@@ -755,3 +755,148 @@ fn one_verdict_per_reviewer_run_holds_durably_across_a_restart() {
     // An unknown run can never claim (no fabricated verdicts for unbound runs).
     assert!(!db.claim_reviewer_verdict(&RunId::new("run-ghost")).unwrap());
 }
+
+// ── M2 — the durable goal-review round + the withheld-gate record ──────────────────────────────────
+
+#[test]
+fn the_goal_review_round_is_authoritative_increments_on_review_entry_and_binds_the_goal_reviewer() {
+    // The goal-tier analog of the bead round: incremented on the non-Review → Review transition, and
+    // the goal reviewer's spawn binds to it (the binding the producer joins so the verdict folds
+    // live — it was warn-dropped on a NULL bound round before M2).
+    let mut db = db();
+    let project = create_project(&mut db, "k-p");
+    let goal = create_goal(&mut db, "k-g", &project); // born at round 0 (phase Build)
+    assert_eq!(db.goal_review_round(&goal).unwrap(), Some(0));
+
+    // Enter Review → the authoritative round becomes 1 (before the reviewer spawns, in command order).
+    db.apply_command(
+        &key("k-review"),
+        &EntityCommand::SetGoalPhase {
+            project: project.clone(),
+            goal: goal.clone(),
+            phase: LifecyclePhase::Review,
+        },
+    )
+    .unwrap();
+    assert_eq!(db.goal_review_round(&goal).unwrap(), Some(1));
+
+    let reviewer = RunId::new("run-goal-reviewer");
+    db.apply_spawn(
+        &key("k-spawn"),
+        &reviewer,
+        &EntityRef::Goal(goal.clone()),
+        AgentRole::Reviewer,
+        Harness::Fake,
+    )
+    .unwrap();
+    assert_eq!(
+        db.bound_round(&reviewer).unwrap(),
+        Some(1),
+        "the goal reviewer binds to the authoritative goal round"
+    );
+
+    // A bounce out of Review and back increments it again (mirrors the bead rule exactly).
+    for (k, phase) in [
+        ("k-dispatch", LifecyclePhase::Dispatch),
+        ("k-review2", LifecyclePhase::Review),
+    ] {
+        db.apply_command(
+            &key(k),
+            &EntityCommand::SetGoalPhase {
+                project: project.clone(),
+                goal: goal.clone(),
+                phase,
+            },
+        )
+        .unwrap();
+    }
+    assert_eq!(db.goal_review_round(&goal).unwrap(), Some(2));
+}
+
+#[test]
+fn a_withheld_gate_is_durable_survives_a_restart_and_releases() {
+    // The gates-as-data record `add-restart-and-resume-continuity` rebuilds from: a withheld gate is
+    // an authoritative row + activity event (the durable analog of conditions), so it survives a
+    // daemon restart — the deployed in-memory merge bool was lost, stranding the bead in Reviewing.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("orc.sqlite");
+    let project;
+    let bead;
+    {
+        let mut db = Db::open(&path).unwrap();
+        project = create_project(&mut db, "k-p");
+        let goal = create_goal(&mut db, "k-g", &project);
+        bead = create_bead(&mut db, "k-b", &project, &goal);
+        let r = db
+            .apply_command(
+                &key("k-withhold"),
+                &EntityCommand::WithholdGate {
+                    project: project.clone(),
+                    kind: orc_protocol::domain::GateKind::Merge,
+                    on: EntityRef::Bead(bead.clone()),
+                },
+            )
+            .unwrap();
+        assert_eq!(r.outcome, CommandOutcome::Applied);
+        assert!(matches!(
+            r.deltas[0].event,
+            EventKind::GateWithheld {
+                kind: orc_protocol::domain::GateKind::Merge,
+                ..
+            }
+        ));
+        // At most one withheld gate per entity — a second withhold on the same entity is a no-op.
+        let dup = db
+            .apply_command(
+                &key("k-withhold-2"),
+                &EntityCommand::WithholdGate {
+                    project: project.clone(),
+                    kind: orc_protocol::domain::GateKind::Delivery,
+                    on: EntityRef::Bead(bead.clone()),
+                },
+            )
+            .unwrap();
+        assert!(
+            dup.deltas.is_empty(),
+            "a second gate on the entity is a no-op"
+        );
+    }
+    // Restart: the durable record survives (what continuity hydrates the in-flight gate from).
+    let mut db = Db::open(&path).unwrap();
+    let withheld = db.withheld_gates(&project).unwrap();
+    assert_eq!(
+        withheld,
+        vec![(
+            orc_protocol::domain::GateKind::Merge,
+            EntityRef::Bead(bead.clone())
+        )],
+        "the withheld merge gate survives the restart"
+    );
+    // The release deletes the record + appends GateReleased; a no-op release appends nothing.
+    let released = db
+        .apply_command(
+            &key("k-release"),
+            &EntityCommand::ReleaseGate {
+                project: project.clone(),
+                kind: orc_protocol::domain::GateKind::Merge,
+                on: EntityRef::Bead(bead.clone()),
+            },
+        )
+        .unwrap();
+    assert!(matches!(
+        released.deltas[0].event,
+        EventKind::GateReleased { .. }
+    ));
+    assert!(db.withheld_gates(&project).unwrap().is_empty());
+    let noop = db
+        .apply_command(
+            &key("k-release-2"),
+            &EntityCommand::ReleaseGate {
+                project: project.clone(),
+                kind: orc_protocol::domain::GateKind::Merge,
+                on: EntityRef::Bead(bead.clone()),
+            },
+        )
+        .unwrap();
+    assert!(noop.deltas.is_empty(), "a no-op release appends nothing");
+}

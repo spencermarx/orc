@@ -39,8 +39,8 @@ pub use projection::InboxItem;
 pub use seam::{AppendedEvent, Applied};
 pub use work::{ReadyBead, WorkTracking};
 
-/// The current write-schema version applied by [`Db::migrate`] (the live-execution model → 3).
-pub const SCHEMA_VERSION: i64 = 4;
+/// The current write-schema version applied by [`Db::migrate`] (the goal-review gate → 5).
+pub const SCHEMA_VERSION: i64 = 5;
 
 /// A journaled prompt-delivery intent (Phase-1 §6). Recorded pending before the prompt is sent and
 /// acked only on observed consumption, so a crash mid-write replays it exactly once.
