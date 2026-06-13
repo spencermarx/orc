@@ -1154,7 +1154,9 @@ fn event_project(event: &EventKind) -> Option<ProjectId> {
         | EventKind::BeadAssigned { .. }
         | EventKind::BeadStatusSet { .. }
         | EventKind::ConditionEmitted { .. }
-        | EventKind::ConditionResolved { .. } => None,
+        | EventKind::ConditionResolved { .. }
+        | EventKind::GateWithheld { .. }
+        | EventKind::GateReleased { .. } => None,
     }
 }
 
@@ -1227,21 +1229,26 @@ fn produce_domain_signal<H: AgentHost>(
         ),
         DomainSignal::ReviewerVerdict(verdict) => {
             // Join run → the round bound at spawn. A verdict from a run with no bound round has no
-            // review to close — never fabricate one.
+            // review to close — never fabricate one. Both tiers bind: a bead reviewer to
+            // `bead_review.round`, a goal reviewer to `goal_review.round` (the goal-tier path that
+            // was dead — warn-dropped on a NULL bound round — until M2 bound `(Reviewer, Goal)`).
             let Ok(Some(bound)) = inner.db.bound_round(run_id) else {
                 tracing::warn!(run = %run_id, "reviewer verdict from a run with no bound round — dropped");
                 return;
             };
-            // Drop + log a stale verdict (the authoritative column advanced past the bound round).
-            if let EntityRef::Bead(bead) = &on {
-                let current = inner.db.review_round(bead).ok().flatten();
-                if current != Some(bound) {
-                    tracing::warn!(
-                        run = %run_id, bead = %bead, bound, ?current,
-                        "stale reviewer verdict (bound round ≠ authoritative round) — dropped"
-                    );
-                    return;
-                }
+            // Drop + log a stale verdict (the authoritative column advanced past the bound round) —
+            // at BOTH tiers (bead and goal).
+            let current = match &on {
+                EntityRef::Bead(bead) => inner.db.review_round(bead).ok().flatten(),
+                EntityRef::Goal(goal) => inner.db.goal_review_round(goal).ok().flatten(),
+                EntityRef::Workspace(_) | EntityRef::Project(_) => None,
+            };
+            if matches!(&on, EntityRef::Bead(_) | EntityRef::Goal(_)) && current != Some(bound) {
+                tracing::warn!(
+                    run = %run_id, ?on, bound, ?current,
+                    "stale reviewer verdict (bound round ≠ authoritative round) — dropped"
+                );
+                return;
             }
             // One verdict per reviewer run, durably: claim before applying so a transcript re-read
             // (same process or across a restart) can never double-apply.

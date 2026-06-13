@@ -231,19 +231,16 @@ pub struct BoardMember {
 }
 
 /// The **opaque NL hooks with no fold reader** — routed verbatim by their owning consumers (the
-/// captain's bead decomposition, the goal-review gate (M2), the tickets sync), never parsed. The
-/// fold-routed hooks (branching, worktree-setup, assignment, dev/goal review instructions,
-/// delivery) live on the fold's `OrchestrationConfig` slice instead.
+/// captain's bead decomposition, the dev-review judgment, the tickets sync), never parsed. The
+/// fold-routed hooks (branching, worktree-setup, assignment, dev/goal review instructions + the
+/// goal-review judgment/feedback the M2 gate routes, delivery) live on the fold's
+/// `OrchestrationConfig` slice instead.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutedHooks {
     /// How to map plan artifacts onto beads (`[planning.goal] bead_creation_instructions`).
     pub bead_creation: Option<Hook>,
     /// How the orchestrator judges a dev reviewer's output (`[review.dev] how_to_determine_if_review_passed`).
     pub dev_review_judgment: Option<Hook>,
-    /// How the orchestrator judges a goal reviewer's output (`[review.goal] how_to_determine_if_review_passed`).
-    pub goal_review_judgment: Option<Hook>,
-    /// How engineers address goal-review feedback (`[review.goal] how_to_address_review_feedback`).
-    pub goal_review_feedback: Option<Hook>,
     /// How to keep external trackers in sync (`[tickets] strategy`).
     pub tickets: Option<Hook>,
 }
@@ -441,6 +438,16 @@ fn merge(tiers: &[Tier]) -> Result<ResolvedConfig, ConfigError> {
         .as_ref()
         .and_then(|r| r.goal.as_ref())
         .and_then(|g| g.review_instructions.as_ref())));
+    // The goal-review judgment + feedback hooks are **fold-routed** (M2 owns these readers): the
+    // judgment rides the goal reviewer's kickoff, the feedback the corrective-bead brief.
+    let goal_review_judgment = hook(nearest!(review
+        .as_ref()
+        .and_then(|r| r.goal.as_ref())
+        .and_then(|g| g.how_to_determine_if_review_passed.as_ref())));
+    let goal_review_feedback = hook(nearest!(review
+        .as_ref()
+        .and_then(|r| r.goal.as_ref())
+        .and_then(|g| g.how_to_address_review_feedback.as_ref())));
     let delivery = hook(nearest!(delivery
         .as_ref()
         .and_then(|d| d.goal.as_ref())
@@ -477,6 +484,8 @@ fn merge(tiers: &[Tier]) -> Result<ResolvedConfig, ConfigError> {
         assignment_brief,
         dev_review,
         goal_review,
+        goal_review_judgment,
+        goal_review_feedback,
         delivery,
         involve_in_plan,
         involve_in_goal_review,
@@ -528,14 +537,6 @@ fn merge(tiers: &[Tier]) -> Result<ResolvedConfig, ConfigError> {
             .as_ref()
             .and_then(|r| r.dev.as_ref())
             .and_then(|d| d.how_to_determine_if_review_passed.as_ref()))),
-        goal_review_judgment: hook(nearest!(review
-            .as_ref()
-            .and_then(|r| r.goal.as_ref())
-            .and_then(|g| g.how_to_determine_if_review_passed.as_ref()))),
-        goal_review_feedback: hook(nearest!(review
-            .as_ref()
-            .and_then(|r| r.goal.as_ref())
-            .and_then(|g| g.how_to_address_review_feedback.as_ref()))),
         tickets: hook(nearest!(tickets.as_ref().and_then(|t| t.strategy.as_ref()))),
     };
 
@@ -805,6 +806,11 @@ mod tests {
         );
         assert_eq!(o.involve_in_plan, InvolveGate::Never);
         assert_eq!(o.involve_in_delivery, InvolveGate::Never);
+        // The goal-review judgment/feedback hooks are fold-routed (M2 owns these readers).
+        assert_eq!(
+            o.goal_review_feedback.as_ref().map(|h| h.text()),
+            Some("corrective beads")
+        );
 
         // The launch slice — yolo derived from the posture; knobs verbatim.
         assert!(r.launch.yolo);
@@ -834,10 +840,6 @@ mod tests {
         assert_eq!(
             r.hooks.dev_review_judgment.as_ref().map(|h| h.text()),
             Some("no should-fix left")
-        );
-        assert_eq!(
-            r.hooks.goal_review_feedback.as_ref().map(|h| h.text()),
-            Some("corrective beads")
         );
         assert_eq!(
             r.hooks.tickets.as_ref().map(|h| h.text()),
