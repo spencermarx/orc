@@ -307,8 +307,10 @@ pub enum EngineEvent {
         text: String,
         now_ms: u64,
     },
-    /// An explicit human approval of a withheld binary-gate action (dispatch / merge) under an
-    /// Interactive posture — releases the gate so the fold proceeds with the gated effect.
+    /// An explicit human approval releasing the one withheld gate on an entity (dispatch / merge /
+    /// goal-review / delivery — at most one per entity) under an Interactive posture: the fold
+    /// releases the durable gate, resolves its paired condition, and performs the gated effect
+    /// (launch / ff-merge / advance-to-Deliver / execute-delivery).
     Approve { on: EntityRef, now_ms: u64 },
 }
 

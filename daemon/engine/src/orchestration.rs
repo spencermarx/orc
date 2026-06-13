@@ -15,13 +15,13 @@ use std::collections::BTreeMap;
 
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutoResolveTrigger, BeadId, CommandKind, ConditionKind,
-    DomainStatusKind, EntityCommand, EntityRef, EventKind, FoundKind, GoalId, InvolveChoice,
-    InvolveOverrides, LifecyclePhase, ProjectId, RunId, WorkerSignal,
+    DomainStatusKind, EntityCommand, EntityRef, EventKind, FoundKind, GateKind, GoalId,
+    InvolveChoice, InvolveOverrides, LifecyclePhase, ProjectId, RunId, WorkerSignal,
 };
 
 use crate::config::{Hook, InvolveGate, OrchestrationConfig};
 use crate::fold::{EngineCommand, GitOp, MergeAttempt, ReviewVerdict};
-use crate::phase_action::PhaseAction;
+use crate::phase_action::{InvolveMoment, PhaseAction};
 
 /// One project's orchestration state: its resolved config (posture/gates/NL-hooks) + the set of open
 /// conditions (a read model of the deployed condition table, folded from activity).
@@ -32,6 +32,12 @@ struct ProjectOrch {
     /// already-open condition (the same dedupe the store enforces; never a bespoke counter). A small
     /// per-project list (neither key implements `Ord`, so not a set).
     open: Vec<(ConditionKind, EntityRef)>,
+    /// Withheld gates as `(kind, entity)` keys — the **durable** projection of the `withheld_gate`
+    /// table (folded from `GateWithheld`/`GateReleased`), the gates-as-data replacement for the two
+    /// deployed in-memory booleans. **At most one withheld gate per entity** (the store PK enforces
+    /// it; the fold mirrors that invariant). `add-restart-and-resume-continuity` rebuilds this from
+    /// the durable record.
+    withheld: Vec<(GateKind, EntityRef)>,
 }
 
 /// One goal's orchestration state.
@@ -47,11 +53,15 @@ struct GoalOrch {
     /// The captain run inhabiting the goal (learned from its signals) — the recipient of the routed
     /// delivery pipeline, when known.
     run: Option<RunId>,
-    /// The goal-review round counter (the deployed model has no goal-review column, so the engine owns
-    /// it — distinct from the authoritative *bead* review column).
+    /// The read-model goal-review round counter — a **projection** of the authoritative
+    /// `goal_review.round` column over the same ordered stream (incremented on a non-Review → Review
+    /// `GoalPhaseSet` transition, exactly the store's rule), the goal-tier mirror of `BeadOrch`'s
+    /// `review_round`. The fold uses it to drop a stale goal verdict and re-base `max_goal_rounds`.
     goal_review_round: u32,
-    /// True while delivery is awaiting a human go-ahead (Interactive/manual), before GOAL_COMPLETE.
-    delivery_pending: bool,
+    /// True once the goal reviewer's verdict has passed at the current round while a `GoalReview`
+    /// gate is still withheld — the verdict half of the composed goal-review gate (Deliver advances
+    /// only when BOTH this and the human approval clear). Reset on each new review round.
+    goal_review_verdict_passed: bool,
     /// True once GOAL_COMPLETE has fired (so completion is emitted exactly once).
     delivered: bool,
 }
@@ -78,11 +88,9 @@ struct BeadOrch {
     /// to **drop** a stale verdict (one whose spawn-bound round ≠ the current round).
     review_round: u32,
     /// True while a conflict-resolver agent is settling this bead's merge (disambiguates a resolver's
-    /// signal from the engineer's, by sub-state rather than role).
+    /// signal from the engineer's, by sub-state rather than role). (The merge gate that withholds an
+    /// approved bead's ff-merge is now durable data — a `GateKind::Merge` withheld gate — not a bool.)
     resolving_conflict: bool,
-    /// True when review approved the bead but an Interactive merge gate is withholding the ff-merge,
-    /// awaiting an explicit `Approve`.
-    awaiting_merge_approval: bool,
 }
 
 /// The folded orchestration state — projects/goals/beads + per-project open-condition projections.
@@ -107,6 +115,7 @@ impl OrchestrationState {
                     ProjectOrch {
                         config,
                         open: Vec::new(),
+                        withheld: Vec::new(),
                     },
                 );
             }
@@ -126,6 +135,19 @@ impl OrchestrationState {
         self.projects
             .get(project)
             .is_some_and(|p| p.open.iter().any(|(k, e)| *k == kind && e == on))
+    }
+
+    /// The gate kind withheld on `on` (at most one per entity), or `None` — the gates-as-data analog
+    /// of [`Self::is_open`].
+    fn withheld_gate(&self, project: &ProjectId, on: &EntityRef) -> Option<GateKind> {
+        self.projects
+            .get(project)
+            .and_then(|p| p.withheld.iter().find(|(_, e)| e == on).map(|(k, _)| *k))
+    }
+
+    /// Whether a gate is withheld on an entity (for assertions/inspection).
+    pub fn gate_withheld(&self, project: &ProjectId, on: &EntityRef) -> Option<GateKind> {
+        self.withheld_gate(project, on)
     }
 
     // ── Inspection helpers (for tests/assertions) ────────────────────────────────────────────────
@@ -225,6 +247,59 @@ fn resolve_condition(
     }))
 }
 
+fn withhold_gate_cmd(project: &ProjectId, kind: GateKind, on: EntityRef) -> EngineCommand {
+    EngineCommand::Domain(CommandKind::Entity(EntityCommand::WithholdGate {
+        project: project.clone(),
+        kind,
+        on,
+    }))
+}
+
+fn release_gate_cmd(project: &ProjectId, kind: GateKind, on: EntityRef) -> EngineCommand {
+    EngineCommand::Domain(CommandKind::Entity(EntityCommand::ReleaseGate {
+        project: project.clone(),
+        kind,
+        on,
+    }))
+}
+
+/// Withhold a gate on an entity (idempotent — a no-op if already withheld), surfacing its paired
+/// user-facing condition where it has one (GoalReview → GOAL_REVIEW, Delivery → DELIVERY). The
+/// durable record is written through the seam; the fold's `withheld`/`open` projections update on
+/// fold-back. Mirrors the conditions-as-data discipline.
+fn withhold(
+    orch: &OrchestrationState,
+    project: &ProjectId,
+    kind: GateKind,
+    on: &EntityRef,
+) -> Vec<EngineCommand> {
+    if orch.withheld_gate(project, on).is_some() {
+        return vec![];
+    }
+    let mut cmds = vec![withhold_gate_cmd(project, kind, on.clone())];
+    if let Some(cond) = kind.paired_condition() {
+        if !orch.is_open(project, cond, on) {
+            cmds.push(emit_condition(project, cond, on.clone(), None));
+        }
+    }
+    cmds
+}
+
+/// Release a withheld gate of a known kind on an entity AND resolve its paired condition via the
+/// descriptor's auto-resolve trigger (the leak fix — a released gate never strands an open
+/// condition). The caller decides the gated effect.
+fn release_gate_cmds(project: &ProjectId, kind: GateKind, on: &EntityRef) -> Vec<EngineCommand> {
+    let mut cmds = vec![release_gate_cmd(project, kind, on.clone())];
+    if let Some(cond) = kind.paired_condition() {
+        cmds.push(resolve_condition(
+            project,
+            cond.descriptor().auto_resolve_on,
+            on.clone(),
+        ));
+    }
+    cmds
+}
+
 fn set_bead_status(project: &ProjectId, bead: &BeadId, status: DomainStatusKind) -> EngineCommand {
     EngineCommand::Domain(CommandKind::Entity(EntityCommand::SetBeadStatus {
         project: project.clone(),
@@ -302,6 +377,7 @@ pub fn activity(
             orch.projects.entry(p).or_insert_with(|| ProjectOrch {
                 config: OrchestrationConfig::default(),
                 open: Vec::new(),
+                withheld: Vec::new(),
             });
             vec![]
         }
@@ -314,6 +390,7 @@ pub fn activity(
             let entry = orch.projects.entry(p).or_insert_with(|| ProjectOrch {
                 config: OrchestrationConfig::default(),
                 open: Vec::new(),
+                withheld: Vec::new(),
             });
             entry.config.posture = posture;
             vec![]
@@ -335,7 +412,7 @@ pub fn activity(
                     involve,
                     run: None,
                     goal_review_round: 0,
-                    delivery_pending: false,
+                    goal_review_verdict_passed: false,
                     delivered: false,
                 },
             );
@@ -369,13 +446,19 @@ pub fn activity(
                     dispatched: false,
                     review_round: 0,
                     resolving_conflict: false,
-                    awaiting_merge_approval: false,
                 },
             );
             vec![]
         }
         EventKind::GoalPhaseSet { goal, phase } => {
             if let Some(g) = orch.goals.get_mut(&goal) {
+                // Entering Review from a non-Review phase is a new goal-review round — the same rule
+                // the store applies to the authoritative `goal_review` column (a projection that
+                // agrees by construction). A fresh round resets the composed-gate verdict half.
+                if matches!(phase, LifecyclePhase::Review) && g.phase != LifecyclePhase::Review {
+                    g.goal_review_round += 1;
+                    g.goal_review_verdict_passed = false;
+                }
                 g.phase = phase;
             }
             on_enter_phase(orch, goal, phase)
@@ -459,6 +542,21 @@ pub fn activity(
             }
             vec![]
         }
+        EventKind::GateWithheld { kind, on } => {
+            // Mirror the durable `withheld_gate` table into the read-model projection (at most one
+            // per entity — the store PK enforces it; here we replace any prior key on the entity).
+            if let Some(p) = orch.projects.get_mut(&project) {
+                p.withheld.retain(|(_, e)| *e != on);
+                p.withheld.push((kind, on));
+            }
+            vec![]
+        }
+        EventKind::GateReleased { on, .. } => {
+            if let Some(p) = orch.projects.get_mut(&project) {
+                p.withheld.retain(|(_, e)| *e != on);
+            }
+            vec![]
+        }
         // Agent-liveness/spawn/output events carry no orchestration read-model mutation (health is the
         // fleet fold's; the run→entity binding + the mechanical QUESTION mapping are the shell's).
         EventKind::DaemonReady { .. }
@@ -490,12 +588,19 @@ fn on_enter_phase(
     let on = EntityRef::Goal(goal.clone());
     let mut cmds = vec![];
     if let Some(role) = action.launch_on_entry {
+        // The Review-entry goal reviewer receives the routed goal-review instructions + judgment hook
+        // as its kickoff (never `None` — a real reviewer would park at its prompt); other on-entry
+        // ephemerals (the Investigate Scout) carry no kickoff.
+        let kickoff = match role {
+            AgentRole::Reviewer => Some(goal_review_brief(&config)),
+            _ => None,
+        };
         cmds.push(launch(
             config.harness,
             role,
             on.clone(),
             format!("{} for goal {}", role.label(), goal.as_str()),
-            None,
+            kickoff,
         ));
     }
     if action.dispatches_on_entry {
@@ -506,27 +611,30 @@ fn on_enter_phase(
     match action.condition {
         // Delivery is a rich handler (configured pipeline vs manual presentation + GOAL_COMPLETE).
         Some(ConditionKind::Delivery) => cmds.extend(deliver(orch, &goal)),
-        // A per-goal involve-me gate (Plan): pause + raise the condition unless explicitly opted
-        // out — a per-goal override beats the project config default.
-        Some(kind) if action.involve.is_some() => {
-            let pauses = match action.involve {
-                Some(crate::phase_action::InvolveMoment::Plan) => {
-                    involve_gate(involve.plan.as_ref(), &config.involve_in_plan).pauses()
+        // A per-goal involve-me gate (Plan → PLAN_REVIEW; Review → the blocking GoalReview gate).
+        // Resolved via the one exhaustive `involve_for_moment` accessor; a per-goal override beats the
+        // project default. (The deployed unconditional standing-condition emit is deleted — there is
+        // no second emit mechanism.)
+        Some(kind) => {
+            if let Some(moment) = action.involve {
+                if involve_for_moment(moment, &involve, &config).pauses() {
+                    match moment {
+                        // GOAL_REVIEW is a DURABLE blocking gate (condition + withheld gate),
+                        // composed with the reviewer verdict — Deliver waits for the human approval.
+                        InvolveMoment::GoalReview => {
+                            cmds.extend(withhold(orch, &project, GateKind::GoalReview, &on));
+                        }
+                        // Plan's gate surfaces a PLAN_REVIEW condition only (its withhold is 3b's).
+                        InvolveMoment::Plan | InvolveMoment::Delivery => {
+                            if !orch.is_open(&project, kind, &on) {
+                                cmds.push(emit_condition(&project, kind, on, None));
+                            }
+                        }
+                    }
                 }
-                Some(crate::phase_action::InvolveMoment::Delivery) => {
-                    involve_gate(involve.delivery.as_ref(), &config.involve_in_delivery).pauses()
-                }
-                None => true,
-            };
-            if pauses && !orch.is_open(&project, kind, &on) {
-                cmds.push(emit_condition(&project, kind, on, None));
             }
         }
-        // A standing condition raised on entry (Review → GOAL_REVIEW).
-        Some(kind) if !orch.is_open(&project, kind, &on) => {
-            cmds.push(emit_condition(&project, kind, on, None));
-        }
-        Some(_) | None => {}
+        None => {}
     }
     cmds
 }
@@ -797,7 +905,7 @@ pub fn reviewed(
 ) -> Vec<EngineCommand> {
     match on {
         EntityRef::Bead(bead) => dev_reviewed(orch, run, bead, verdict, round),
-        EntityRef::Goal(goal) => goal_reviewed(orch, goal, verdict),
+        EntityRef::Goal(goal) => goal_reviewed(orch, goal, verdict, round),
         EntityRef::Workspace(_) | EntityRef::Project(_) => vec![],
     }
 }
@@ -832,14 +940,19 @@ fn dev_reviewed(
     }));
     match verdict {
         ReviewVerdict::Approved => {
-            // The merge gate consults the posture: YOLO/auto ff-merges; Interactive/ask withholds until
-            // an explicit Approve releases it.
+            // The merge gate consults the posture: YOLO/auto ff-merges; Interactive/ask withholds the
+            // ff-merge as a DURABLE `GateKind::Merge` gate until an explicit Approve releases it (the
+            // record survives a restart — the deployed in-memory bool was lost on restart, stranding
+            // the bead in Reviewing with a no-op Approve).
             if config.gate_pauses(config.gates.merge) {
-                if let Some(b) = orch.beads.get_mut(&bead) {
-                    b.awaiting_merge_approval = true;
-                }
-                // Withheld; surfaced via the bead's approved-pending-merge read-model state.
-                vec![reap_reviewer]
+                let mut cmds = vec![reap_reviewer];
+                cmds.extend(withhold(
+                    orch,
+                    &project,
+                    GateKind::Merge,
+                    &EntityRef::Bead(bead.clone()),
+                ));
+                cmds
             } else {
                 vec![
                     reap_reviewer,
@@ -872,47 +985,55 @@ fn dev_reviewed(
     }
 }
 
-/// A goal-review verdict. Pass → advance to Deliver; fail → corrective beads + back to Dispatch, until
-/// the engine-tracked goal round hits the cap → escalate.
+/// A goal-review verdict, **round-bound** at the goal-tier (the goal reviewer's spawn binds to the
+/// authoritative `goal_review.round`). A verdict for a superseded round is dropped (stale), mirroring
+/// `dev_reviewed`. Pass → **composed** with the human gate: if a `GoalReview` gate is still withheld
+/// (the human is involved), record the verdict pass and wait for the human `Approve`; otherwise
+/// (`never`) advance straight to Deliver. Fail → corrective beads + back to Dispatch, until the
+/// authoritative round hits the cap → escalate.
 fn goal_reviewed(
     orch: &mut OrchestrationState,
     goal: GoalId,
     verdict: ReviewVerdict,
+    round: u32,
 ) -> Vec<EngineCommand> {
     let Some(g) = orch.goals.get(&goal) else {
         return vec![];
     };
+    // Stale: the round advanced past the one this reviewer was spawned to judge — drop (the producer
+    // already drops on the authoritative column; this is the read-model guard, like `dev_reviewed`).
+    if round != g.goal_review_round {
+        return vec![];
+    }
     let project = g.project.clone();
+    let on = EntityRef::Goal(goal.clone());
     let config = config_for(orch, &project);
     match verdict {
         ReviewVerdict::Approved => {
-            // Goal review passed — advance to delivery (delivery never precedes a goal-review pass).
-            vec![set_goal_phase(&project, &goal, LifecyclePhase::Deliver)]
+            if orch.withheld_gate(&project, &on).is_some() {
+                // The human is involved (the GoalReview gate is still withheld) — record the verdict
+                // half of the composed gate and wait for the human `Approve` (no double-advance).
+                if let Some(g) = orch.goals.get_mut(&goal) {
+                    g.goal_review_verdict_passed = true;
+                }
+                vec![]
+            } else {
+                // `never` (or the human already released) — advance on the reviewer's approved verdict
+                // (delivery never precedes a goal-review pass).
+                vec![set_goal_phase(&project, &goal, LifecyclePhase::Deliver)]
+            }
         }
         ReviewVerdict::ChangesRequested { feedback } => {
-            let round = orch
-                .goals
-                .get(&goal)
-                .map(|g| g.goal_review_round)
-                .unwrap_or(0)
-                + 1;
-            if let Some(g) = orch.goals.get_mut(&goal) {
-                g.goal_review_round = round;
-            }
             if round >= config.max_goal_rounds {
-                safety_net(
-                    &project,
-                    &EntityRef::Goal(goal.clone()),
-                    SafetyTrigger::MaxRounds,
-                )
+                safety_net(&project, &on, SafetyTrigger::MaxRounds)
             } else {
-                // Corrective beads embed the feedback; re-dispatch, then re-review.
+                // Corrective beads embed the routed feedback hook; re-dispatch, then re-review.
                 vec![
                     create_bead(
                         &project,
                         &goal,
                         corrective_title(&feedback),
-                        feedback.clone(),
+                        corrective_brief(&feedback, &config),
                     ),
                     set_goal_phase(&project, &goal, LifecyclePhase::Dispatch),
                 ]
@@ -936,26 +1057,36 @@ pub fn ready(
 ) -> Vec<EngineCommand> {
     let config = config_for(orch, &project);
     let cap = config.max_workers as usize;
-    // The project's active engineers: beads of THIS project that are dispatched/assigned and not
-    // yet done — the per-project count the per-project cap is measured against.
+    // The dispatch gate (default Ask): under an Interactive posture a ready bead is **withheld** as a
+    // `GateKind::Dispatch` gate before launching (the deployed Approve-dispatch requirement, wired).
+    let dispatch_pauses = config.gate_pauses(config.gates.dispatch);
+    // The project's active engineers: beads of THIS project that are dispatched/assigned OR holding a
+    // withheld dispatch gate, and not yet done — the per-project count the cap is measured against
+    // (a withheld gate holds its slot, so re-evaluation neither double-withholds nor over-launches).
     let active = orch
         .beads
-        .values()
-        .filter(|b| {
+        .iter()
+        .filter(|(id, b)| {
             b.project == project
-                && (b.dispatched || b.assignee.is_some())
                 && b.status != DomainStatusKind::Done
+                && (b.dispatched
+                    || b.assignee.is_some()
+                    || orch
+                        .withheld_gate(&project, &EntityRef::Bead((*id).clone()))
+                        .is_some())
         })
         .count();
     let mut slots = cap.saturating_sub(active);
     let mut cmds = vec![];
     let mut over_cap = false;
     for bead in beads {
-        // Skip anything already dispatched/assigned (idempotent re-evaluation).
+        let on = EntityRef::Bead(bead.clone());
+        // Skip anything already dispatched/assigned or already gate-withheld (idempotent re-eval).
         let already = orch
             .beads
             .get(&bead)
-            .is_some_and(|b| b.dispatched || b.assignee.is_some());
+            .is_some_and(|b| b.dispatched || b.assignee.is_some())
+            || orch.withheld_gate(&project, &on).is_some();
         if already {
             continue;
         }
@@ -963,27 +1094,14 @@ pub fn ready(
             over_cap = true;
             break;
         }
-        if let Some(b) = orch.beads.get_mut(&bead) {
-            b.dispatched = true;
-            let goal = b.goal.clone();
-            let inhabits = EntityRef::Bead(bead.clone());
-            // Provision the bead's worktree + branch off the goal branch BEFORE the launch — the
-            // shell records the resolved identity on the bead row and the launch reads the record
-            // as the engineer's cwd (in-order execution of this command list).
-            cmds.push(EngineCommand::Git(GitOp::CreateBeadWorktree {
-                project: project.clone(),
-                goal,
-                bead: bead.clone(),
-            }));
-            cmds.push(launch(
-                config.harness,
-                AgentRole::Engineer,
-                inhabits,
-                format!("engineer for bead {}", bead.as_str()),
-                None, // the engineer's brief rides its BeadAssigned (the one dispatch channel)
-            ));
-            slots -= 1;
+        if dispatch_pauses {
+            // Withhold the dispatch (no user-facing condition; reflected in the bead's read-model
+            // state) — an explicit `Approve{on=bead}` later releases it and launches the engineer.
+            cmds.extend(withhold(orch, &project, GateKind::Dispatch, &on));
+        } else {
+            cmds.extend(dispatch_bead(orch, &project, &bead, &config));
         }
+        slots -= 1;
     }
     if over_cap {
         // Capacity is informational (FYI) — the remaining ready beads stay queued for the next wave.
@@ -995,6 +1113,38 @@ pub fn ready(
         ));
     }
     cmds
+}
+
+/// Provision + launch one engineer onto a bead: mark it dispatched (the in-flight guard), provision
+/// its worktree/branch off the goal branch BEFORE the launch (the shell records the identity; the
+/// launch reads it as cwd), then launch. Shared by the wave (`ready`) and the dispatch-gate release.
+fn dispatch_bead(
+    orch: &mut OrchestrationState,
+    project: &ProjectId,
+    bead: &BeadId,
+    config: &OrchestrationConfig,
+) -> Vec<EngineCommand> {
+    let goal = match orch.beads.get_mut(bead) {
+        Some(b) => {
+            b.dispatched = true;
+            b.goal.clone()
+        }
+        None => return vec![],
+    };
+    vec![
+        EngineCommand::Git(GitOp::CreateBeadWorktree {
+            project: project.clone(),
+            goal,
+            bead: bead.clone(),
+        }),
+        launch(
+            config.harness,
+            AgentRole::Engineer,
+            EntityRef::Bead(bead.clone()),
+            format!("engineer for bead {}", bead.as_str()),
+            None, // the engineer's brief rides its BeadAssigned (the one dispatch channel)
+        ),
+    ]
 }
 
 // ── Git outcomes (conflict-resolver + rebase) ─────────────────────────────────────────────────────────
@@ -1129,34 +1279,50 @@ pub fn resume(
     cmds
 }
 
-/// An explicit human approval of a withheld gate: a bead's merge gate → ff-merge; a goal's delivery
-/// go-ahead → execute the delivery pipeline + GOAL_COMPLETE.
+/// The **generic gate release**: an explicit human `Approve{on}` releases the one withheld gate on
+/// the entity (at most one) AND resolves its paired condition via the descriptor's auto-resolve
+/// trigger (the leak fix), then performs the kind's gated effect — Dispatch → launch the engineer;
+/// Merge → ff-merge; Delivery → execute the pipeline; GoalReview → advance to Deliver iff the
+/// reviewer verdict has already passed (the composed gate). No withheld gate → a no-op.
 pub fn approve(orch: &mut OrchestrationState, on: EntityRef, _now_ms: u64) -> Vec<EngineCommand> {
-    match on {
-        EntityRef::Bead(bead) => {
-            if let Some(b) = orch.beads.get_mut(&bead) {
-                if b.awaiting_merge_approval {
-                    b.awaiting_merge_approval = false;
-                    let project = b.project.clone();
-                    let goal = b.goal.clone();
-                    return vec![EngineCommand::Git(GitOp::FfMerge {
-                        project,
-                        goal,
-                        bead,
-                    })];
+    let project = project_of(orch, &on);
+    let Some(kind) = orch.withheld_gate(&project, &on) else {
+        return vec![];
+    };
+    // Release the gate + resolve its paired condition (computed before any further mutation).
+    let mut cmds = release_gate_cmds(&project, kind, &on);
+    match (kind, &on) {
+        (GateKind::Dispatch, EntityRef::Bead(bead)) => {
+            let config = config_for(orch, &project);
+            cmds.extend(dispatch_bead(orch, &project, bead, &config));
+        }
+        (GateKind::Merge, EntityRef::Bead(bead)) => {
+            if let Some(goal) = orch.beads.get(bead).map(|b| b.goal.clone()) {
+                cmds.push(EngineCommand::Git(GitOp::FfMerge {
+                    project: project.clone(),
+                    goal,
+                    bead: bead.clone(),
+                }));
+            }
+        }
+        (GateKind::Delivery, EntityRef::Goal(goal)) => {
+            cmds.extend(execute_delivery(orch, goal));
+        }
+        (GateKind::GoalReview, EntityRef::Goal(goal)) => {
+            // The human approved; advance only if the reviewer verdict has already passed (compose —
+            // if the human approves first, the later passing verdict advances via `goal_reviewed`,
+            // which now sees no withheld gate). No double-advance.
+            if let Some(g) = orch.goals.get_mut(goal) {
+                if g.goal_review_verdict_passed {
+                    g.goal_review_verdict_passed = false;
+                    cmds.push(set_goal_phase(&project, goal, LifecyclePhase::Deliver));
                 }
             }
-            vec![]
         }
-        EntityRef::Goal(goal) => {
-            if orch.goals.get(&goal).is_some_and(|g| g.delivery_pending) {
-                execute_delivery(orch, &goal)
-            } else {
-                vec![]
-            }
-        }
-        EntityRef::Workspace(_) | EntityRef::Project(_) => vec![],
+        // A gate kind on an unexpected entity class (unrepresentable on the live path) — release only.
+        _ => {}
     }
+    cmds
 }
 
 // ── Goal completion + delivery ────────────────────────────────────────────────────────────────────────
@@ -1205,29 +1371,23 @@ fn deliver(orch: &mut OrchestrationState, goal: &GoalId) -> Vec<EngineCommand> {
     let Some(g) = orch.goals.get(goal) else {
         return vec![];
     };
-    if g.delivered || g.delivery_pending {
+    let project = g.project.clone();
+    let on = EntityRef::Goal(goal.clone());
+    if g.delivered || orch.withheld_gate(&project, &on).is_some() {
         return vec![];
     }
-    let project = g.project.clone();
     let delivery_override = g.involve.delivery.clone();
     let config = config_for(orch, &project);
-    let on = EntityRef::Goal(goal.clone());
     let auto = config.delivery.is_some()
         && !involve_gate(delivery_override.as_ref(), &config.involve_in_delivery).pauses();
     if auto {
         // Configured + opted out → execute now (route the pipeline to the captain) + complete.
         execute_delivery(orch, goal)
     } else {
-        // Present for the user's go-ahead: configured/Interactive or manual presentation both surface a
-        // DELIVERY condition (main untouched), then await `Approve`.
-        if let Some(g) = orch.goals.get_mut(goal) {
-            g.delivery_pending = true;
-        }
-        if orch.is_open(&project, ConditionKind::Delivery, &on) {
-            vec![]
-        } else {
-            vec![emit_condition(&project, ConditionKind::Delivery, on, None)]
-        }
+        // Present for the user's go-ahead: withhold a DURABLE `GateKind::Delivery` gate (which surfaces
+        // the paired DELIVERY condition; main untouched), then await `Approve` — the generic release
+        // resolves the condition (the deployed open-DELIVERY leak fix).
+        withhold(orch, &project, GateKind::Delivery, &on)
     }
 }
 
@@ -1261,7 +1421,6 @@ fn execute_delivery(orch: &mut OrchestrationState, goal: &GoalId) -> Vec<EngineC
     }
     if let Some(g) = orch.goals.get_mut(goal) {
         g.delivered = true;
-        g.delivery_pending = false;
     }
     cmds
 }
@@ -1275,6 +1434,24 @@ fn config_for(orch: &OrchestrationState, project: &ProjectId) -> OrchestrationCo
 /// Resolve an involve gate at a lifecycle moment: a present per-goal override beats the project
 /// config default (the typed `InvolveChoice` maps onto the engine's `InvolveGate` — pure data, the
 /// fold parses nothing).
+/// The **one exhaustive involve-gate accessor** (no per-moment match arms scattered through the
+/// fold): resolve the gate at a lifecycle moment, a per-goal override beating the project default.
+fn involve_for_moment(
+    moment: InvolveMoment,
+    involve: &InvolveOverrides,
+    config: &OrchestrationConfig,
+) -> InvolveGate {
+    match moment {
+        InvolveMoment::Plan => involve_gate(involve.plan.as_ref(), &config.involve_in_plan),
+        InvolveMoment::GoalReview => {
+            involve_gate(involve.goal_review.as_ref(), &config.involve_in_goal_review)
+        }
+        InvolveMoment::Delivery => {
+            involve_gate(involve.delivery.as_ref(), &config.involve_in_delivery)
+        }
+    }
+}
+
 fn involve_gate(choice: Option<&InvolveChoice>, default: &InvolveGate) -> InvolveGate {
     match choice {
         None => default.clone(),
@@ -1357,6 +1534,22 @@ fn review_brief(config: &OrchestrationConfig) -> String {
     }
 }
 
+/// The goal reviewer's **kickoff** brief — the routed `goal_review` instructions (the goal-tier
+/// analog of `review_brief`) plus the `goal_review_judgment` hook (how the orchestrator judges the
+/// reviewer's output). Routed verbatim; never `None` (a real reviewer with no kickoff would park).
+fn goal_review_brief(config: &OrchestrationConfig) -> String {
+    let mut out = match &config.goal_review {
+        Some(instructions) => format!("## Goal Review instructions\n{}", instructions.text()),
+        None => "Review the whole goal branch for cohesion, completeness, correctness, and scope."
+            .to_owned(),
+    };
+    if let Some(judgment) = &config.goal_review_judgment {
+        out.push_str("\n\n## How to determine if the review passed\n");
+        out.push_str(judgment.text());
+    }
+    out
+}
+
 fn feedback_brief(feedback: &str) -> String {
     format!("## Review feedback — address each item, then re-signal for review\n{feedback}")
 }
@@ -1367,4 +1560,15 @@ fn delivery_brief(pipeline: &str) -> String {
 
 fn corrective_title(feedback: &str) -> String {
     format!("Goal-review corrective work: {feedback}")
+}
+
+/// The corrective-bead brief on a ChangesRequested goal verdict — the reviewer's feedback plus the
+/// routed `goal_review_feedback` hook (how engineers should address goal-review feedback). Verbatim.
+fn corrective_brief(feedback: &str, config: &OrchestrationConfig) -> String {
+    let mut out = format!("## Goal-review feedback — address each item\n{feedback}");
+    if let Some(hook) = &config.goal_review_feedback {
+        out.push_str("\n\n## How to address review feedback\n");
+        out.push_str(hook.text());
+    }
+    out
 }

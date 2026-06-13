@@ -142,6 +142,13 @@ pub struct OrchestrationConfig {
     /// How to review the whole goal (`[review.goal] review_instructions`) — **`None` = skip** goal
     /// review (the typed value, never an empty string).
     pub goal_review: Option<Hook>,
+    /// How the orchestrator judges a goal reviewer's output
+    /// (`[review.goal] how_to_determine_if_review_passed`) — routed into the goal reviewer's kickoff
+    /// brief alongside `goal_review`. `None` = the built-in judgment. (M2 owns this fold reader.)
+    pub goal_review_judgment: Option<Hook>,
+    /// How engineers address goal-review feedback (`[review.goal] how_to_address_review_feedback`) —
+    /// routed into the corrective-bead brief on a ChangesRequested goal verdict. `None` = none.
+    pub goal_review_feedback: Option<Hook>,
     /// The delivery pipeline (`[delivery.goal] on_completion_instructions`) — **`None` = manual**
     /// branch presentation.
     pub delivery: Option<Hook>,
@@ -170,6 +177,8 @@ impl Default for OrchestrationConfig {
             assignment_brief: None,
             dev_review: None,
             goal_review: None,
+            goal_review_judgment: None,
+            goal_review_feedback: None,
             delivery: None,
             involve_in_plan: InvolveGate::Always,
             involve_in_goal_review: InvolveGate::Always,

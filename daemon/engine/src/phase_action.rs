@@ -14,6 +14,9 @@ use orc_protocol::domain::{AgentRole, ConditionKind, LifecyclePhase};
 pub enum InvolveMoment {
     /// Before Decompose — `when_to_involve_user_in_plan` (raises `PLAN_REVIEW`).
     Plan,
+    /// On Review entry — `when_to_involve_user_in_goal_review` (a blocking `GoalReview` gate +
+    /// `GOAL_REVIEW`; Deliver waits for the human go-ahead, composed with the reviewer verdict).
+    GoalReview,
     /// Before executing delivery — `when_to_involve_user_in_delivery` (raises `DELIVERY`).
     Delivery,
 }
@@ -66,14 +69,17 @@ impl PhaseAction {
                 P::Setup => (None, false, true, None, None),
                 // Build: engineers work; driven by their WorkerSignals (no on-entry action).
                 P::Build => (None, false, false, None, None),
-                // Review: the goal-review gate (opt-in) before delivery — launch a goal reviewer and
-                // raise GOAL_REVIEW. (Only entered when goal review is configured + all beads are done.)
+                // Review: the goal-review gate (opt-in) before delivery — launch a goal reviewer and,
+                // when the per-goal involve gate pauses, withhold a blocking `GoalReview` gate +
+                // GOAL_REVIEW (resolved via the deployed `involve_gate`; Deliver waits for the human
+                // approval composed with the reviewer verdict). (Only entered when goal review is
+                // configured + all beads are done.)
                 P::Review => (
                     Some(AgentRole::Reviewer),
                     false,
                     false,
                     Some(C::GoalReview),
-                    None,
+                    Some(InvolveMoment::GoalReview),
                 ),
                 // Deliver: gated by `when_to_involve_user_in_delivery` → DELIVERY.
                 P::Deliver => (
