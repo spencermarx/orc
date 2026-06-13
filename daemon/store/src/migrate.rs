@@ -50,6 +50,11 @@ const STEPS: &[Step] = &[
         name: "goal-review gate (the durable goal-review round + the withheld-gate record)",
         up: step_5_goal_review_gate,
     },
+    Step {
+        version: 6,
+        name: "restart continuity (the run_binding.role for fleet-reconcile posture rebuild)",
+        up: step_6_run_binding_role,
+    },
 ];
 
 /// Apply every pending step in order, each in its own transaction. Returns the version reached.
@@ -369,26 +374,46 @@ fn step_5_goal_review_gate(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Step 6 — restart continuity: the **`run_binding.role`** (`AgentRole`, nullable for pre-v6
+/// bindings whose role lived only in pane metadata + logged events) and the **durable per-run
+/// domain-signal consumption cursor**. `add-restart-and-resume-continuity`'s fleet reconcile reads
+/// the role to restore a live run's in-flight posture (engineer → dispatched/assigned,
+/// conflict-resolver → resolving, reviewer → mid-review, captain → the goal's delivery recipient) —
+/// so a second worker is never launched onto work a live worker inhabits (the fold ignores
+/// `AgentSpawned`; the role was previously unrecoverable from the write model). The signal cursor
+/// records how many of a run's ordered transcript markers the supervisor has already folded, so a
+/// **transcript re-read across a restart re-folds nothing** (a worker `NeedsReview` would otherwise
+/// re-enter review + re-launch a reviewer; the one-verdict-per-run claim only covered verdicts).
+fn step_6_run_binding_role(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "ALTER TABLE run_binding ADD COLUMN role TEXT;
+         CREATE TABLE run_signal_cursor (
+             run      TEXT PRIMARY KEY,
+             consumed INTEGER NOT NULL DEFAULT 0  -- markers of this run's stream already folded
+         );",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn target_is_five() {
-        assert_eq!(target_version(), 5);
+    fn target_is_six() {
+        assert_eq!(target_version(), 6);
     }
 
     #[test]
     fn fresh_db_migrates_straight_to_target() {
         let mut conn = Connection::open_in_memory().unwrap();
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 5);
+        assert_eq!(reached, 6);
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(v, 5);
+        assert_eq!(v, 6);
     }
 
     #[test]
@@ -485,7 +510,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 5);
+        assert_eq!(reached, 6);
         // The system project is typed; the v2 rows carry the new columns with sound defaults.
         let kind: String = conn
             .query_row(
@@ -511,7 +536,7 @@ mod tests {
             .unwrap();
         assert_eq!(involve, None, "NULL = the project config default");
         // Idempotent: a re-run applies nothing and stays at v3.
-        assert_eq!(run(&mut conn).unwrap(), 5);
+        assert_eq!(run(&mut conn).unwrap(), 6);
     }
 
     #[test]
@@ -530,7 +555,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 5);
+        assert_eq!(run(&mut conn).unwrap(), 6);
         // The pre-v4 binding carries the new rails with sound defaults: no bound round (not a
         // review run), no verdict produced.
         let (bound, produced): (Option<i64>, i64) = conn
@@ -561,7 +586,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 5);
+        assert_eq!(run(&mut conn).unwrap(), 6);
         // The pre-v5 goal carries a backfilled round-0 review row (NULL would be a typed hole).
         let round: i64 = conn
             .query_row(
@@ -588,7 +613,51 @@ mod tests {
             "a second gate on the same entity must be rejected"
         );
         // Idempotent: a re-run applies nothing and stays at v5.
-        assert_eq!(run(&mut conn).unwrap(), 5);
+        assert_eq!(run(&mut conn).unwrap(), 6);
+    }
+
+    #[test]
+    fn v6_adds_the_run_binding_role_and_the_durable_signal_cursor() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // An on-disk v5 database with a live run binding (role lived only in pane metadata then).
+        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);")
+            .unwrap();
+        step_1_baseline(&conn).unwrap();
+        step_2_state_engine(&conn).unwrap();
+        step_3_live_execution_model(&conn).unwrap();
+        step_4_domain_signal_channel(&conn).unwrap();
+        step_5_goal_review_gate(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version) VALUES (1),(2),(3),(4),(5);
+             INSERT INTO run_binding (run, project_id, entity_kind, entity_id)
+                 VALUES ('r1', 'proj-system', 'Bead', 'b1');",
+        )
+        .unwrap();
+
+        assert_eq!(run(&mut conn).unwrap(), 6);
+        // The pre-v6 binding carries a NULL role (recorded from v6 on; the reconcile is conservative).
+        let role: Option<String> = conn
+            .query_row("SELECT role FROM run_binding WHERE run = 'r1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(role, None);
+        // The durable signal cursor table exists and defaults to 0.
+        conn.execute(
+            "INSERT INTO run_signal_cursor (run) VALUES ('r1')",
+            [],
+        )
+        .unwrap();
+        let consumed: i64 = conn
+            .query_row(
+                "SELECT consumed FROM run_signal_cursor WHERE run = 'r1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(consumed, 0);
+        // Idempotent: a re-run stays at v6.
+        assert_eq!(run(&mut conn).unwrap(), 6);
     }
 
     #[test]
@@ -608,7 +677,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 5);
+        assert_eq!(reached, 6);
         // The v2 write-model tables now exist.
         for t in [
             "workspace",

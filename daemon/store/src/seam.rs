@@ -239,25 +239,28 @@ fn do_release_gate(
 
 // ── Run → entity binding (persisted atomically at spawn) ────────────────────────────────────────────
 
-/// Persist the run→entity binding, recording the **round bound at spawn** for a review run (`None`
-/// for every other run). The bound round is what the `Reviewed` producer later joins — never the
-/// agent echoing a round, never recomputed.
+/// Persist the run→entity binding, recording the **role** (so the fleet reconcile can restore a live
+/// run's in-flight posture across a restart) and the **round bound at spawn** for a review run
+/// (`None` for every other run). The bound round is what the `Reviewed` producer later joins — never
+/// the agent echoing a round, never recomputed.
 fn bind_run_tx(
     tx: &Connection,
     run: &RunId,
     inhabits: &EntityRef,
     project: &str,
+    role: AgentRole,
     bound_round: Option<u32>,
 ) -> Result<()> {
     let (kind, id) = entity_parts(inhabits);
     tx.execute(
-        "INSERT INTO run_binding (run, project_id, entity_kind, entity_id, bound_round)
-         VALUES (?1, ?2, ?3, ?4, ?5)
+        "INSERT INTO run_binding (run, project_id, entity_kind, entity_id, role, bound_round)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
          ON CONFLICT(run) DO UPDATE SET project_id = excluded.project_id,
                                         entity_kind = excluded.entity_kind,
                                         entity_id = excluded.entity_id,
+                                        role = excluded.role,
                                         bound_round = excluded.bound_round",
-        params![run.as_str(), project, kind, id, bound_round],
+        params![run.as_str(), project, kind, id, enc(&role)?, bound_round],
     )?;
     Ok(())
 }
@@ -498,7 +501,7 @@ impl Db {
             }
             _ => None,
         };
-        bind_run_tx(&tx, run, inhabits, &project, bound_round)?;
+        bind_run_tx(&tx, run, inhabits, &project, role, bound_round)?;
         let deltas = vec![emit_plain(
             &tx,
             self.clock.as_ref(),
