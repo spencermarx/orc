@@ -17,5 +17,5 @@ pub use fold::{
     fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp, HealthPolicy, MergeAttempt,
     ReviewVerdict,
 };
-pub use orchestration::OrchestrationState;
+pub use orchestration::{HydratedBead, HydratedGoal, Hydration, OrchestrationState};
 pub use phase_action::{InvolveMoment, PhaseAction};
