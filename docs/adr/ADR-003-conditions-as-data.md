@@ -12,5 +12,18 @@ one is added or changed.
 Express each condition as a **data-driven descriptor** carrying `{needs_you, auto_resolve_on, KIND
 label, routing}`, consumed generically — adding a condition is a data change, not scattered branching.
 
+## Realization (gates-as-data — `add-goal-review-gate`)
+M2 extends the same discipline to **withheld gates**: the deployed per-gate booleans
+(`awaiting_merge_approval`, `delivery_pending`) become one **`withheld (GateKind, EntityRef)`**
+collection — `GateKind = Dispatch | Merge | GoalReview | Delivery` — each kind carrying its paired
+user-facing `ConditionKind` **as data** (`GateKind::paired_condition`). Persisted through the
+transactional seam as `WithholdGate`/`ReleaseGate` entity-commands + paired `GateWithheld`/
+`GateReleased` activity events (the same emit↔resolve discipline as conditions), a withheld gate is a
+**durable record** that survives a daemon restart, and the **generic** `Approve{on}` release resolves
+the gate's paired condition via that descriptor's auto-resolve trigger (closing the deployed
+open-`DELIVERY` leak). At most one withheld gate per entity is a schema invariant. See the ADDED
+[`approval-and-safety`](../../openspec/specs/approval-and-safety/spec.md) requirement "Gates are data,
+durable, with one release discipline".
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

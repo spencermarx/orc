@@ -34,6 +34,68 @@ the single source of truth — never describe a wire type that is not generated 
 
 ---
 
+## Restart and resume continuity (`SCHEMA_VERSION` 5 → 6)
+
+The `add-restart-and-resume-continuity` change makes a mid-goal daemon restart continue the goal
+(nothing stranded, nothing double-applied) and completes the per-`(project, topic)` WS resume. One
+contiguous `Step{version: 6}` (steps 1–5 untouched). **Depends on the goal-review gate (M2)** — the
+rebuild consumes M2's withheld-gate + goal-round records.
+
+### SCHEMA MIGRATIONS (applied automatically on daemon boot)
+
+#### `run_binding` — Additive (`role`)
+
+**What:** `role TEXT` (`AgentRole`, nullable for pre-v6 bindings whose role lived only in pane
+metadata + logged events; recorded at spawn from v6 on). **Why:** the boot **fleet reconcile** reads
+it to restore a live run's in-flight posture — engineer → dispatched/assigned (completing a
+`BeadAssigned` lost to the spawn/assign two-transaction crash window), conflict-resolver → resolving,
+reviewer → mid-review, captain → the goal's delivery recipient — so a **second worker is never
+launched onto work a live worker inhabits**. The fold ignores `AgentSpawned`, so the role was
+previously unrecoverable from the write model.
+
+#### `run_signal_cursor` — Additive (new table)
+
+**What:** `run_signal_cursor(run PRIMARY KEY, consumed INTEGER NOT NULL DEFAULT 0)` — the **durable
+per-run domain-signal consumption cursor** (how many of a run's ordered transcript markers the
+supervisor has already folded). **Why:** the supervisor's marker cursor was in-memory, so a
+transcript re-read **across a restart** would re-fold a worker `NeedsReview` (re-entering review +
+re-launching a reviewer); the one-verdict-per-run claim covered only verdicts. The durable cursor
+makes a re-read fold **nothing** twice. **Power-loss:** advanced after each fold; a lost advance at
+worst re-reads the last marker (absorbed by the claim / the idempotent transitions).
+
+### WIRE-PROTOCOL CHANGES (regenerated from the domain model via ts-rs)
+
+#### `Subscribe` / `Snapshot` / `Delta` / `Unsubscribe` — Breaking (project scope)
+
+**What:** Each carries a mandatory **`project: ProjectId`** scope. A subscription is now **one per
+`(project, topic)` pair**, each with its own `from` cursor; the `Snapshot`/`Delta` a client receives
+name their project, so two projects' independent sequence spaces are **demuxable**. The server-side
+per-connection resume bookkeeping is keyed per pair (the deployed single scalar cursor across pairs
+is replaced — direct cutover). **Why:** the deployed resume satisfied only the hardcoded system
+project; a two-project client could not demux interleaved deltas. **Client impact:** subscribe per
+project; read the project scope off each delta. **Resume:** honored against the durable
+per-`(project, topic)` cursor store — a reconnect (or a daemon restart) resumes **every** project's
+stream with no gap/dup. The persisted `Seq` is `i64` in the store while the wire `Seq` is `u32`; the
+boundary cast at the wire edge is acceptable for v1 (4B deltas per pair) — widening the wire `Seq` is
+a deliberate future wire change, not an accident.
+
+### OPERATIONAL CHANGES
+
+#### Boot slot — orchestration rebuild before supervision resumes
+
+**What:** Boot is now **migrate → integrity → rebuild-read → reconcile-merges → seed-config →
+hydrate-orchestration (hydrate + fleet reconcile + crash windows) → resume supervision/signals → one
+`EvaluateReady` per project**. The orchestration fold state is **hydrated from the durable system of
+record** (authoritative columns + open conditions + withheld gates + the bead/goal review rounds +
+`run_binding`), **never** by replaying the activity log through the live fold (replay re-emits
+launches/briefs/provisioning under fresh idempotency keys). **Why:** boot built
+`OrchestrationState::default()` and resumed supervision immediately — a boot transcript re-read
+claimed a verdict durably and dropped it into the empty fold. **Crash windows:** a
+dispatched-but-unprovisioned bead is re-provisioned; a reviewer verdict claimed but whose outcome is
+absent is surfaced as an **ESCALATION** (never silently dropped). **Action:** none — automatic.
+
+---
+
 ## Goal-review gate — the durable goal-review round + gates-as-data (`SCHEMA_VERSION` 4 → 5)
 
 The `add-goal-review-gate` change (M2) turns `GOAL_REVIEW` into a **blocking human involve-gate** and makes

@@ -33,5 +33,22 @@ observation and vice versa, and a capture-only harness yields **no** domain sign
 fabricated from a screen scrape; the agent stays on this liveness fail-safe-to-human path — a
 silent reviewer surfaces through the Stalled/Dead net, never an auto-approval).
 
+## Realization (restart continuity — the orchestration rebuild beside the liveness one)
+The deployed `daemon-resilience` rebuilt **liveness** (the agents) at boot; `add-restart-and-resume-
+continuity` extends the same boot slot to rebuild the **orchestration work** (goal phases, dispatch
+waves, review rounds, withheld gates, the conditions mirror). The rebuild is **hydration from the
+durable system of record** (authoritative columns + open conditions + M2's withheld-gate/goal-round
+records + `run_binding` incl. the new `role`), **never** a replay of the activity log through the live
+fold — so the engine stays a pure fold (hydration is data at the edge). The boot order is *migrate →
+integrity → rebuild-read → hydrate-orchestration (config seed → hydrate → fleet reconcile) → resume
+supervision/signals → one `EvaluateReady` per project*: **nothing consumes an agent signal before the
+fold can receive it** (the deployed boot dropped a re-read verdict into the empty default fold). The
+fleet reconcile makes a second launch onto live work **unrepresentable** (a live bound run restores its
+entity's posture); crash windows are surfaced, not dropped (a claimed-but-unapplied verdict →
+ESCALATION; dispatched-but-unprovisioned → re-provision). A durable per-run signal cursor makes a
+transcript re-read across a restart fold nothing. See the ADDED
+[`daemon-resilience`](../../openspec/specs/daemon-resilience/spec.md) requirement "Boot rebuilds the
+orchestration state and reconciles it with the live fleet".
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

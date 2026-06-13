@@ -9,7 +9,7 @@ competing source.
 |-----|-------|--------|-----------------|
 | [001](ADR-001-cqrs-lite-vs-event-sourcing.md) | CQRS-lite vs full event sourcing | **Accepted** | `state-store`/`command-seam`/`read-projections` (Phase 2; record-authoritative provision in the live execution path) |
 | [002](ADR-002-work-tracking-sqlite-vs-dolt.md) | Work-tracking in SQLite vs Dolt | **Accepted** | `work-tracking` (Phase 2; the done definition live since the live execution path) |
-| [003](ADR-003-conditions-as-data.md) | Conditions as data-driven descriptors | Proposed | `domain-model` |
+| [003](ADR-003-conditions-as-data.md) | Conditions as data-driven descriptors | **Accepted** | `domain-model`; extended to **gates-as-data** by `approval-and-safety` (M2) |
 | [004](ADR-004-parametric-supervised-worker.md) | Parametric supervised-worker protocol | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, both tiers); production half in `agent-domain-signals` (M1) |
 | [005](ADR-005-lifecycle-phases-as-data.md) | Lifecycle phases as data | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, generic rail) |
 | [006](ADR-006-liveness-facts-vs-health-policy.md) | Supervision liveness-facts vs engine health-policy | **Accepted** | `agent-test-harness` |
@@ -17,7 +17,7 @@ competing source.
 | [008](ADR-008-anti-slop-typed-primitives.md) | Anti-slop as enforceable typed primitives | Proposed | design system (Phase 4) |
 | [009](ADR-009-shared-core-two-shells.md) | Shared core + two responsive shells | Proposed | shell (Phase 4) |
 | [010](ADR-010-backend-language-rust.md) | Backend language = Rust | **Accepted** | `workspace-foundation` |
-| [011](ADR-011-wire-resume-monotonic-sequence.md) | Wire reconnect/resume + monotonic sequence | **Accepted** | `wire-protocol` |
+| [011](ADR-011-wire-resume-monotonic-sequence.md) | Wire reconnect/resume + monotonic sequence | **Accepted** | `wire-protocol` (per-`(project, topic)` end to end since `add-restart-and-resume-continuity`) |
 | [012](ADR-012-layered-react-storybook-first.md) | Layered React + Storybook-first | Proposed | app (Phase 4) |
 | [013](ADR-013-per-harness-strategies-tmux-lifecycle.md) | Per-harness state strategies + tmux lifecycle | **Accepted** | `agent-test-harness` |
 | [014](ADR-014-direct-cutover-no-v1-survivors.md) | Direct-cutover + no-v1-survivors gate | **Accepted** | `clean-slate-cutover` |
@@ -40,3 +40,14 @@ and
 headless golden path (`CreateProject → … → reviewer verdict → ff-merge → GOAL_COMPLETE`) runs green
 on real tmux + git, driven end to end by a real YOLO `.orc/config` (realization notes on
 ADR-004/006/007/013).
+
+The **M2 → continuity pair** closed the reliability gaps a post-M1 re-audit found.
+[`add-goal-review-gate`](../../openspec/specs/approval-and-safety/spec.md) made `GOAL_REVIEW` a
+blocking involve gate and turned **gates into durable data** (realizing the conditions-as-data
+discipline of **ADR-003** for gates), and bound the previously-dead goal-tier review verdict to an
+authoritative round (**ADR-001** authoritative columns). [`add-restart-and-resume-
+continuity`](../../openspec/specs/daemon-resilience/spec.md) made a mid-goal daemon restart continue
+the goal — the boot slot **hydrates** the orchestration fold from the durable record + reconciles it
+with the live fleet before any signal is consumed (realization note on **ADR-006**), and completed the
+per-`(project, topic)` WS resume end to end (**ADR-011**). Definition of done: the orchestrator
+survives a mid-goal restart with nothing stranded and nothing double-applied.

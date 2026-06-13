@@ -100,6 +100,7 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
     send(
         &mut ws,
         ClientMessage::Subscribe(Subscribe {
+            project: orc_protocol::domain::ProjectId::new(orc_store::SYSTEM_PROJECT_ID),
             topic: Topic::Fleet,
             from: None,
         }),

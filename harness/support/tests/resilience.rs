@@ -131,6 +131,7 @@ async fn restart_resumes_observation_exactly_once_and_can_drive_the_agent() {
     send(
         &mut ws,
         ClientMessage::Subscribe(Subscribe {
+            project: orc_protocol::domain::ProjectId::new(orc_store::SYSTEM_PROJECT_ID),
             topic: Topic::Fleet,
             from: None,
         }),

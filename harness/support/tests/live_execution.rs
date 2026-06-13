@@ -16,14 +16,14 @@ use orc_api::{serve, RunningServer, ServeConfig};
 use orc_harness::{fake_agent_bin, wait_until, GitFixture, TmuxFixture};
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionKind, DomainStatusKind,
-    EntityCommand, EntityRef, EventKind, GoalId, Harness, IdempotencyKey, LifecyclePhase,
+    EntityCommand, EntityRef, EventKind, GateKind, GoalId, Harness, IdempotencyKey, LifecyclePhase,
     ProjectId, WorkspaceId,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, Query, QueryKind, QueryResultKind, ServerMessage,
     Subscribe, Topic,
 };
-use orc_store::{Db, SYSTEM_WORKSPACE_ID};
+use orc_store::{Db, SYSTEM_PROJECT_ID, SYSTEM_WORKSPACE_ID};
 
 type WsStream =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -136,6 +136,7 @@ async fn connect(server: &RunningServer) -> WsStream {
     send(
         &mut ws,
         ClientMessage::Subscribe(Subscribe {
+            project: ProjectId::new(SYSTEM_PROJECT_ID),
             topic: Topic::Fleet,
             from: None,
         }),
@@ -446,6 +447,7 @@ async fn a_fold_dispatched_bead_spawns_a_supervised_engineer_via_the_one_path() 
     send(
         &mut ws,
         ClientMessage::Subscribe(Subscribe {
+            project: project.clone(),
             topic: Topic::AgentStream { run: run.clone() },
             from: None,
         }),
@@ -1320,6 +1322,225 @@ async fn two_projects_with_different_caps_are_each_honored_live() {
         })
         .await;
     }
+
+    server.shutdown().await;
+}
+
+/// **A withheld merge gate survives a daemon restart and releases** (the headline continuity DoD):
+/// under an Interactive merge gate, an approved bead's ff-merge is withheld as a DURABLE
+/// `GateKind::Merge` gate (M2's record). The daemon restarts over the same store + tmux; the rebuild
+/// **hydrates** the withheld gate from the durable record (the deployed in-memory bool was lost,
+/// stranding the bead in Reviewing with a no-op `Approve`). After the restart the human's
+/// `Approve{on=bead}` releases it and the ff-merge runs against the REAL repo — the bead reaches Done.
+#[tokio::test]
+async fn a_withheld_merge_gate_survives_a_restart_and_releases() {
+    let (script, _reviewer) = set_scripts(
+        "mergegate",
+        M1_ENGINEER_SCRIPT,
+        Some(APPROVED_REVIEWER_SCRIPT),
+    )
+    .await;
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot_with(&fx, dir.path(), true).await;
+    drop(script);
+    let mut ws = connect(&server).await;
+
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    // Interactive posture, dispatch auto (so the engineer launches headlessly), merge ask (so the
+    // approved ff-merge withholds the durable gate).
+    let config = concat!(
+        "[defaults]\nagent_cmd = \"fake\"\n",
+        "[approval]\nask_before_dispatching = \"auto\"\nask_before_merging = \"ask\"\n",
+    );
+    let (project, goal, bead) = create_hierarchy(&mut ws, config, repo.path(), &worktrees).await;
+
+    let outcome = command(
+        &mut ws,
+        "dispatch",
+        CommandKind::Entity(EntityCommand::SetGoalPhase {
+            project: project.clone(),
+            goal: goal.clone(),
+            phase: LifecyclePhase::Dispatch,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+
+    let engineer = await_delta(&mut ws, |e| match e {
+        EventKind::BeadAssigned {
+            bead: b,
+            run: Some(r),
+        } if *b == bead => Some(r.clone()),
+        _ => None,
+    })
+    .await;
+    let provision = bead_provision(&mut ws, &goal, &bead).await;
+    commit_work(&provision.worktree, "feature.rs");
+    let outcome = command(
+        &mut ws,
+        "proceed",
+        CommandKind::AgentControl(AgentCommand::SendPrompt {
+            run: engineer,
+            text: "work committed — proceed".into(),
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+
+    // The dev reviewer approves → the merge gate WITHHOLDS the ff-merge (durable record written).
+    await_delta(&mut ws, |e| match e {
+        EventKind::GateWithheld {
+            kind: GateKind::Merge,
+            on,
+        } if *on == EntityRef::Bead(bead.clone()) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // ── Restart the daemon over the SAME store + tmux server. ──
+    server.shutdown().await;
+    let server = boot_with(&fx, dir.path(), true).await;
+    let mut ws = connect(&server).await;
+
+    // The withheld gate was rebuilt from the durable record: the human's Approve releases it and the
+    // ff-merge runs (the deployed bool would have made this Approve a no-op — bead stuck in Reviewing).
+    let outcome = command(
+        &mut ws,
+        "approve-after-restart",
+        CommandKind::AgentControl(AgentCommand::Approve {
+            on: EntityRef::Bead(bead.clone()),
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+    await_delta(&mut ws, |e| match e {
+        EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
+            (*status == DomainStatusKind::Done).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    // The released gate's ff-merge moved the goal branch against the REAL repo.
+    let goal_tip = repo.git(&["rev-parse", "orc/goal/g"]).unwrap();
+    let main_tip = repo.git(&["rev-parse", "main"]).unwrap();
+    assert_ne!(
+        goal_tip.stdout, main_tip.stdout,
+        "the released gate's ff-merge ran"
+    );
+
+    server.shutdown().await;
+}
+
+/// **A two-project client resumes both streams across a daemon restart** (the MODIFIED wire-protocol
+/// requirement): a client subscribed to two projects' fleets demuxes their independent sequence
+/// spaces via the project scope on each `Snapshot`/`Delta`, and after a daemon restart resumes BOTH
+/// per-`(project, topic)` cursors with no gap and no duplicate.
+#[tokio::test]
+async fn a_two_project_client_resumes_both_streams_across_a_restart() {
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot(&fx, dir.path()).await;
+    let mut ws = connect(&server).await;
+
+    // Two real projects, each its own repo (independent per-project sequence spaces).
+    let repo_a = GitFixture::new().unwrap();
+    let repo_b = GitFixture::new().unwrap();
+    let wt = dir.path().join("worktrees");
+    let (project_a, _ga, _ba) = create_hierarchy(&mut ws, FAKE_CONFIG, repo_a.path(), &wt).await;
+    let (project_b, _gb, _bb) = create_hierarchy(&mut ws, FAKE_CONFIG, repo_b.path(), &wt).await;
+
+    // Subscribe to BOTH projects' fleet streams, each with its own cursor, and record the resume
+    // heads from the two demuxable Snapshots.
+    let mut head_a = orc_protocol::wire::Seq::ZERO;
+    let mut head_b = orc_protocol::wire::Seq::ZERO;
+    for (p, slot) in [(&project_a, &mut head_a), (&project_b, &mut head_b)] {
+        send(
+            &mut ws,
+            ClientMessage::Subscribe(Subscribe {
+                project: p.clone(),
+                topic: Topic::Fleet,
+                from: None,
+            }),
+        )
+        .await;
+        let snap = loop {
+            match recv(&mut ws, DEADLINE).await.expect("snapshot") {
+                ServerMessage::Snapshot(s) if s.project == *p && s.topic == Topic::Fleet => {
+                    break s
+                }
+                _ => continue,
+            }
+        };
+        *slot = snap.seq;
+    }
+    assert!(
+        head_a.value() > 0 && head_b.value() > 0,
+        "each project has its own head"
+    );
+
+    server.shutdown().await;
+
+    // ── Restart: a fresh connection resumes EACH project's stream from its own cursor. The durable
+    // per-(project, topic) cursor store survives the restart; the two streams stay demuxable. ──
+    let server = boot(&fx, dir.path()).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(server.ws_url("test-token"))
+        .await
+        .unwrap();
+    // Subscribe to BOTH projects (each from the start) before draining, so neither project's replay
+    // is discarded while awaiting the other's snapshot.
+    for p in [&project_a, &project_b] {
+        send(
+            &mut ws,
+            ClientMessage::Subscribe(Subscribe {
+                project: p.clone(),
+                topic: Topic::Fleet,
+                from: Some(orc_protocol::wire::Seq::ZERO),
+            }),
+        )
+        .await;
+    }
+    // Drain the interleaved Snapshots + Deltas, bucketing by project scope — proving the two streams
+    // are demuxable and each resumed from its own durable head with no loss.
+    let deadline = Instant::now() + DEADLINE;
+    let (mut snap_a, mut snap_b, mut saw_a, mut saw_b) = (false, false, false, false);
+    while !(snap_a && snap_b && saw_a && saw_b) && Instant::now() < deadline {
+        match recv(&mut ws, deadline.saturating_duration_since(Instant::now())).await {
+            Some(ServerMessage::Snapshot(s)) if s.topic == Topic::Fleet => {
+                let pre = if s.project == project_a {
+                    head_a
+                } else {
+                    head_b
+                };
+                assert!(
+                    s.seq.value() >= pre.value(),
+                    "{}: the durable per-project head survived the restart (no loss)",
+                    s.project
+                );
+                snap_a |= s.project == project_a;
+                snap_b |= s.project == project_b;
+            }
+            Some(ServerMessage::Delta(d)) => {
+                assert!(
+                    d.project == project_a || d.project == project_b,
+                    "every delta is scoped to a subscribed project (demuxable)"
+                );
+                saw_a |= d.project == project_a;
+                saw_b |= d.project == project_b;
+            }
+            Some(_) => continue,
+            None => break,
+        }
+    }
+    assert!(
+        snap_a && snap_b,
+        "both projects' snapshots resumed, demuxable by scope"
+    );
+    assert!(
+        saw_a && saw_b,
+        "both projects' deltas replayed, demuxable by scope"
+    );
 
     server.shutdown().await;
 }
