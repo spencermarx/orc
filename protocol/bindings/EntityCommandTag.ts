@@ -3,4 +3,4 @@
 /**
  * The unit discriminant of [`EntityCommand`], for exhaustiveness checks.
  */
-export type EntityCommandTag = "CreateProject" | "CreateGoal" | "CreateBead" | "SetGoalPhase" | "AddBeadDependency" | "AssignBead" | "SetBeadStatus" | "EmitCondition" | "ResolveCondition";
+export type EntityCommandTag = "CreateProject" | "CreateGoal" | "CreateBead" | "SetGoalPhase" | "AddBeadDependency" | "AssignBead" | "SetBeadStatus" | "EmitCondition" | "ResolveCondition" | "WithholdGate" | "ReleaseGate";

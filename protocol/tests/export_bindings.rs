@@ -12,8 +12,8 @@ use ts_rs::TS;
 use orc_protocol::domain::{
     Agent, AgentCommandTag, AgentObservation, AutoResolveTrigger, AutonomyPosture, CommandFamily,
     Condition, DomainSignal, DomainSignalTag, DomainStatus, DomainStatusKind, Entity,
-    EntityCommandTag, EventTag, FidelityMatrix, LifecycleRail, LivenessFact, NeedsYou, NodeState,
-    ReviewVerdictTag, Routing, SupervisedWorker, SupervisorDirective, WorkerSignal,
+    EntityCommandTag, EventTag, FidelityMatrix, GateKind, LifecycleRail, LivenessFact, NeedsYou,
+    NodeState, ReviewVerdictTag, Routing, SupervisedWorker, SupervisorDirective, WorkerSignal,
     WorkerSignalTag,
 };
 use orc_protocol::wire::{ClientMessage, QueryResultTag, QueryTag, ServerMessage};
@@ -61,6 +61,9 @@ fn export_bindings() {
     AutoResolveTrigger::export_all_to(&dir).unwrap();
     Routing::export_all_to(&dir).unwrap();
     AutonomyPosture::export_all_to(&dir).unwrap();
+    // The withheld-gate kind (M2) — reachable transitively via EventKind/EntityCommand, exported
+    // explicitly so its `GateKind.ts` binding is a stable root.
+    GateKind::export_all_to(&dir).unwrap();
 
     write_barrel(&dir);
 }

@@ -10,6 +10,7 @@ mod command;
 mod condition;
 mod entity;
 mod event;
+mod gate;
 mod ids;
 mod liveness;
 mod observation;
@@ -33,6 +34,7 @@ pub use entity::{
     AutonomyPosture, BeadProvision, Entity, InvolveChoice, InvolveOverrides, ProjectKind,
 };
 pub use event::{EventKind, EventTag};
+pub use gate::{GateKind, GATE_KINDS};
 pub use ids::{
     AgentId, BeadId, CommandId, ConditionId, EventId, GoalId, IdempotencyKey, ProjectId, RunId,
     WorkspaceId,

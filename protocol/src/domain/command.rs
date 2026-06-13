@@ -20,6 +20,7 @@ use ts_rs::TS;
 use super::agent::{AgentRole, EntityRef, Harness};
 use super::condition::{AutoResolveTrigger, ConditionKind};
 use super::entity::InvolveOverrides;
+use super::gate::GateKind;
 use super::ids::{BeadId, GoalId, ProjectId, RunId, WorkspaceId};
 use super::phase::LifecyclePhase;
 use super::status::DomainStatusKind;
@@ -134,8 +135,10 @@ pub enum AgentCommand {
     AnswerPrompt { run: RunId, answer: PromptAnswer },
     /// Stop a running agent (the user verb that drives an engine `Reap`).
     Halt { run: RunId },
-    /// Release a withheld Interactive gate (dispatch/merge/plan/goal-review/delivery) on an entity —
-    /// the wire producer of `EngineEvent::Approve`. Without it the default posture parks forever.
+    /// Release the one withheld gate on an entity (dispatch / merge / goal-review / delivery — at
+    /// most one per entity) — the wire producer of `EngineEvent::Approve`. The generic release
+    /// resolves the gate's paired condition and performs its gated effect. Without it the default
+    /// posture parks forever.
     Approve { on: EntityRef },
     /// Answer an open QUESTION / clear a BLOCKED on an entity — the wire producer of
     /// `EngineEvent::Resume` (the answer is delivered down-channel, the condition resolved, and the
@@ -258,6 +261,20 @@ pub enum EntityCommand {
         trigger: AutoResolveTrigger,
         on: EntityRef,
     },
+    /// Withhold a gate on an entity (persisted open; at most one per entity). The durable analog of
+    /// `EmitCondition` — the record a withheld gate survives a restart through.
+    WithholdGate {
+        project: ProjectId,
+        kind: GateKind,
+        on: EntityRef,
+    },
+    /// Release the withheld gate on an entity (the generic `Approve` release; the durable analog of
+    /// `ResolveCondition`). The fold additionally resolves the gate's paired condition.
+    ReleaseGate {
+        project: ProjectId,
+        kind: GateKind,
+        on: EntityRef,
+    },
 }
 
 /// The unit discriminant of [`EntityCommand`], for exhaustiveness checks.
@@ -272,6 +289,8 @@ pub enum EntityCommandTag {
     SetBeadStatus,
     EmitCondition,
     ResolveCondition,
+    WithholdGate,
+    ReleaseGate,
 }
 
 impl EntityCommand {
@@ -287,6 +306,8 @@ impl EntityCommand {
             EntityCommand::SetBeadStatus { .. } => EntityCommandTag::SetBeadStatus,
             EntityCommand::EmitCondition { .. } => EntityCommandTag::EmitCondition,
             EntityCommand::ResolveCondition { .. } => EntityCommandTag::ResolveCondition,
+            EntityCommand::WithholdGate { .. } => EntityCommandTag::WithholdGate,
+            EntityCommand::ReleaseGate { .. } => EntityCommandTag::ReleaseGate,
         }
     }
 
@@ -302,13 +323,15 @@ impl EntityCommand {
             | EntityCommand::AssignBead { project, .. }
             | EntityCommand::SetBeadStatus { project, .. }
             | EntityCommand::EmitCondition { project, .. }
-            | EntityCommand::ResolveCondition { project, .. } => Some(project),
+            | EntityCommand::ResolveCondition { project, .. }
+            | EntityCommand::WithholdGate { project, .. }
+            | EntityCommand::ReleaseGate { project, .. } => Some(project),
         }
     }
 }
 
 impl EntityCommandTag {
-    pub const ALL: [EntityCommandTag; 9] = [
+    pub const ALL: [EntityCommandTag; 11] = [
         EntityCommandTag::CreateProject,
         EntityCommandTag::CreateGoal,
         EntityCommandTag::CreateBead,
@@ -318,6 +341,8 @@ impl EntityCommandTag {
         EntityCommandTag::SetBeadStatus,
         EntityCommandTag::EmitCondition,
         EntityCommandTag::ResolveCondition,
+        EntityCommandTag::WithholdGate,
+        EntityCommandTag::ReleaseGate,
     ];
 }
 
@@ -414,6 +439,16 @@ mod tests {
                 project: ProjectId::new("p1"),
                 trigger: AutoResolveTrigger::AnswerProvided,
                 on: EntityRef::Bead(BeadId::new("b1")),
+            },
+            EntityCommand::WithholdGate {
+                project: ProjectId::new("p1"),
+                kind: GateKind::Merge,
+                on: EntityRef::Bead(BeadId::new("b1")),
+            },
+            EntityCommand::ReleaseGate {
+                project: ProjectId::new("p1"),
+                kind: GateKind::Delivery,
+                on: EntityRef::Goal(GoalId::new("g1")),
             },
         ]
     }

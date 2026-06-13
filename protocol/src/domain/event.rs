@@ -12,6 +12,7 @@ use ts_rs::TS;
 use super::agent::{AgentRole, EntityRef, Harness};
 use super::condition::{AutoResolveTrigger, ConditionKind};
 use super::entity::{AutonomyPosture, InvolveOverrides};
+use super::gate::GateKind;
 use super::ids::{BeadId, ConditionId, GoalId, ProjectId, RunId, WorkspaceId};
 use super::liveness::AwaitingKind;
 use super::phase::LifecyclePhase;
@@ -107,6 +108,11 @@ pub enum EventKind {
         trigger: AutoResolveTrigger,
         on: EntityRef,
     },
+    /// A gate was withheld on an entity (persisted open; at most one per entity) — the durable
+    /// record a withheld gate survives a restart through.
+    GateWithheld { kind: GateKind, on: EntityRef },
+    /// A withheld gate was released on an entity (the generic `Approve` release).
+    GateReleased { kind: GateKind, on: EntityRef },
 }
 
 /// The unit discriminant of [`EventKind`], for exhaustiveness checks.
@@ -129,6 +135,8 @@ pub enum EventTag {
     BeadStatusSet,
     ConditionEmitted,
     ConditionResolved,
+    GateWithheld,
+    GateReleased,
 }
 
 impl EventKind {
@@ -152,12 +160,14 @@ impl EventKind {
             EventKind::BeadStatusSet { .. } => EventTag::BeadStatusSet,
             EventKind::ConditionEmitted { .. } => EventTag::ConditionEmitted,
             EventKind::ConditionResolved { .. } => EventTag::ConditionResolved,
+            EventKind::GateWithheld { .. } => EventTag::GateWithheld,
+            EventKind::GateReleased { .. } => EventTag::GateReleased,
         }
     }
 }
 
 impl EventTag {
-    pub const ALL: [EventTag; 17] = [
+    pub const ALL: [EventTag; 19] = [
         EventTag::DaemonReady,
         EventTag::AgentSpawned,
         EventTag::AgentOutput,
@@ -175,6 +185,8 @@ impl EventTag {
         EventTag::BeadStatusSet,
         EventTag::ConditionEmitted,
         EventTag::ConditionResolved,
+        EventTag::GateWithheld,
+        EventTag::GateReleased,
     ];
 }
 
@@ -263,6 +275,14 @@ mod tests {
             EventKind::ConditionResolved {
                 trigger: AutoResolveTrigger::AnswerProvided,
                 on: EntityRef::Bead(BeadId::new("b1")),
+            },
+            EventKind::GateWithheld {
+                kind: GateKind::Merge,
+                on: EntityRef::Bead(BeadId::new("b1")),
+            },
+            EventKind::GateReleased {
+                kind: GateKind::Delivery,
+                on: EntityRef::Goal(GoalId::new("g1")),
             },
         ]
     }

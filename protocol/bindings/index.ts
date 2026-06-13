@@ -35,6 +35,7 @@ export type * from "./EventTag";
 export type * from "./FidelityEntry";
 export type * from "./FidelityMatrix";
 export type * from "./FoundKind";
+export type * from "./GateKind";
 export type * from "./GoalId";
 export type * from "./GoalView";
 export type * from "./Harness";

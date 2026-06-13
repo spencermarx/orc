@@ -4,6 +4,7 @@ import type { BeadId } from "./BeadId";
 import type { ConditionKind } from "./ConditionKind";
 import type { DomainStatusKind } from "./DomainStatusKind";
 import type { EntityRef } from "./EntityRef";
+import type { GateKind } from "./GateKind";
 import type { GoalId } from "./GoalId";
 import type { InvolveOverrides } from "./InvolveOverrides";
 import type { LifecyclePhase } from "./LifecyclePhase";
@@ -28,4 +29,4 @@ worktree_root: string,
  * The base branch goal branches fork from; absent → the documented default `main`
  * (resolved by the seam — the `ProjectCreated` event carries the resolved value).
  */
-default_branch: string | null, } | { "command": "CreateGoal", project: ProjectId, name: string, branch: string, phase: LifecyclePhase, involve: InvolveOverrides, } | { "command": "CreateBead", project: ProjectId, goal: GoalId, title: string, description: string, acceptance_criteria: string, } | { "command": "SetGoalPhase", project: ProjectId, goal: GoalId, phase: LifecyclePhase, } | { "command": "AddBeadDependency", project: ProjectId, bead: BeadId, depends_on: BeadId, } | { "command": "AssignBead", project: ProjectId, bead: BeadId, run: RunId | null, } | { "command": "SetBeadStatus", project: ProjectId, bead: BeadId, status: DomainStatusKind, } | { "command": "EmitCondition", project: ProjectId, kind: ConditionKind, on: EntityRef, detail: string | null, } | { "command": "ResolveCondition", project: ProjectId, trigger: AutoResolveTrigger, on: EntityRef, };
+default_branch: string | null, } | { "command": "CreateGoal", project: ProjectId, name: string, branch: string, phase: LifecyclePhase, involve: InvolveOverrides, } | { "command": "CreateBead", project: ProjectId, goal: GoalId, title: string, description: string, acceptance_criteria: string, } | { "command": "SetGoalPhase", project: ProjectId, goal: GoalId, phase: LifecyclePhase, } | { "command": "AddBeadDependency", project: ProjectId, bead: BeadId, depends_on: BeadId, } | { "command": "AssignBead", project: ProjectId, bead: BeadId, run: RunId | null, } | { "command": "SetBeadStatus", project: ProjectId, bead: BeadId, status: DomainStatusKind, } | { "command": "EmitCondition", project: ProjectId, kind: ConditionKind, on: EntityRef, detail: string | null, } | { "command": "ResolveCondition", project: ProjectId, trigger: AutoResolveTrigger, on: EntityRef, } | { "command": "WithholdGate", project: ProjectId, kind: GateKind, on: EntityRef, } | { "command": "ReleaseGate", project: ProjectId, kind: GateKind, on: EntityRef, };
