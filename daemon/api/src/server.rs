@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 
 use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp};
 use orc_protocol::domain::{
-    AgentCommand, AgentObservation, AgentRole, CommandKind, ConditionKind, DomainSignal,
+    AgentCommand, AgentObservation, AgentRole, BeadId, CommandKind, ConditionKind, DomainSignal,
     EntityCommand, EntityRef, EventKind, Harness, IdempotencyKey, LivenessFact, PersonaRef,
     ProjectId, PromptAnswer, RunId, RunState,
 };
@@ -36,7 +36,7 @@ use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
     QueryResultKind, Seq, ServerMessage, Snapshot, Subscribe, Topic, WireError,
 };
-use orc_store::{AppendedEvent, Db, WorkTracking, SYSTEM_PROJECT_ID};
+use orc_store::{AppendedEvent, Db, RunBinding, WorkTracking, SYSTEM_PROJECT_ID};
 
 use crate::auth::{bind_addr, AuthConfig};
 use crate::hub::Hub;
@@ -213,9 +213,17 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
         }),
     });
 
+    // The boot slot (orchestration-continuity): migrate + integrity + rebuild-read ran in `Db::open`;
+    // now reconcile merge intents (so hydrate reads a correct `merged_sha`), seed each project's
+    // re-resolved config, **hydrate the orchestration state + reconcile it with the live fleet**, and
+    // only THEN resume supervision/signal consumption and fire one `EvaluateReady` per project.
+    // Nothing consumes an agent signal before the fold can receive it (the deployed bug: a boot
+    // transcript re-read claimed a verdict and dropped it into the empty default fold).
     reconcile_merges_at_boot(&state).await;
     seed_project_configs_at_boot(&state).await;
+    hydrate_orchestration_at_boot(&state, &reconciled).await;
     resume_after_boot(&state, &reconciled).await;
+    evaluate_ready_at_boot(&state).await;
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -262,6 +270,165 @@ async fn seed_project_configs_at_boot<H: AgentHost>(state: &Arc<AppState<H>>) {
     let projects = inner.db.projects().unwrap_or_default();
     for project in projects {
         resolve_project_config(&mut inner, &project.id);
+    }
+}
+
+/// **Hydrate the orchestration state + reconcile it with the live fleet** — the rebuild, in the boot
+/// slot *after* config seeding and *before* supervision resumes. Hydration reconstructs the fold's
+/// read model from the **durable system of record** (the authoritative columns + open conditions +
+/// withheld gates + M2's goal-review round) — never by replaying the activity log through the live
+/// fold (replay re-emits effects). Then the fleet reconcile restores each live run's in-flight
+/// posture (a second worker is never launched onto live work) and surfaces crash windows.
+async fn hydrate_orchestration_at_boot<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    reconciled: &[ReconciledAgent],
+) {
+    let mut inner = state.inner.lock().await;
+    let inner = &mut *inner;
+
+    // ── Hydrate the read model from the durable record (data at the edge; the fold stays pure). ──
+    match inner.db.hydrate_orchestration() {
+        Ok(h) => inner.engine.orch.hydrate(h),
+        Err(e) => {
+            tracing::error!(error = %e, "orchestration hydration failed — booting on the live fleet only");
+        }
+    }
+
+    // ── Fleet reconcile: a live run bound to an entity restores that entity's in-flight posture, so
+    // a second worker is never launched onto work a live worker already inhabits. ──
+    for agent in reconciled {
+        if agent.dead {
+            continue;
+        }
+        let run = RunId::new(&agent.run);
+        let Ok(Some(binding)) = inner.db.run_binding(&run) else {
+            continue; // an unbound fleet run (e.g. the holder) — nothing to restore
+        };
+        reconcile_live_run(state, inner, &run, &binding);
+    }
+
+    // ── Crash window: a reviewer verdict claimed (durably) but whose outcome never committed — the
+    // bead is still Reviewing with no merge intent and no escalation. Surface it (never drop it). ──
+    for (run, project, on) in inner.db.orphaned_reviewer_verdicts().unwrap_or_default() {
+        tracing::warn!(run = %run, ?on, "reviewer verdict claimed but outcome absent — escalating");
+        let key = fresh_key();
+        let _ = apply_entity(
+            state,
+            inner,
+            &key,
+            &EntityCommand::EmitCondition {
+                project: project.clone(),
+                kind: ConditionKind::Escalation,
+                on: on.clone(),
+                detail: Some(
+                    "reviewer verdict was claimed but its outcome was lost to a crash".into(),
+                ),
+            },
+            Some(&project),
+            0,
+        );
+    }
+}
+
+/// Restore one live run's in-flight posture from its durable binding (the role tells engineer from
+/// conflict-resolver/reviewer/captain). The engineer path also completes a `BeadAssigned` lost to
+/// the spawn/assign two-transaction crash window and re-provisions a dispatched-but-unprovisioned
+/// bead — so the bead is dispatched/assigned BEFORE any `EvaluateReady` (no double-launch).
+fn reconcile_live_run<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    run: &RunId,
+    binding: &RunBinding,
+) {
+    match (binding.role, &binding.entity) {
+        (Some(AgentRole::Engineer), EntityRef::Bead(bead)) => {
+            let project = inner
+                .db
+                .entity_project(&binding.entity)
+                .ok()
+                .flatten()
+                .unwrap_or_else(system_project);
+            // Re-provision a dispatched-but-unprovisioned bead (NULL provision identity) — the git
+            // primitives tolerate re-entry; nothing else reads the worktree until this records it.
+            if inner.db.bead_provision(bead).ok().flatten().is_none() {
+                if let Some(goal) = inner.engine.orch.bead_goal(bead) {
+                    apply_git(
+                        state,
+                        inner,
+                        GitOp::CreateBeadWorktree {
+                            project: project.clone(),
+                            goal,
+                            bead: bead.clone(),
+                        },
+                        0,
+                    );
+                }
+            }
+            // Complete the assignment if it was lost to the crash window (assignee NULL or stale): a
+            // live engineer's bead is dispatched/assigned, and its brief (which rides `BeadAssigned`)
+            // is delivered — it was never sent if the assign transaction never committed.
+            if inner.engine.orch.bead_assignee(bead).as_ref() != Some(run) {
+                let key = fresh_key();
+                let _ = apply_entity(
+                    state,
+                    inner,
+                    &key,
+                    &EntityCommand::AssignBead {
+                        project: project.clone(),
+                        bead: bead.clone(),
+                        run: Some(run.clone()),
+                    },
+                    Some(&project),
+                    0,
+                );
+            }
+        }
+        (Some(AgentRole::ConflictResolver), EntityRef::Bead(bead)) => {
+            // Pure fold-local state (set in merge_outcome) — rebuilt from the live resolver's role.
+            inner.engine.orch.set_resolving_conflict(bead);
+        }
+        (Some(AgentRole::Captain), EntityRef::Goal(goal)) => {
+            inner.engine.orch.set_goal_run(goal, run.clone());
+        }
+        // A live reviewer is mid-review: the bead/goal stays Reviewing/Review and its verdict folds
+        // when it arrives (the durable one-verdict-per-run claim absorbs a transcript re-read). A
+        // Scout/board member carries no orchestration posture. A NULL role (pre-v6 binding) is left
+        // conservative — nothing fabricated.
+        _ => {}
+    }
+}
+
+/// One explicit `EvaluateReady` per project at the end of the boot slot — resumes the dispatch wave
+/// AFTER the fold is hydrated + the fleet reconciled (so a live bound bead is never re-launched).
+async fn evaluate_ready_at_boot<H: AgentHost>(state: &Arc<AppState<H>>) {
+    let mut inner = state.inner.lock().await;
+    let inner = &mut *inner;
+    let projects: Vec<ProjectId> = inner
+        .db
+        .projects()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    for project in projects {
+        // Run the deployed ready query (the engine never re-implements it) and feed the result back
+        // through the fold — the same path `EngineCommand::EvaluateReady` takes, fired once per
+        // project now that the fold is hydrated + the fleet reconciled.
+        let beads: Vec<BeadId> = inner
+            .db
+            .ready(&project)
+            .map(|r| r.into_iter().map(|b| b.id).collect())
+            .unwrap_or_default();
+        apply_engine(
+            state,
+            inner,
+            &project,
+            EngineEvent::Ready {
+                project: project.clone(),
+                beads,
+                now_ms: 0,
+            },
+        );
     }
 }
 
@@ -372,12 +539,14 @@ async fn handle_socket<H: AgentHost>(socket: WebSocket, state: Arc<AppState<H>>)
         tokio::select! {
             maybe_delta = rx.recv() => {
                 match maybe_delta {
-                    Some(scoped) => {
-                        let key = (scoped.delta.topic.clone(), scoped.project.clone());
+                    Some(delta) => {
+                        // Demux per `(project, topic)` — each pair its own sequence space (the wire
+                        // Delta now carries the project scope a multi-project client needs).
+                        let key = (delta.topic.clone(), delta.project.clone());
                         let seen = delivered.get(&key).copied().unwrap_or(Seq::ZERO);
-                        if scoped.delta.seq > seen {
-                            delivered.insert(key, scoped.delta.seq);
-                            if send(&mut sink, ServerMessage::Delta(scoped.delta)).await.is_err() {
+                        if delta.seq > seen {
+                            delivered.insert(key, delta.seq);
+                            if send(&mut sink, ServerMessage::Delta(delta)).await.is_err() {
                                 break;
                             }
                         }
@@ -468,8 +637,11 @@ async fn run_query<H: AgentHost>(state: &Arc<AppState<H>>, kind: QueryKind) -> Q
     }
 }
 
-/// Snapshot-then-delta: send the current durable head for the topic, replay the events after the
-/// client's cursor (Fleet only — agent output is ephemeral), and set the per-topic watermark.
+/// Snapshot-then-delta for one **`(project, topic)` pair**: send that pair's durable head, replay the
+/// events after the client's `from` cursor (Fleet only — agent output is ephemeral), and set the
+/// per-pair watermark — honored against the durable per-`(project, topic)` cursor store, so a
+/// reconnecting client resumes **every** subscribed project's stream with no gap or duplicate,
+/// including across a daemon restart.
 async fn subscribe<H: AgentHost>(
     state: &Arc<AppState<H>>,
     sink: &mut Sink,
@@ -477,20 +649,19 @@ async fn subscribe<H: AgentHost>(
     delivered: &mut HashMap<(Topic, ProjectId), Seq>,
 ) -> Result<(), axum::Error> {
     let from = sub.from.unwrap_or(Seq::ZERO).value() as i64;
+    let project = sub.project.clone();
     let (head, replay) = {
         let inner = state.inner.lock().await;
         match &sub.topic {
             Topic::Fleet => {
-                let head = inner
-                    .db
-                    .load_cursor(SYSTEM_PROJECT_ID, "fleet")
-                    .unwrap_or(0);
+                let head = inner.db.load_cursor(project.as_str(), "fleet").unwrap_or(0);
                 let replay: Vec<Delta> = inner
                     .db
-                    .read_since(SYSTEM_PROJECT_ID, "fleet", from)
+                    .read_since(project.as_str(), "fleet", from)
                     .unwrap_or_default()
                     .into_iter()
                     .map(|(seq, event)| Delta {
+                        project: project.clone(),
                         topic: Topic::Fleet,
                         seq: Seq(seq as u32),
                         event,
@@ -507,20 +678,17 @@ async fn subscribe<H: AgentHost>(
     send(
         sink,
         ServerMessage::Snapshot(Snapshot {
+            project: project.clone(),
             topic: sub.topic.clone(),
             seq: Seq(head),
         }),
     )
     .await?;
-    // The durable replay serves the system project's log (per-project resume is a Phase 4–5 wire
-    // surface); its watermark is scoped accordingly.
     for delta in replay {
-        delivered.insert((delta.topic.clone(), system_project()), delta.seq);
+        delivered.insert((delta.topic.clone(), project.clone()), delta.seq);
         send(sink, ServerMessage::Delta(delta)).await?;
     }
-    let entry = delivered
-        .entry((sub.topic, system_project()))
-        .or_insert(Seq::ZERO);
+    let entry = delivered.entry((sub.topic, project)).or_insert(Seq::ZERO);
     if Seq(head) > *entry {
         *entry = Seq(head);
     }
@@ -651,13 +819,11 @@ fn unknown_run(run: &RunId) -> CommandOutcome {
 /// committed), each scoped by the project whose sequence space its seq belongs to.
 fn broadcast(inner: &mut Inner, deltas: Vec<AppendedEvent>) {
     for d in deltas {
-        inner.hub.broadcast(crate::hub::ScopedDelta {
+        inner.hub.broadcast(Delta {
             project: d.project,
-            delta: Delta {
-                topic: d.topic,
-                seq: Seq(d.seq as u32),
-                event: d.event,
-            },
+            topic: d.topic,
+            seq: Seq(d.seq as u32),
+            event: d.event,
         });
     }
 }
@@ -680,15 +846,13 @@ fn publish_output(inner: &mut Inner, run: &RunId, chunk: String) {
         .db
         .run_project(run)
         .unwrap_or_else(|_| system_project());
-    inner.hub.broadcast(crate::hub::ScopedDelta {
+    inner.hub.broadcast(Delta {
         project,
-        delta: Delta {
-            topic: Topic::AgentStream { run: run.clone() },
-            seq,
-            event: EventKind::AgentOutput {
-                run: run.clone(),
-                chunk,
-            },
+        topic: Topic::AgentStream { run: run.clone() },
+        seq,
+        event: EventKind::AgentOutput {
+            run: run.clone(),
+            chunk,
         },
     });
 }
@@ -1282,11 +1446,15 @@ fn produce_domain_signal<H: AgentHost>(
 async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
     let mut last = String::new();
     // The marker-stream consumption cursor: how many domain signals this loop has already fed to
-    // the fold. Each NEW marker line folds exactly once per daemon run — a repeated identical
-    // signal (an engineer re-signalling NeedsReview after addressing feedback) is a new line, never
-    // a suppressed "no change". Across a restart, verdict re-reads are absorbed by the durable
-    // one-verdict-per-run claim.
-    let mut consumed_signals: usize = 0;
+    // the fold. Each NEW marker line folds exactly once — a repeated identical signal (an engineer
+    // re-signalling NeedsReview after addressing feedback) is a new line, never a suppressed "no
+    // change". The cursor is loaded from the **durable** per-run cursor so a transcript re-read
+    // **across a restart** re-folds nothing (a worker `NeedsReview` would otherwise re-enter review
+    // + re-launch a reviewer; the one-verdict-per-run claim only covered verdicts).
+    let mut consumed_signals: usize = {
+        let inner = state.inner.lock().await;
+        inner.db.signal_cursor(&run_id).unwrap_or(0)
+    };
     let mut ticker = tokio::time::interval(Duration::from_millis(100));
     let start = tokio::time::Instant::now();
     loop {
@@ -1325,7 +1493,11 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
         for signal in signals.iter().skip(consumed_signals).cloned() {
             produce_domain_signal(&state, &mut inner, &project, &run_id, signal, now_ms);
         }
-        consumed_signals = consumed_signals.max(signals.len());
+        if signals.len() > consumed_signals {
+            consumed_signals = signals.len();
+            // Persist the cursor so a restart resumes here — the transcript re-read folds nothing.
+            let _ = inner.db.set_signal_cursor(&run_id, consumed_signals);
+        }
         // A Dead worker escalates through the orchestration safety net (worktree preserved).
         if matches!(inner.engine.run_state(&run_id), Some(RunState::Dead)) {
             if let Ok(Some(on)) = inner.db.run_entity(&run_id) {

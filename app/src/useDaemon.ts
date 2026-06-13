@@ -24,7 +24,12 @@ export function useDaemon(url: string): DaemonView {
 
     client.onOpen(() => {
       setStatus("connected");
-      client.send({ type: "Subscribe", data: { topic: { topic: "Fleet" }, from: null } });
+      // Subscriptions are per-(project, topic): the fleet stream is scoped to the reserved system
+      // project (orchestrated projects each subscribe to their own scope).
+      client.send({
+        type: "Subscribe",
+        data: { project: "proj-system", topic: { topic: "Fleet" }, from: null },
+      });
       client.send({
         type: "Command",
         data: {

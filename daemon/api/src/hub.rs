@@ -9,27 +9,20 @@
 use std::collections::HashMap;
 
 use orc_protocol::domain::ProjectId;
-use orc_protocol::wire::{Delta, Seq};
+use orc_protocol::wire::{Delta, Seq, Topic};
 use tokio::sync::mpsc;
 
 /// An opaque per-connection client id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientId(pub u64);
 
-/// A wire delta tagged with the **sequence space** its seq belongs to. Topic seqs are
-/// per-(project, topic) in the durable log, so the fan-out's per-connection watermark must key on
-/// the pair — two projects' interleaved fleet deltas would otherwise suppress each other. The
-/// scope is server-side only; the wire `Delta` is unchanged.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScopedDelta {
-    pub project: ProjectId,
-    pub delta: Delta,
-}
-
 struct Client {
-    tx: mpsc::Sender<ScopedDelta>,
-    /// The last sequence successfully buffered for this client (its resume cursor).
-    cursor: Seq,
+    tx: mpsc::Sender<Delta>,
+    /// The last sequence successfully buffered for this client, **keyed per `(project, topic)`
+    /// pair** — topic seqs are per-(project, topic) in the durable log, so a single scalar cursor
+    /// would let two projects' interleaved deltas overwrite each other's resume point (the deployed
+    /// bug this change fixes; direct cutover from the scalar).
+    cursors: HashMap<(ProjectId, Topic), Seq>,
     /// Set when a `try_send` overflows the bounded buffer; cleared on resume.
     lagged: bool,
 }
@@ -47,7 +40,7 @@ impl Hub {
     }
 
     /// Connect a client with a bounded buffer; returns its id and the receiving half.
-    pub fn connect(&mut self, capacity: usize) -> (ClientId, mpsc::Receiver<ScopedDelta>) {
+    pub fn connect(&mut self, capacity: usize) -> (ClientId, mpsc::Receiver<Delta>) {
         let id = self.next_id;
         self.next_id += 1;
         let (tx, rx) = mpsc::channel(capacity.max(1));
@@ -55,7 +48,7 @@ impl Hub {
             id,
             Client {
                 tx,
-                cursor: Seq::ZERO,
+                cursors: HashMap::new(),
                 lagged: false,
             },
         );
@@ -63,17 +56,19 @@ impl Hub {
     }
 
     /// Fan a delta out to every client. Closed clients are dropped; full (slow) clients are marked
-    /// lagged without blocking anyone else.
-    pub fn broadcast(&mut self, delta: ScopedDelta) {
+    /// lagged without blocking anyone else. The per-pair cursor advances on the delta's own
+    /// `(project, topic)` space, so two projects never clobber each other's resume point.
+    pub fn broadcast(&mut self, delta: Delta) {
         let mut closed = Vec::new();
+        let key = (delta.project.clone(), delta.topic.clone());
         for (id, client) in self.clients.iter_mut() {
             match client.tx.try_send(delta.clone()) {
                 Ok(()) => {
-                    client.cursor = delta.delta.seq;
+                    client.cursors.insert(key.clone(), delta.seq);
                     client.lagged = false;
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Backpressure: throttle this client; it will resume from its cursor.
+                    // Backpressure: throttle this client; it will resume from its per-pair cursor.
                     client.lagged = true;
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => closed.push(*id),
@@ -88,9 +83,11 @@ impl Hub {
         self.clients.get(&id.0).map(|c| c.lagged).unwrap_or(false)
     }
 
-    /// The client's resume cursor (the last sequence it actually buffered).
-    pub fn cursor(&self, id: ClientId) -> Option<Seq> {
-        self.clients.get(&id.0).map(|c| c.cursor)
+    /// The client's resume cursor for one `(project, topic)` pair (the last seq it buffered there).
+    pub fn cursor(&self, id: ClientId, project: &ProjectId, topic: &Topic) -> Option<Seq> {
+        self.clients
+            .get(&id.0)
+            .and_then(|c| c.cursors.get(&(project.clone(), topic.clone())).copied())
     }
 
     pub fn client_count(&self) -> usize {
@@ -102,26 +99,23 @@ impl Hub {
 mod tests {
     use super::*;
     use orc_protocol::domain::{EventKind, RunId};
-    use orc_protocol::wire::Topic;
 
-    fn delta(seq: u32) -> ScopedDelta {
-        ScopedDelta {
+    fn delta(seq: u32) -> Delta {
+        Delta {
             project: ProjectId::new("p1"),
-            delta: Delta {
-                topic: Topic::Fleet,
-                seq: Seq(seq),
-                event: EventKind::AgentOutput {
-                    run: RunId::new("r1"),
-                    chunk: format!("d{seq}"),
-                },
+            topic: Topic::Fleet,
+            seq: Seq(seq),
+            event: EventKind::AgentOutput {
+                run: RunId::new("r1"),
+                chunk: format!("d{seq}"),
             },
         }
     }
 
-    fn drain(rx: &mut mpsc::Receiver<ScopedDelta>) -> Vec<Seq> {
+    fn drain(rx: &mut mpsc::Receiver<Delta>) -> Vec<Seq> {
         let mut got = Vec::new();
         while let Ok(d) = rx.try_recv() {
-            got.push(d.delta.seq);
+            got.push(d.seq);
         }
         got
     }
