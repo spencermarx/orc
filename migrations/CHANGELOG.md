@@ -34,6 +34,71 @@ the single source of truth — never describe a wire type that is not generated 
 
 ---
 
+## Goal-review gate — the durable goal-review round + gates-as-data (`SCHEMA_VERSION` 4 → 5)
+
+The `add-goal-review-gate` change (M2) turns `GOAL_REVIEW` into a **blocking human involve-gate** and makes
+**gates durable data** (the record `add-restart-and-resume-continuity` rebuilds in-flight gates from), and
+binds the previously-dead **goal-tier review verdict** to an authoritative round. One contiguous
+`Step{version: 5}` (steps 1–4 are untouched — an on-disk v4 database takes the v4→v5 path).
+
+### SCHEMA MIGRATIONS (applied automatically on daemon boot)
+
+#### `goal_review` — Additive (new table) + Backfilled
+
+**What:** A new `goal_review(goal_id PRIMARY KEY, project_id, round INTEGER NOT NULL DEFAULT 0)` — the
+**authoritative goal-review round**, the goal-tier analog of `bead_review.round`. Born with each goal at
+round 0 (`GoalCreated`) and incremented on the **non-Review → Review** `GoalPhaseSet` transition (mirroring
+the bead rule). Existing goals are **backfilled** a round-0 row in the same migration step (a NULL would be
+a typed hole). **Why:** the goal reviewer's verdict binds to this round at spawn (`apply_spawn` now binds
+`(Reviewer, Goal)`), so a goal-tier verdict folds live + is stale-droppable — before M2 it was warn-dropped
+on a NULL bound round (the goal reviewer was dead live). **Power-loss:** create + backfill in one
+transaction; forward-only.
+
+#### `withheld_gate` — Additive (new table)
+
+**What:** `withheld_gate(project_id, gate_kind, on_kind, on_id, emitted_seq, PRIMARY KEY (project_id,
+on_kind, on_id))` — the **durable** gate record, the analog of the `condition` table. The primary key makes
+**"at most one withheld gate per entity"** a schema invariant. Written/cleared through the transactional
+seam (`WithholdGate`/`ReleaseGate` → `GateWithheld`/`GateReleased` activity events), so a withheld gate
+**survives a daemon restart**. **Why:** the two deployed in-memory gate booleans
+(`awaiting_merge_approval`, `delivery_pending`) were lost on restart — a bead would sit stuck in `Reviewing`
+with a no-op `Approve`. **Power-loss:** the activity append + the row write/delete share the command's one
+transaction. **Rollback note:** `git revert` of the change; the gates re-derive from config + the live
+fleet on the next boot.
+
+### WIRE-PROTOCOL CHANGES (regenerated from the domain model via ts-rs)
+
+#### `EntityCommand` / `EventKind` — Compatible (new variants)
+
+**What:** New entity-lifecycle commands **`WithholdGate{project, kind, on}`** / **`ReleaseGate{project,
+kind, on}`** and their paired activity events **`GateWithheld{kind, on}`** / **`GateReleased{kind, on}`**,
+carrying the new **`GateKind`** string union (`Dispatch | Merge | GoalReview | Delivery`). Each variant has
+its companion `EntityCommandTag`/`EventTag` (now 11 / 19). The earlier "no new wire types" claim is
+withdrawn — gate durability requires the command/event pair. **Client impact:** additive — existing
+clients ignore the new variants; a client rendering gate state reads `GateWithheld`/`GateReleased` on the
+`Fleet` topic. **Resume/idempotency:** unchanged — the new events ride the same per-`(project, topic)`
+sequence; the generic `Approve{on}` release resolves the gate's paired condition (no open-condition leak).
+
+### OPERATIONAL CHANGES
+
+#### The dispatch gate is now wired
+
+**What:** `ready()` consults `gates.dispatch` (default `Ask`): under an **Interactive** posture a ready
+bead is now **withheld** (a `GateKind::Dispatch` gate) and awaits an explicit `Approve` before launching —
+the deployed-but-unimplemented "Approve dispatch" requirement, now real. **Why:** the deployed `ready()`
+launched unconditionally. **Action:** a project that relied on auto-dispatch under Interactive must set
+`[approval] ask_before_dispatching = "auto"` (or run YOLO) — YOLO never pauses at any gate, so the headless
+golden path is unaffected.
+
+#### Goal-review hooks gain their fold reader
+
+**What:** `[review.goal] how_to_determine_if_review_passed` and `how_to_address_review_feedback` move from
+the opaque `RoutedHooks` slice onto the fold's `OrchestrationConfig` (M2 owns these readers): the judgment
+rides the goal reviewer's kickoff brief; the feedback rides the corrective-bead brief. Routed verbatim,
+never parsed. **Action:** none — same `.orc/config` keys.
+
+---
+
 ## Phase 0 — Foundation baseline
 
 The greenfield rewrite begins here. This is a **direct cutover** from the original bash CLI + tmux-pane

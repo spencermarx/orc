@@ -9,9 +9,9 @@ use orc_engine::{
     MergeAttempt, OrchestrationConfig, OrchestrationState, ReviewVerdict,
 };
 use orc_protocol::domain::{
-    AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionKind, DomainStatusKind,
-    EntityCommand, EntityRef, EventKind, FoundKind, GoalId, Harness, LifecyclePhase, ProjectId,
-    RunId, WorkerSignal,
+    AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionId, ConditionKind,
+    DomainStatusKind, EntityCommand, EntityRef, EventKind, FoundKind, GateKind, GoalId, Harness,
+    LifecyclePhase, ProjectId, RunId, WorkerSignal,
 };
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────────────────────────────
@@ -115,6 +115,98 @@ fn emits_set_goal_phase(cmds: &[EngineCommand], phase: LifecyclePhase) -> bool {
     cmds.iter().any(
         |c| matches!(c, EngineCommand::Domain(CommandKind::Entity(EntityCommand::SetGoalPhase { phase: p, .. })) if *p == phase),
     )
+}
+
+fn emits_withhold(cmds: &[EngineCommand], kind: GateKind) -> bool {
+    cmds.iter().any(
+        |c| matches!(c, EngineCommand::Domain(CommandKind::Entity(EntityCommand::WithholdGate { kind: k, .. })) if *k == kind),
+    )
+}
+
+fn emits_release(cmds: &[EngineCommand], kind: GateKind) -> bool {
+    cmds.iter().any(
+        |c| matches!(c, EngineCommand::Domain(CommandKind::Entity(EntityCommand::ReleaseGate { kind: k, .. })) if *k == kind),
+    )
+}
+
+fn emits_ff_merge(cmds: &[EngineCommand]) -> bool {
+    cmds.iter()
+        .any(|c| matches!(c, EngineCommand::Git(GitOp::FfMerge { .. })))
+}
+
+/// A goal reviewer launch carrying a non-empty kickoff (never `None` — a real reviewer would park).
+fn launches_reviewer_with_kickoff(cmds: &[EngineCommand]) -> bool {
+    cmds.iter().any(|c| {
+        matches!(
+            c,
+            EngineCommand::Domain(CommandKind::AgentControl(AgentCommand::Launch {
+                role: AgentRole::Reviewer,
+                kickoff: Some(k),
+                ..
+            })) if !k.is_empty()
+        )
+    })
+}
+
+/// Simulate the transactional seam's **fold-back**: feed the activity events a fold-emitted entity
+/// command produces back into the fold, so read-model projections (open conditions, withheld gates,
+/// phases, statuses) advance exactly as they do in the deployed `apply_entity` loop. Gates and
+/// conditions are durable records — their read-model only updates on the round-tripped event, so a
+/// pure-fold test that withholds then releases must settle in between (the deployed api does this via
+/// the seam). Mirrors the api's "feed each resulting activity event back into the fold".
+fn settle(mut state: EngineState, project: &ProjectId, cmds: &[EngineCommand]) -> EngineState {
+    for cmd in cmds {
+        if let EngineCommand::Domain(CommandKind::Entity(ec)) = cmd {
+            if let Some(event) = entity_event(ec) {
+                state = fold(
+                    &state,
+                    EngineEvent::Activity {
+                        project: project.clone(),
+                        event,
+                        now_ms: 0,
+                    },
+                )
+                .0;
+            }
+        }
+    }
+    state
+}
+
+/// The activity event a fold-emitted entity command materializes into (the subset the read-model
+/// projections fold). Mirrors the seam's `build`.
+fn entity_event(ec: &EntityCommand) -> Option<EventKind> {
+    match ec {
+        EntityCommand::EmitCondition {
+            kind, on, detail, ..
+        } => Some(EventKind::ConditionEmitted {
+            condition: ConditionId::new("c-test"),
+            kind: *kind,
+            on: on.clone(),
+            detail: detail.clone(),
+        }),
+        EntityCommand::ResolveCondition { trigger, on, .. } => Some(EventKind::ConditionResolved {
+            trigger: *trigger,
+            on: on.clone(),
+        }),
+        EntityCommand::WithholdGate { kind, on, .. } => Some(EventKind::GateWithheld {
+            kind: *kind,
+            on: on.clone(),
+        }),
+        EntityCommand::ReleaseGate { kind, on, .. } => Some(EventKind::GateReleased {
+            kind: *kind,
+            on: on.clone(),
+        }),
+        EntityCommand::SetGoalPhase { goal, phase, .. } => Some(EventKind::GoalPhaseSet {
+            goal: goal.clone(),
+            phase: *phase,
+        }),
+        EntityCommand::SetBeadStatus { bead, status, .. } => Some(EventKind::BeadStatusSet {
+            bead: bead.clone(),
+            status: *status,
+        }),
+        _ => None,
+    }
 }
 
 // ── §1.2 / §2.4 — WorkerSignal ingestion: every variant has a defined fold ────────────────────────────
@@ -265,13 +357,14 @@ fn engineer_launches(cmds: &[EngineCommand]) -> usize {
 #[test]
 fn ready_beads_dispatch_engineers_under_the_per_project_cap_and_throttle_over_it() {
     // Worker cap 2 from THE PROJECT'S resolved config (no fleet singleton); three ready beads →
-    // two engineers launched, the third throttled (CAPACITY).
+    // two engineers launched, the third throttled (CAPACITY). YOLO so the dispatch gate proceeds
+    // (the gate is exercised separately by `dispatch_gate_withholds_and_releases_on_approve`).
     let mut orch = OrchestrationState::default();
     orch.configure(
         pid(),
         OrchestrationConfig {
             max_workers: 2,
-            ..cfg()
+            ..yolo_cfg()
         },
     );
     let mut state = EngineState::new(FleetState::default(), orch);
@@ -331,14 +424,14 @@ fn two_projects_with_different_caps_are_each_honored() {
         a.clone(),
         OrchestrationConfig {
             max_workers: 1,
-            ..cfg()
+            ..yolo_cfg()
         },
     );
     orch.configure(
         b.clone(),
         OrchestrationConfig {
             max_workers: 3,
-            ..cfg()
+            ..yolo_cfg()
         },
     );
     let mut state = EngineState::new(FleetState::default(), orch);
@@ -588,10 +681,13 @@ fn max_review_rounds_escalates_exactly_once() {
 }
 
 #[test]
-fn goal_review_gates_delivery_then_passes_to_deliver() {
-    // A goal with goal review configured: all beads Done → enter Review (not straight to Deliver).
+fn goal_review_with_involve_never_advances_on_the_verdict() {
+    // Goal review configured + involve=never: all beads Done → enter Review (not straight to
+    // Deliver); the reviewer launches (with its kickoff) but NO human gate is withheld; the passing
+    // verdict advances directly to Deliver (the deployed `never`-path, now actually exercised live).
     let config = OrchestrationConfig {
         goal_review: Hook::new("review the whole branch for cohesion"),
+        involve_in_goal_review: InvolveGate::Never,
         ..cfg()
     };
     let mut s = seeded(config, LifecyclePhase::Build, &["b1"]);
@@ -607,7 +703,8 @@ fn goal_review_gates_delivery_then_passes_to_deliver() {
         emits_set_goal_phase(&cmds, LifecyclePhase::Review),
         "goal review gates delivery"
     );
-    // Entering Review launches a goal reviewer + raises GOAL_REVIEW.
+    // Entering Review increments the goal round to 1 and launches a goal reviewer with a kickoff
+    // (never `None`); with involve=never no GOAL_REVIEW gate/condition is raised.
     let (s2, enter) = fold(
         &s,
         act(EventKind::GoalPhaseSet {
@@ -615,14 +712,86 @@ fn goal_review_gates_delivery_then_passes_to_deliver() {
             phase: LifecyclePhase::Review,
         }),
     );
-    assert!(emits_launch(&enter, AgentRole::Reviewer));
-    assert!(emits_condition(&enter, ConditionKind::GoalReview));
-    // A passing goal-review verdict advances to Deliver (delivery never precedes a pass).
+    assert!(launches_reviewer_with_kickoff(&enter));
+    assert!(
+        !emits_withhold(&enter, GateKind::GoalReview),
+        "never → no human gate"
+    );
+    assert!(!emits_condition(&enter, ConditionKind::GoalReview));
+    // A passing goal-review verdict (bound to the authoritative round 1) advances to Deliver.
     let (_, pass) = fold(
         &s2,
-        reviewed(EntityRef::Goal(gid()), ReviewVerdict::Approved, 0),
+        reviewed(EntityRef::Goal(gid()), ReviewVerdict::Approved, 1),
     );
     assert!(emits_set_goal_phase(&pass, LifecyclePhase::Deliver));
+}
+
+#[test]
+fn goal_review_involve_composes_the_verdict_and_the_human_approval() {
+    // Goal review configured + involve=always (the default): entering Review withholds a DURABLE
+    // GoalReview gate + GOAL_REVIEW. Deliver waits for BOTH the reviewer verdict AND the human
+    // approval — neither alone advances (no double-advance).
+    let config = OrchestrationConfig {
+        goal_review: Hook::new("review the whole branch for cohesion"),
+        ..cfg() // involve_in_goal_review defaults to Always (pauses)
+    };
+    let s = seeded(config, LifecyclePhase::Build, &["b1"]);
+    let s = fold(
+        &s,
+        act(EventKind::BeadStatusSet {
+            bead: bead("b1"),
+            status: DomainStatusKind::Done,
+        }),
+    )
+    .0;
+    let (s, enter) = fold(
+        &s,
+        act(EventKind::GoalPhaseSet {
+            goal: gid(),
+            phase: LifecyclePhase::Review,
+        }),
+    );
+    assert!(launches_reviewer_with_kickoff(&enter));
+    assert!(emits_withhold(&enter, GateKind::GoalReview));
+    assert!(
+        emits_condition(&enter, ConditionKind::GoalReview),
+        "the paired GOAL_REVIEW condition surfaces to the human"
+    );
+    // Settle the durable gate into the read model (the seam's fold-back).
+    let s = settle(s, &pid(), &enter);
+    assert_eq!(
+        s.orch.gate_withheld(&pid(), &EntityRef::Goal(gid())),
+        Some(GateKind::GoalReview)
+    );
+    // The reviewer's verdict passes (round 1) — but the human gate is still withheld → NO advance.
+    let (s, verdict) = fold(
+        &s,
+        reviewed(EntityRef::Goal(gid()), ReviewVerdict::Approved, 1),
+    );
+    assert!(
+        !emits_set_goal_phase(&verdict, LifecyclePhase::Deliver),
+        "the verdict alone does not advance when the human is involved"
+    );
+    // The human approves → release the gate, resolve GOAL_REVIEW, advance to Deliver (both cleared).
+    let (_, approved) = fold(
+        &s,
+        EngineEvent::Approve {
+            on: EntityRef::Goal(gid()),
+            now_ms: 0,
+        },
+    );
+    assert!(emits_release(&approved, GateKind::GoalReview));
+    assert!(
+        approved.iter().any(|c| matches!(
+            c,
+            EngineCommand::Domain(CommandKind::Entity(EntityCommand::ResolveCondition {
+                trigger: orc_protocol::domain::AutoResolveTrigger::GoalReviewApproved,
+                ..
+            }))
+        )),
+        "the released gate resolves its paired GOAL_REVIEW condition (no leak)"
+    );
+    assert!(emits_set_goal_phase(&approved, LifecyclePhase::Deliver));
 }
 
 #[test]
@@ -689,18 +858,27 @@ fn goal_review_failure_creates_corrective_beads_and_re_dispatches() {
 
 #[test]
 fn merge_gate_withholds_under_interactive_and_releases_on_approve() {
-    // Interactive + the default merge gate (Ask): an approval withholds the ff-merge until Approve.
+    // Interactive + the default merge gate (Ask): an approval withholds the ff-merge as a DURABLE
+    // `GateKind::Merge` gate until an explicit Approve releases it (the deployed in-memory bool that
+    // was lost on restart is gone).
     let mut s = in_review_round(seeded(cfg(), LifecyclePhase::Build, &["b1"]), "b1", 1);
     let (after, withheld) = fold(
         &s,
         reviewed(EntityRef::Bead(bead("b1")), ReviewVerdict::Approved, 1),
     );
-    s = after;
     assert!(
-        !withheld
-            .iter()
-            .any(|c| matches!(c, EngineCommand::Git(GitOp::FfMerge { .. }))),
+        emits_withhold(&withheld, GateKind::Merge),
+        "Interactive withholds the merge as a durable gate"
+    );
+    assert!(
+        !emits_ff_merge(&withheld),
         "Interactive withholds the merge"
+    );
+    // Settle the durable gate into the read model (the seam's fold-back), then approve.
+    s = settle(after, &pid(), &withheld);
+    assert_eq!(
+        s.orch.gate_withheld(&pid(), &EntityRef::Bead(bead("b1"))),
+        Some(GateKind::Merge)
     );
     let (_, approved) = fold(
         &s,
@@ -709,12 +887,97 @@ fn merge_gate_withholds_under_interactive_and_releases_on_approve() {
             now_ms: 0,
         },
     );
+    assert!(emits_release(&approved, GateKind::Merge));
+    assert!(
+        emits_ff_merge(&approved),
+        "an explicit Approve releases the gate"
+    );
+}
+
+#[test]
+fn dispatch_gate_withholds_and_releases_on_approve() {
+    // Interactive + the default dispatch gate (Ask): a ready bead is WITHHELD (no engineer launch)
+    // until an explicit Approve releases it — closing the deployed-but-unimplemented Approve-dispatch
+    // requirement (the `ready` path launched unconditionally before M2).
+    let s = seeded(cfg(), LifecyclePhase::Dispatch, &["b1"]);
+    let (after, withheld) = fold(
+        &s,
+        EngineEvent::Ready {
+            project: pid(),
+            beads: vec![bead("b1")],
+            now_ms: 0,
+        },
+    );
+    assert!(
+        emits_withhold(&withheld, GateKind::Dispatch),
+        "the dispatch gate withholds the launch"
+    );
+    assert_eq!(
+        engineer_launches(&withheld),
+        0,
+        "no engineer launches while the dispatch gate is withheld"
+    );
+    // Settle the durable gate, then approve → release + provision + launch the engineer.
+    let s = settle(after, &pid(), &withheld);
+    assert_eq!(
+        s.orch.gate_withheld(&pid(), &EntityRef::Bead(bead("b1"))),
+        Some(GateKind::Dispatch)
+    );
+    let (_, approved) = fold(
+        &s,
+        EngineEvent::Approve {
+            on: EntityRef::Bead(bead("b1")),
+            now_ms: 0,
+        },
+    );
+    assert!(emits_release(&approved, GateKind::Dispatch));
+    assert_eq!(
+        engineer_launches(&approved),
+        1,
+        "the released dispatch gate launches the engineer"
+    );
     assert!(
         approved
             .iter()
-            .any(|c| matches!(c, EngineCommand::Git(GitOp::FfMerge { .. }))),
-        "an explicit Approve releases the gate"
+            .any(|c| matches!(c, EngineCommand::Git(GitOp::CreateBeadWorktree { .. }))),
+        "the bead is provisioned before the launch"
     );
+}
+
+#[test]
+fn a_stale_goal_tier_verdict_is_dropped_at_its_bound_round() {
+    // The goal-tier verdict is round-bound (M2 binds `(Reviewer, Goal)` → the authoritative goal
+    // round): a verdict for a superseded round is dropped, exactly like the bead tier.
+    let config = OrchestrationConfig {
+        goal_review: Hook::new("review"),
+        involve_in_goal_review: InvolveGate::Never,
+        ..cfg()
+    };
+    let s = seeded(config, LifecyclePhase::Build, &["b1"]);
+    // Enter Review → goal round becomes 1.
+    let s = fold(
+        &s,
+        act(EventKind::GoalPhaseSet {
+            goal: gid(),
+            phase: LifecyclePhase::Review,
+        }),
+    )
+    .0;
+    // A verdict bound to round 0 (a superseded reviewer) is dropped — no advance.
+    let (_, stale) = fold(
+        &s,
+        reviewed(EntityRef::Goal(gid()), ReviewVerdict::Approved, 0),
+    );
+    assert!(
+        !emits_set_goal_phase(&stale, LifecyclePhase::Deliver),
+        "a stale-round goal verdict is dropped"
+    );
+    // The current-round verdict (1) advances.
+    let (_, fresh) = fold(
+        &s,
+        reviewed(EntityRef::Goal(gid()), ReviewVerdict::Approved, 1),
+    );
+    assert!(emits_set_goal_phase(&fresh, LifecyclePhase::Deliver));
 }
 
 /// The hard safety net is the single chokepoint: **every** posture × **every** escalation-class signal

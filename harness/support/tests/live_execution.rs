@@ -1033,6 +1033,115 @@ async fn m1_headless_golden_path() {
     server.shutdown().await;
 }
 
+/// **A goal-tier review round closes end-to-end live** (M2 — the deployed goal reviewer was DEAD:
+/// its verdict warn-dropped on a NULL bound round). With goal review configured + involve=never, the
+/// bead completes, the goal enters Review (round 1), a **goal reviewer spawns with its kickoff**
+/// (`config.goal_review` + judgment — never `None`, so it does not park), its observed Approved
+/// verdict is produced as `EngineEvent::Reviewed` **bound to the authoritative goal round** and folds
+/// LIVE — advancing the goal to Deliver (the verdict was NOT warn-dropped). Real tmux + git + SQLite.
+#[tokio::test]
+async fn a_goal_review_round_closes_end_to_end_live() {
+    let (script, _reviewer) = set_scripts(
+        "goalrev",
+        M1_ENGINEER_SCRIPT,
+        Some(APPROVED_REVIEWER_SCRIPT),
+    )
+    .await;
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot_with(&fx, dir.path(), true).await;
+    drop(script);
+    let mut ws = connect(&server).await;
+
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    // YOLO + goal review CONFIGURED with involve=never (the verdict advances with no human pause) +
+    // a configured delivery opted out — so the goal-review pass flows straight through to completion.
+    let config = concat!(
+        "posture = \"yolo\"\n",
+        "[defaults]\nagent_cmd = \"fake\"\n",
+        "[review.goal]\n",
+        "review_instructions = \"review the whole goal branch for cohesion\"\n",
+        "when_to_involve_user_in_goal_review = \"never\"\n",
+        "[delivery.goal]\n",
+        "on_completion_instructions = \"announce completion to the user\"\n",
+        "when_to_involve_user_in_delivery = \"never\"\n",
+    );
+    let (project, goal, bead) = create_hierarchy(&mut ws, config, repo.path(), &worktrees).await;
+
+    let outcome = command(
+        &mut ws,
+        "dispatch",
+        CommandKind::Entity(EntityCommand::SetGoalPhase {
+            project: project.clone(),
+            goal: goal.clone(),
+            phase: LifecyclePhase::Dispatch,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+
+    // The engineer spawns + commits real work; the dev review approves → ff-merge → bead Done.
+    let engineer = await_delta(&mut ws, |e| match e {
+        EventKind::BeadAssigned {
+            bead: b,
+            run: Some(r),
+        } if *b == bead => Some(r.clone()),
+        _ => None,
+    })
+    .await;
+    let provision = bead_provision(&mut ws, &goal, &bead).await;
+    commit_work(&provision.worktree, "feature.rs");
+    let outcome = command(
+        &mut ws,
+        "goalrev-proceed",
+        CommandKind::AgentControl(AgentCommand::SendPrompt {
+            run: engineer,
+            text: "work committed — proceed".into(),
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+    await_delta(&mut ws, |e| match e {
+        EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
+            (*status == DomainStatusKind::Done).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // All beads Done → the goal enters Review (the goal-review gate, configured), launching a goal
+    // reviewer with its kickoff (never `None`).
+    await_delta(&mut ws, |e| match e {
+        EventKind::GoalPhaseSet { goal: g, phase } if *g == goal => {
+            (*phase == LifecyclePhase::Review).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    // The goal reviewer's Approved verdict folds LIVE (bound to goal round 1, NOT warn-dropped) →
+    // the goal advances to Deliver. This delta arriving is the proof the dead goal-tier path is shut
+    // (and that the goal reviewer consumed its kickoff — otherwise it would never emit the verdict).
+    await_delta(&mut ws, |e| match e {
+        EventKind::GoalPhaseSet { goal: g, phase } if *g == goal => {
+            (*phase == LifecyclePhase::Deliver).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    // Delivery (configured + opted out) completes the goal.
+    await_delta(&mut ws, |e| match e {
+        EventKind::ConditionEmitted {
+            kind: ConditionKind::GoalComplete,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    server.shutdown().await;
+}
+
 /// **Posture has one home and replay is safe by construction**: a project whose `.orc/config` sets
 /// YOLO is created (the loader emits `ProjectConfigResolved` after `ProjectCreated` in the total
 /// order; the `autonomy` column is its projection), the daemon restarts over the same store, and
