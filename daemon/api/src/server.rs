@@ -30,7 +30,8 @@ use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, FleetState, GitO
 use orc_protocol::domain::{
     AgentCommand, AgentObservation, AgentRole, BeadId, CommandKind, ConditionKind, DomainSignal,
     EntityCommand, EntityRef, EventKind, GateKind, GoalId, Harness, IdempotencyKey, LifecyclePhase,
-    LivenessFact, PersonaRef, Plan, ProjectId, PromptAnswer, RunId, RunState, WorkerSignal,
+    LivenessFact, PersonaRef, Plan, PlanMode, ProjectId, PromptAnswer, RunId, RunState,
+    WorkerSignal,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
@@ -1492,6 +1493,21 @@ fn present_synthesized_plan<H: AgentHost>(
     }
 }
 
+/// Auto-detect the planning **mode** (design spec §14 / 3b §2.2) from the goal's planning seed: an
+/// empty seed → `Draft` (compose from scratch); a multi-line, structured seed reads as a pasted plan →
+/// `Critique`; otherwise a single direction → `Extend`.
+fn detect_plan_mode(seed: &str) -> orc_protocol::domain::PlanMode {
+    use orc_protocol::domain::PlanMode;
+    let trimmed = seed.trim();
+    if trimmed.is_empty() {
+        PlanMode::Draft
+    } else if trimmed.lines().filter(|l| !l.trim().is_empty()).count() >= 3 {
+        PlanMode::Critique
+    } else {
+        PlanMode::Extend
+    }
+}
+
 /// The 3b **default-five** board roster — applied when a project configures no `[board] roster` (the
 /// resolved roster defaults empty). Each member's persona stem resolves via `PersonaRef::Named`.
 fn default_board() -> Vec<crate::config::BoardMember> {
@@ -1539,11 +1555,23 @@ fn launch_roster<H: AgentHost>(
     let budget = inner.engine.orch.board_launch_budget(&project);
     let k = roster.len().min(budget);
     let on = EntityRef::Goal(goal.clone());
+    // §2.2 — the goal's name is its **planning seed**; auto-detect the Draft/Extend/Critique mode from
+    // it and deliver the seed to each member at launch (Extend/Critique receive their input, not blind).
+    let seed = inner.engine.orch.goal_name(goal).unwrap_or_default();
+    let seed_framing = match detect_plan_mode(&seed) {
+        PlanMode::Draft => {
+            "There is no prior plan or direction — compose one from scratch.".to_owned()
+        }
+        PlanMode::Extend => format!("Build on this direction (do not start from scratch):\n{seed}"),
+        PlanMode::Critique => {
+            format!("Critique this pasted plan from your discipline (do not re-author it):\n{seed}")
+        }
+    };
     for member in roster.iter().take(k) {
         let kickoff = format!(
-            "You are **{}** on the Architecture Board for this goal. Deliberate on the plan from your \
-             discipline, post your position and one structured critique of the others, then stop — the \
-             Captain reads the board's output and synthesizes the plan.",
+            "You are **{}** on the Architecture Board for this goal.\n\nGoal: {seed}\n\n{seed_framing}\n\n\
+             Deliberate from your discipline, post your position and one structured critique of the \
+             others, then stop — the Captain reads the board's output and synthesizes the plan.",
             member.name
         );
         let label = format!("board member {} for goal {}", member.name, goal.as_str());

@@ -13,7 +13,7 @@ competing source.
 | [004](ADR-004-parametric-supervised-worker.md) | Parametric supervised-worker protocol | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, both tiers); production half in `agent-domain-signals` (M1) |
 | [005](ADR-005-lifecycle-phases-as-data.md) | Lifecycle phases as data | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, generic rail) |
 | [006](ADR-006-liveness-facts-vs-health-policy.md) | Supervision liveness-facts vs engine health-policy | **Accepted** | `agent-test-harness` |
-| [007](ADR-007-cost-bounded-context.md) | Cost as a bounded context | Proposed | cost capability (Phase 3); its `BudgetConfig` slice defined by `config-resolution` (M1) |
+| [007](ADR-007-cost-bounded-context.md) | Cost as a bounded context | **Accepted** | `cost` + `dispatch` (Phase 3c — realized: the `Run→…→Workspace` rollup + budget-pause-as-condition) |
 | [008](ADR-008-anti-slop-typed-primitives.md) | Anti-slop as enforceable typed primitives | Proposed | design system (Phase 4) |
 | [009](ADR-009-shared-core-two-shells.md) | Shared core + two responsive shells | Proposed | shell (Phase 4) |
 | [010](ADR-010-backend-language-rust.md) | Backend language = Rust | **Accepted** | `workspace-foundation` |
@@ -21,6 +21,7 @@ competing source.
 | [012](ADR-012-layered-react-storybook-first.md) | Layered React + Storybook-first | Proposed | app (Phase 4) |
 | [013](ADR-013-per-harness-strategies-tmux-lifecycle.md) | Per-harness state strategies + tmux lifecycle | **Accepted** | `agent-test-harness` |
 | [014](ADR-014-direct-cutover-no-v1-survivors.md) | Direct-cutover + no-v1-survivors gate | **Accepted** | `clean-slate-cutover` |
+| [015](ADR-015-co-planning-board-state-machine.md) | The co-planning Architecture Board state machine | **Accepted** | `co-planning-board` (Phase 3b) |
 
 Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
 their specs are implemented and verified (see the change `tasks.md` §7). Phase 2 accepted ADR-001 and

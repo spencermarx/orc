@@ -243,6 +243,11 @@ impl OrchestrationState {
     pub fn goal_phase(&self, goal: &GoalId) -> Option<LifecyclePhase> {
         self.goals.get(goal).map(|g| g.phase)
     }
+    /// A goal's human name — its **planning input/seed** (3b): the edge delivers it to the board
+    /// members at launch and auto-detects the Draft/Extend/Critique mode from it.
+    pub fn goal_name(&self, goal: &GoalId) -> Option<String> {
+        self.goals.get(goal).map(|g| g.name.clone())
+    }
     /// Whether a condition is open on an entity (for assertions).
     pub fn condition_open(&self, project: &ProjectId, kind: ConditionKind, on: &EntityRef) -> bool {
         self.is_open(project, kind, on)

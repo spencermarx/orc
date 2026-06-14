@@ -1,16 +1,46 @@
 # ADR-007: Cost as a bounded context
 
-- **Status:** Proposed
-- **Source of truth:** the `cost` capability spec (lands in Phase 3)
-- **Supplements:** [high-level plan §5.3](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
+- **Status:** Accepted — **realized in Phase 3c** (`add-rewrite-phase-3c-cost`)
+- **Source of truth:** the [`cost` spec](../../openspec/specs/cost/spec.md) +
+  [`dispatch` spec](../../openspec/specs/dispatch/spec.md)
+- **Supplements:** [high-level plan §5.3 / §27](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
 
 ## Context
 Cost telemetry has its own grain, idempotency, and availability semantics that should not leak into
 the core engine.
 
 ## Decision
-Keep cost as its **own bounded context** (`cost/`): a `session → bead → goal` FK rollup chain,
-restart-idempotent ingestion, and availability typed as a `Known | Estimated | Unavailable` union.
+Keep cost as its **own bounded context** (`cost/`): an FK rollup chain, restart-idempotent ingestion,
+and availability typed as a `Known | Estimated | Unavailable` union.
+
+## Realization (Phase 3c — three re-grounded premises corrected)
+- **The rollup chain is `Run → Bead → Goal → Project → Workspace`** (not `session → bead → goal`):
+  `RunId` is the leaf, the chain terminates at the **Workspace** (the monthly-cap level). `orc-cost`
+  is **protocol-only** pure logic (`aggregate` + `evaluate`); the persisted `cost_turn` leaf and the
+  `SUM` rollups (up `run_binding.project_id → project.workspace`) are the store's; the wiring is the
+  shell's — cost never imports the engine and never blocks the pure fold.
+- **Cost rides the deployed observation channel, persisted (v6→v7), restart-idempotent.** A new typed
+  `CostObserved` fact is classified by the supervisor off the **same transcript** liveness reads
+  (`CostSource::Transcript`; cost opens no second harness reader). The `cost_turn(run, turn_index, …)`
+  **primary key** is the idempotency backstop — a re-read transcript after a restart never
+  double-counts. Availability is the honest union (`Unavailable` carries **no** number — never a
+  fabricated `$0`).
+- **A budget cap is an open `ESCALATION` condition with a typed `cause`, enforced by a `ready()`
+  circuit-breaker — NOT a `GateKind`.** This is the most subtle decision and is recorded below.
+
+## Budget pause = an open condition with an autonomous release (NOT a `GateKind`)
+A budget cap pauses dispatch as an **open `ESCALATION{cause:Budget}` condition** on the scope
+(`EntityRef::Project|Workspace`); `ready()` gains a **scope-level circuit-breaker** consulting it
+(evaluated before the per-bead slot loop), **composing with** — not replacing — M2's per-bead
+`GateKind::Dispatch` withhold. It is deliberately **not** a `GateKind::Budget` (`GATE_KINDS` stays 5)
+because the **release semantics differ**: a budget clears **autonomously** (cost re-evaluates spend
+vs the new-month/raised cap → emits `BudgetCleared` → the engine `ResolveCondition`s it via
+`EscalationHandled`), **never** by a human `Approve` — and it is **per-scope**, which would collide
+with M2's at-most-one-gate-per-entity invariant. The typed `cause` (a `protocol`-side `ConditionCause`,
+the wire/store projection of the engine's `SafetyTrigger` — the engine type never leaks into
+`protocol`) is persisted (`condition.cause`, v7) so the pause survives a restart (hydration rebuilds
+the open condition + its cause before the boot `EvaluateReady`). `CONDITION_KINDS` stays **9** — the
+cause is a separate typed projection, not a 10th kind.
 
 ## Seam (config resolution — M1)
 The context's **budget inputs now exist**: the
