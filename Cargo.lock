@@ -683,6 +683,7 @@ dependencies = [
  "anyhow",
  "axum",
  "futures-util",
+ "orc-cost",
  "orc-engine",
  "orc-protocol",
  "orc-store",

@@ -268,9 +268,12 @@ exhaustively testable without I/O. Effects live only in `supervisor/` and `api/`
   the **condition resolution key** binding emit↔resolve; SQLite operational envelope (WAL,
   `synchronous=NORMAL` + its power-loss window, backup cadence, boot integrity-check, a migration tool
   for **both** write model and any read models).
-- **Cost is its own bounded context** (`cost/`, ADR-007), subscribing to entity events: a `session→bead→
-  goal` FK rollup chain, **restart-idempotent ingestion** (don't double-count re-read transcripts), and
-  availability typed as a **`Known | Estimated | Unavailable` union**, never a nullable float.
+- **Cost is its own bounded context** (`cost/`, ADR-007), consuming typed cost facts off the observation
+  channel: a **`Run → Bead → Goal → Project → Workspace`** FK rollup chain (workspace = the monthly-cap
+  level), **persisted + restart-idempotent ingestion** (rides the deployed per-run signal cursor; per-turn
+  unique-constraint backstop), availability typed as a **`Known | Estimated | Unavailable` union** (never a
+  nullable float), and budget enforcement as an **open `ESCALATION{cause:Budget}` condition** a
+  `ready()` circuit-breaker consults (autonomous release; not a `GateKind`).
 
 ### 5.4 The wire protocol — `api/` + `protocol/`
 - **Derived from the domain model (§6), not invented first (board: don't freeze enums over an unmodeled
@@ -375,9 +378,11 @@ Authored as **Phase 0's twin of the wire contract** (board BLOCKER): the contrac
 - **Lifecycle phases as data (ADR-005):** the 8-phase rail is a configurable data structure (spec §24
   says "configurable"), even though v1 instantiates the one default list.
 - **The co-planning Architecture Board is a first-class, fully-designed state machine (board BLOCKER —
-  it is novel, with no v1 prior art):** roster management, "deliberate-to-consensus then present," the
-  feedback→re-spin loop, plan.md/plan.json companion artifacts, decision-points rail, approve→internal
-  decomposition. This is the riskiest *new* domain concept and gets dedicated modeling.
+  it is novel, with no v1 prior art):** roster management, **one bounded critique round → Captain
+  synthesis → present** (the 3b-hardened shape of "deliberate then present"), the feedback→re-spin loop,
+  plan.md/plan.json companion artifacts (plan.json is the versioned value, plan.md its rendering),
+  decision-points rail, the **`GateKind::Plan` withhold**, approve-by-version→internal decomposition. This
+  is the riskiest *new* domain concept and gets dedicated modeling (see the canonical `co-planning-board` spec).
 - **Review loop:** bounded rounds (default 3) → escalate; dev-review always-on, goal-review opt-in;
   the **orchestrator** judges pass/fail (not the reviewer). **Round counter is an authoritative column —
   at both tiers** (the bead round since Phase 2; the goal round lands with the goal-review gate, M2).
@@ -553,12 +558,17 @@ availability union, restart-idempotent FK rollups, budgets→pause/escalate). *t
 table-driven policy suite; the deterministic phase transitions; cost grain + idempotency key.
 *Post-3a execution wave (OpenSpec is the canonical record):* `complete-live-execution-path` ✓ →
 `wire-agent-domain-signals` ✓ ∥ `add-config-resolution` ✓ (= **M1**, the headless golden path, green) →
-`add-goal-review-gate` (M2 — the GOAL_REVIEW involve gate + **durable gates-as-data** (`withheld` via the
+`add-goal-review-gate` ✓ (M2 — the GOAL_REVIEW involve gate + **durable gates-as-data** (`withheld` via the
 seam) + the durable goal round + the live goal-tier verdict binding) → **`add-restart-and-resume-
-continuity`** (boot **hydrates** the orchestration state from the durable record — consuming M2's
+continuity`** ✓ (boot **hydrates** the orchestration state from the durable record — consuming M2's
 gate/round records, hence the ordering — and reconciles it with the live fleet so a mid-goal restart
 continues the goal; per-`(project, topic)` WS resume completes the deployed wire-protocol requirement for
-every project — both MUST land before 3b's long-running deliberations) → 3b (board) ∥ 3c (cost).
+every project) → **3b (board) ✓ ∥ 3c (cost) ✓** — the LAST backend changes before Phase 4, **both archived**; the two
+forks (3b's plan→fold seam + cap accounting) were resolved by a multi-persona architecture-board
+deliberation (ADR-015). 3b's PLAN gate = a `GateKind::Plan` withhold on M2's gates-as-data (the Captain
+synthesizes a versioned `plan.json` the fold holds; approve-by-version → edge decomposition); 3c's
+budget-pause = an open `ESCALATION{cause:Budget}` circuit-breaker `ready()` consults, **not** a
+`GateKind` (autonomous release; the deployed no-op fixed). **Backend complete → Phase 4 (frontend).**
 
 **Phase 4 — Design system + shell + WS client (frontend).** Tailwind v4 `@theme` + `cva` port; the
 **enforceable anti-slop primitives** + lint/visual gates; component primitives (status atoms, terminal
