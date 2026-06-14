@@ -3,8 +3,8 @@
 //! derived from that entity's kind, never a per-tier branch (ADR-004).
 
 use orc_protocol::domain::{
-    AgentRole, BeadId, ConditionKind, DomainStatusKind, EntityRef, FoundKind, GoalId, LifecyclePhase,
-    ProjectId, RunId, WorkerSignal,
+    AgentRole, BeadId, ConditionKind, DomainStatusKind, EntityRef, FoundKind, GoalId,
+    LifecyclePhase, ProjectId, RunId, WorkerSignal,
 };
 
 use crate::fold::{EngineCommand, GitOp};
@@ -134,7 +134,12 @@ fn goal_signal(
         // The goal reports done upward — the project orchestrator surfaces completion (FYI).
         WorkerSignal::NeedsReview | WorkerSignal::Completed => {
             if !orch.is_open(&project, ConditionKind::GoalComplete, &on) {
-                vec![emit_condition(&project, ConditionKind::GoalComplete, on, None)]
+                vec![emit_condition(
+                    &project,
+                    ConditionKind::GoalComplete,
+                    on,
+                    None,
+                )]
             } else {
                 vec![]
             }
@@ -179,10 +184,14 @@ fn other_signal(
     };
     match signal {
         WorkerSignal::Working | WorkerSignal::NeedsReview | WorkerSignal::Completed => vec![],
-        WorkerSignal::Question { text } if !orch.is_open(&project, ConditionKind::Question, &on) => {
+        WorkerSignal::Question { text }
+            if !orch.is_open(&project, ConditionKind::Question, &on) =>
+        {
             safety_net(&project, &on, SafetyTrigger::Question { text })
         }
-        WorkerSignal::Blocked { reason } if !orch.is_open(&project, ConditionKind::Blocked, &on) => {
+        WorkerSignal::Blocked { reason }
+            if !orch.is_open(&project, ConditionKind::Blocked, &on) =>
+        {
             safety_net(&project, &on, SafetyTrigger::Blocked { reason })
         }
         WorkerSignal::Found { detail, .. } => {

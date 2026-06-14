@@ -35,7 +35,7 @@ use std::collections::BTreeMap;
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutoResolveTrigger, BeadId, CommandKind, ConditionKind,
     DomainStatusKind, EntityCommand, EntityRef, GateKind, GoalId, InvolveChoice, InvolveOverrides,
-    LifecyclePhase, ProjectId, RunId,
+    LifecyclePhase, Plan, ProjectId, RunId,
 };
 
 use crate::config::{Hook, InvolveGate, OrchestrationConfig};
@@ -54,6 +54,7 @@ mod worker;
 
 // The public sub-fold entrypoints — the fold ingress (`crate::fold`) dispatches `EngineEvent` arms to
 // these by their `orchestration::*` path; the names are unchanged from the pre-decomposition module.
+pub use board::{board_launched, board_member_ended, plan_edited, plan_synthesized};
 pub use dispatch::ready;
 pub use gates::{agent_dead, approve, budget_exceeded, resume};
 pub use hydration::{HydratedBead, HydratedGoal, Hydration};
@@ -103,6 +104,17 @@ pub(crate) struct GoalOrch {
     pub(crate) goal_review_verdict_passed: bool,
     /// True once GOAL_COMPLETE has fired (so completion is emitted exactly once).
     pub(crate) delivered: bool,
+    /// The co-planning board's synthesized plan (3b) — the **held value** decomposition reads (fold
+    /// -pure), not a denormalized twin of `plan.json`. `None` until the Captain first presents.
+    pub(crate) plan: Option<Plan>,
+    /// The **fold-authoritative** plan version (monotonic per goal; mirrors `goal_review_round`),
+    /// bumped on each synthesis/edit. `Approve{plan_version}` must name exactly this or it is rejected
+    /// as stale.
+    pub(crate) plan_version: u32,
+    /// The count of live `BoardMember` runs inhabiting this goal (set by `BoardLaunched`, decremented
+    /// by `BoardMemberEnded`, zeroed at the present). The unified worker cap sums this across a
+    /// project's goals; identity lives at the edge (reaped via `run_binding.role`).
+    pub(crate) board_members_live: usize,
 }
 
 /// One bead's orchestration state — the read model the fold reasons over.
@@ -221,6 +233,21 @@ impl OrchestrationState {
     /// A goal's read-model goal-review round (the projection of the authoritative column).
     pub fn goal_review_round(&self, goal: &GoalId) -> Option<u32> {
         self.goals.get(goal).map(|g| g.goal_review_round)
+    }
+
+    /// How many board members the edge may admit for a goal's project right now: the per-project
+    /// worker cap minus the **unified** active-run count (engineers + already-live board members), so
+    /// the co-planning board converges over only the admitted subset when the roster exceeds capacity
+    /// (3b's cap-subset promise, computed where the cap + counts live — the fold).
+    pub fn board_launch_budget(&self, project: &ProjectId) -> usize {
+        let cap = config_for(self, project).max_workers as usize;
+        cap.saturating_sub(dispatch::active_runs(self, project))
+    }
+
+    /// The harness a project's runs launch on (the resolved `OrchestrationConfig` slice) — the edge
+    /// reads it to launch board members on the same harness the fold launches engineers on.
+    pub fn project_harness(&self, project: &ProjectId) -> orc_protocol::domain::Harness {
+        config_for(self, project).harness
     }
 }
 
@@ -505,7 +532,10 @@ pub(crate) fn compose_brief(bead: &BeadOrch, goal: &str, config: &OrchestrationC
         out.push_str(setup.text());
         out.push_str("\n\n");
     }
-    out.push_str(&format!("## Assignment\nGoal: {goal}\nBead: {}\n", bead.title));
+    out.push_str(&format!(
+        "## Assignment\nGoal: {goal}\nBead: {}\n",
+        bead.title
+    ));
     if !bead.description.trim().is_empty() {
         out.push_str("\n## Description\n");
         out.push_str(&bead.description);
@@ -528,7 +558,9 @@ pub(crate) fn compose_brief(bead: &BeadOrch, goal: &str, config: &OrchestrationC
 pub(crate) fn review_brief(config: &OrchestrationConfig) -> String {
     match &config.dev_review {
         Some(instructions) => format!("## Review instructions\n{}", instructions.text()),
-        None => "Review the diff for correctness, tests, conventions, edge cases, and scope.".to_owned(),
+        None => {
+            "Review the diff for correctness, tests, conventions, edge cases, and scope.".to_owned()
+        }
     }
 }
 

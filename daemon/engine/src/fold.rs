@@ -14,8 +14,8 @@
 use std::collections::BTreeMap;
 
 use orc_protocol::domain::{
-    AgentRole, BeadId, CommandKind, EntityRef, EventKind, GoalId, Harness, LivenessFact, ProjectId,
-    RunId, RunState, WorkerSignal,
+    AgentRole, BeadId, CommandKind, EntityRef, EventKind, GoalId, Harness, LivenessFact, Plan,
+    ProjectId, RunId, RunState, WorkerSignal,
 };
 
 use crate::orchestration::{self, OrchestrationState};
@@ -318,6 +318,37 @@ pub enum EngineEvent {
         plan_version: Option<u32>,
         now_ms: u64,
     },
+
+    // ── Phase 3b: the co-planning board ──────────────────────────────────────────────────────────
+    /// The board's **Captain** synthesized a plan: the edge parsed `{project}/.orc/goals/<goal>/
+    /// plan.json` on the Captain's Plan-phase completion `WorkerSignal` (no new `DomainSignal` arm)
+    /// and produced this. The fold version-bumps + holds the plan, writes the artifact
+    /// (`PlanArtifact`), reaps the deliberated board (`ReapBoard`), and runs the **present** (withhold
+    /// `GateKind::Plan` if planning involvement pauses, else proceed to Decompose).
+    PlanSynthesized {
+        goal: GoalId,
+        plan: Plan,
+        now_ms: u64,
+    },
+    /// A direct user edit to the plan (a **named** edge producer re-read the on-disk plan; never a
+    /// filesystem watcher of Orc's own writes). Re-spins to a new version and re-emits the artifact;
+    /// does **not** release the withheld Plan gate.
+    PlanEdited {
+        goal: GoalId,
+        plan: Plan,
+        now_ms: u64,
+    },
+    /// The edge launched `count` board members onto the goal (the roster expansion result — the edge
+    /// resolved the roster + the default-five fallback under the unified worker cap).
+    BoardLaunched {
+        goal: GoalId,
+        count: usize,
+        now_ms: u64,
+    },
+    /// A board member ended (Dead/reaped) mid-deliberation. The edge **forks** this from `AgentDead`
+    /// for an ephemeral `BoardMember` so it is **excluded** (a pure cap decrement), never escalated —
+    /// the Captain synthesizes from the survivors.
+    BoardMemberEnded { goal: GoalId, now_ms: u64 },
 }
 
 /// A typed output of the fold — an effect for the imperative shell (supervisor/api/store/git) to
@@ -343,6 +374,28 @@ pub enum EngineCommand {
     /// Ask the shell to run the deployed `WorkTracking::ready` query and feed back the result so the
     /// engine can dispatch newly-ready beads (it never re-implements the query).
     EvaluateReady { project: ProjectId },
+
+    // ── Phase 3b: the co-planning board (write-only/edge-expansion effects; the fold names them) ───
+    /// Write the plan artifacts at the goal's stable project-relative path: `plan.json` (the value)
+    /// and `plan.md` (a deterministic `render(value)` — no twin sync). A **write-only** edge effect,
+    /// a sibling of [`Self::Git`]; the fold performs no file I/O.
+    PlanArtifact { goal: GoalId, plan: Plan },
+    /// Expand the co-planning roster and launch the board members onto the goal. The edge resolves
+    /// `ResolvedConfig.roster` (with the 3b default-five fallback), admits `min(roster, slots)` under
+    /// the unified worker cap, launches each as a `BoardMember` (`PersonaRef::Named` + the mode seed),
+    /// and feeds back [`EngineEvent::BoardLaunched`]. Roster-as-config never enters the fold.
+    LaunchRoster { goal: GoalId },
+    /// Reap the goal's live board members — the edge enumerates them by `run_binding.role` and halts
+    /// each pane (orphan-free teardown at the present and on restart). Identity lives at the edge; the
+    /// fold tracks only a count.
+    ReapBoard { goal: GoalId },
+    /// Materialize the approved plan's bead graph at the edge: create one bead per [`PlannedBead`]
+    /// (carrying its **real** `description`/`acceptance_criteria`) and wire the dependency edges by
+    /// resolving each plan-local `key` to the store-**minted** `BeadId`. Decomposition is an edge
+    /// expansion (a sibling of [`Self::LaunchRoster`]) precisely because `CreateBead`'s id is minted
+    /// store-side — the fold cannot wire `AddBeadDependency` by an id it never sees; it hands over the
+    /// fold-held plan value (pure) and decides the phase advance to Dispatch separately.
+    DecomposePlan { goal: GoalId, plan: Plan },
 }
 
 /// The pure fold. No I/O: it returns the next state and the effects to perform, nothing more. One
@@ -410,6 +463,20 @@ pub fn fold(state: &EngineState, event: EngineEvent) -> (EngineState, Vec<Engine
             plan_version,
             now_ms,
         } => orchestration::approve(&mut next.orch, on, plan_version, now_ms),
+        EngineEvent::PlanSynthesized { goal, plan, now_ms } => {
+            orchestration::plan_synthesized(&mut next.orch, goal, plan, now_ms)
+        }
+        EngineEvent::PlanEdited { goal, plan, now_ms } => {
+            orchestration::plan_edited(&mut next.orch, goal, plan, now_ms)
+        }
+        EngineEvent::BoardLaunched {
+            goal,
+            count,
+            now_ms,
+        } => orchestration::board_launched(&mut next.orch, goal, count, now_ms),
+        EngineEvent::BoardMemberEnded { goal, now_ms } => {
+            orchestration::board_member_ended(&mut next.orch, goal, now_ms)
+        }
     };
     (next, commands)
 }

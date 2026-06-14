@@ -2,12 +2,42 @@
 //! cap surface `CAPACITY` and stay queued. Under an Interactive posture a ready bead is withheld as a
 //! `GateKind::Dispatch` gate before launching.
 
-use orc_protocol::domain::{AgentRole, ConditionKind, DomainStatusKind, EntityRef, GateKind, ProjectId};
+use orc_protocol::domain::{
+    AgentRole, ConditionKind, DomainStatusKind, EntityRef, GateKind, ProjectId,
+};
 
 use crate::config::OrchestrationConfig;
 use crate::fold::{EngineCommand, GitOp};
 
 use super::{config_for, emit_condition, launch, withhold, OrchestrationState};
+
+/// The **unified** count of active runs against a project (3b): engineers-on-beads PLUS live
+/// co-planning board members inhabiting this project's goals — so a deliberating board counts against
+/// the same per-project worker cap, and the cap-subset behaviour has a real mechanism. A bead is
+/// active while dispatched/assigned OR holding a withheld dispatch gate and not yet Done (a withheld
+/// gate holds its slot, so re-evaluation neither double-withholds nor over-launches).
+pub(crate) fn active_runs(orch: &OrchestrationState, project: &ProjectId) -> usize {
+    let bead_active = orch
+        .beads
+        .iter()
+        .filter(|(id, b)| {
+            b.project == *project
+                && b.status != DomainStatusKind::Done
+                && (b.dispatched
+                    || b.assignee.is_some()
+                    || orch
+                        .withheld_gate(project, &EntityRef::Bead((*id).clone()))
+                        .is_some())
+        })
+        .count();
+    let board_active: usize = orch
+        .goals
+        .values()
+        .filter(|g| g.project == *project)
+        .map(|g| g.board_members_live)
+        .sum();
+    bead_active + board_active
+}
 
 /// Dispatch the deployed `ready` set under **this project's** worker cap (read from its resolved
 /// `OrchestrationConfig` via `config_for` — one home, never a fleet singleton, so two projects with
@@ -25,23 +55,7 @@ pub fn ready(
     // The dispatch gate (default Ask): under an Interactive posture a ready bead is **withheld** as a
     // `GateKind::Dispatch` gate before launching (the deployed Approve-dispatch requirement, wired).
     let dispatch_pauses = config.gate_pauses(config.gates.dispatch);
-    // The project's active engineers: beads of THIS project that are dispatched/assigned OR holding a
-    // withheld dispatch gate, and not yet done — the per-project count the cap is measured against
-    // (a withheld gate holds its slot, so re-evaluation neither double-withholds nor over-launches).
-    let active = orch
-        .beads
-        .iter()
-        .filter(|(id, b)| {
-            b.project == project
-                && b.status != DomainStatusKind::Done
-                && (b.dispatched
-                    || b.assignee.is_some()
-                    || orch
-                        .withheld_gate(&project, &EntityRef::Bead((*id).clone()))
-                        .is_some())
-        })
-        .count();
-    let mut slots = cap.saturating_sub(active);
+    let mut slots = cap.saturating_sub(active_runs(orch, &project));
     let mut cmds = vec![];
     let mut over_cap = false;
     for bead in beads {

@@ -11,8 +11,57 @@ use orc_engine::{
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionId, ConditionKind,
     DomainStatusKind, EntityCommand, EntityRef, EventKind, FoundKind, GateKind, GoalId, Harness,
-    LifecyclePhase, ProjectId, RunId, WorkerSignal,
+    LifecyclePhase, Plan, PlanMode, PlannedBead, ProjectId, RunId, WorkerSignal,
 };
+
+// ── Phase 3b board helpers ────────────────────────────────────────────────────────────────────────────
+
+/// A plan fixture: each `(key, deps)` becomes a `PlannedBead` with real (non-empty) detail.
+fn plan_v(beads: &[(&str, &[&str])]) -> Plan {
+    Plan {
+        version: 0, // the fold overwrites this with its authoritative version
+        mode: PlanMode::Draft,
+        beads: beads
+            .iter()
+            .map(|(key, deps)| PlannedBead {
+                key: (*key).to_owned(),
+                title: format!("bead {key}"),
+                description: format!("do {key}"),
+                acceptance_criteria: format!("{key} is done"),
+                depends_on: deps.iter().map(|d| (*d).to_owned()).collect(),
+            })
+            .collect(),
+        decision_points: vec![],
+    }
+}
+
+fn plan_synth(plan: Plan) -> EngineEvent {
+    EngineEvent::PlanSynthesized {
+        goal: gid(),
+        plan,
+        now_ms: 0,
+    }
+}
+
+fn emits_launch_roster(cmds: &[EngineCommand]) -> bool {
+    cmds.iter()
+        .any(|c| matches!(c, EngineCommand::LaunchRoster { .. }))
+}
+
+fn emits_decompose(cmds: &[EngineCommand]) -> bool {
+    cmds.iter()
+        .any(|c| matches!(c, EngineCommand::DecomposePlan { .. }))
+}
+
+fn emits_plan_artifact(cmds: &[EngineCommand]) -> bool {
+    cmds.iter()
+        .any(|c| matches!(c, EngineCommand::PlanArtifact { .. }))
+}
+
+fn emits_reap_board(cmds: &[EngineCommand]) -> bool {
+    cmds.iter()
+        .any(|c| matches!(c, EngineCommand::ReapBoard { .. }))
+}
 
 // ── Fixtures ──────────────────────────────────────────────────────────────────────────────────────────
 
@@ -1229,8 +1278,10 @@ fn investigate_launches_a_scout_from_phase_data() {
 }
 
 #[test]
-fn the_plan_involve_gate_raises_plan_review_unless_opted_out() {
-    // Default involve_in_plan = Always → entering Plan raises PLAN_REVIEW.
+fn entering_plan_launches_the_board_not_a_plan_review_condition() {
+    // 3b direct cutover: entering Plan launches the co-planning **board roster** (as phase data, no
+    // `if phase == Plan` branch) — it does NOT raise PLAN_REVIEW on bare entry (the deployed
+    // condition-only Plan path is deleted; PLAN_REVIEW now surfaces at the *present*).
     let s = seeded(cfg(), LifecyclePhase::Build, &[]);
     let (_, cmds) = fold(
         &s,
@@ -1239,22 +1290,175 @@ fn the_plan_involve_gate_raises_plan_review_unless_opted_out() {
             phase: LifecyclePhase::Plan,
         }),
     );
-    assert!(emits_condition(&cmds, ConditionKind::PlanReview));
+    assert!(emits_launch_roster(&cmds), "the board roster launches");
+    assert!(
+        !emits_condition(&cmds, ConditionKind::PlanReview),
+        "no PLAN_REVIEW on bare Plan entry — it surfaces at the present"
+    );
+}
 
-    // Opt out → no PLAN_REVIEW pause.
-    let config = OrchestrationConfig {
+#[test]
+fn a_synthesized_plan_presents_a_durable_plan_gate_unless_opted_out() {
+    // Involve-on (default Always): the present writes the artifact, reaps the board, and withholds a
+    // durable GateKind::Plan (surfacing PLAN_REVIEW) — only Approve releases it.
+    let s = seeded(cfg(), LifecyclePhase::Plan, &[]);
+    let (_, cmds) = fold(&s, plan_synth(plan_v(&[("a", &[])])));
+    assert!(emits_plan_artifact(&cmds), "the artifact is written");
+    assert!(emits_reap_board(&cmds), "the deliberated board is reaped");
+    assert!(
+        emits_withhold(&cmds, GateKind::Plan),
+        "the durable Plan gate is withheld"
+    );
+    assert!(
+        emits_condition(&cmds, ConditionKind::PlanReview),
+        "the paired PLAN_REVIEW surfaces"
+    );
+    assert!(!emits_decompose(&cmds), "no decomposition before approval");
+
+    // Involve-off (YOLO): the present proceeds straight to decomposition + Dispatch, no withhold.
+    let yolo = OrchestrationConfig {
         involve_in_plan: InvolveGate::Never,
         ..cfg()
     };
-    let s2 = seeded(config, LifecyclePhase::Build, &[]);
-    let (_, cmds2) = fold(
-        &s2,
-        act(EventKind::GoalPhaseSet {
-            goal: gid(),
-            phase: LifecyclePhase::Plan,
-        }),
+    let s2 = seeded(yolo, LifecyclePhase::Plan, &[]);
+    let (_, cmds2) = fold(&s2, plan_synth(plan_v(&[("a", &[])])));
+    assert!(
+        !emits_withhold(&cmds2, GateKind::Plan),
+        "no withhold under YOLO"
     );
-    assert!(!emits_condition(&cmds2, ConditionKind::PlanReview));
+    assert!(emits_decompose(&cmds2), "YOLO decomposes the plan directly");
+    assert!(emits_set_goal_phase(&cmds2, LifecyclePhase::Dispatch));
+}
+
+#[test]
+fn a_stale_plan_approval_is_rejected_a_current_one_decomposes() {
+    // Present version 1 (involve-on → withheld Plan gate), settle the durable gate.
+    let s = seeded(cfg(), LifecyclePhase::Plan, &[]);
+    let (after, present) = fold(&s, plan_synth(plan_v(&[("a", &[]), ("b", &["a"])])));
+    let s = settle(after, &pid(), &present);
+    assert_eq!(
+        s.orch.gate_withheld(&pid(), &EntityRef::Goal(gid())),
+        Some(GateKind::Plan)
+    );
+
+    // A stale-version Approve (naming v0) is rejected — the gate stays withheld, nothing decomposes.
+    let (_, stale) = fold(
+        &s,
+        EngineEvent::Approve {
+            on: EntityRef::Goal(gid()),
+            plan_version: Some(0),
+            now_ms: 0,
+        },
+    );
+    assert!(stale.is_empty(), "a stale plan approval emits nothing");
+
+    // The current-version Approve releases the gate (resolving PLAN_REVIEW) + decomposes + Dispatch.
+    let (_, approved) = fold(
+        &s,
+        EngineEvent::Approve {
+            on: EntityRef::Goal(gid()),
+            plan_version: Some(1),
+            now_ms: 0,
+        },
+    );
+    assert!(emits_release(&approved, GateKind::Plan));
+    assert!(
+        emits_decompose(&approved),
+        "the approved version decomposes"
+    );
+    assert!(emits_set_goal_phase(&approved, LifecyclePhase::Dispatch));
+}
+
+#[test]
+fn plan_feedback_respins_to_a_new_version_without_releasing_the_gate() {
+    let s = seeded(cfg(), LifecyclePhase::Plan, &[]);
+    let (after, present) = fold(&s, plan_synth(plan_v(&[("a", &[])])));
+    let s = settle(after, &pid(), &present);
+    // A direct plan edit re-spins to a NEW version (artifact re-emitted) and does NOT release the gate.
+    let (after_edit, edited) = fold(
+        &s,
+        EngineEvent::PlanEdited {
+            goal: gid(),
+            plan: plan_v(&[("a", &[]), ("c", &[])]),
+            now_ms: 0,
+        },
+    );
+    assert!(emits_plan_artifact(&edited), "the new version re-renders");
+    assert!(
+        !emits_release(&edited, GateKind::Plan),
+        "feedback never releases the Plan gate"
+    );
+    // The version advanced to 2 (still withheld) — so the old Approve{1} is now stale (rejected).
+    let (_, stale) = fold(
+        &after_edit,
+        EngineEvent::Approve {
+            on: EntityRef::Goal(gid()),
+            plan_version: Some(1),
+            now_ms: 0,
+        },
+    );
+    assert!(stale.is_empty(), "the superseded version is rejected");
+}
+
+#[test]
+fn board_members_count_against_the_unified_cap_and_a_dead_member_is_excluded() {
+    // YOLO so a freed slot actually launches an engineer (the dispatch gate doesn't withhold).
+    let cap2 = OrchestrationConfig {
+        max_workers: 2,
+        ..yolo_cfg()
+    };
+    let s = seeded(cap2, LifecyclePhase::Plan, &["b1"]);
+    // Two board members launched → the unified active count is 2 (= the cap).
+    let (s, _) = fold(
+        &s,
+        EngineEvent::BoardLaunched {
+            goal: gid(),
+            count: 2,
+            now_ms: 0,
+        },
+    );
+    // A ready bead cannot dispatch — the live board fills the cap (Capacity, no engineer launch).
+    let (_, throttled) = fold(
+        &s,
+        EngineEvent::Ready {
+            project: pid(),
+            beads: vec![bead("b1")],
+            now_ms: 0,
+        },
+    );
+    assert_eq!(
+        engineer_launches(&throttled),
+        0,
+        "the live board fills the worker cap"
+    );
+    assert!(emits_condition(&throttled, ConditionKind::Capacity));
+
+    // A board member dying is EXCLUDED (a cap decrement), never escalated.
+    let (s, ended) = fold(
+        &s,
+        EngineEvent::BoardMemberEnded {
+            goal: gid(),
+            now_ms: 0,
+        },
+    );
+    assert!(
+        ended.is_empty(),
+        "a dead board member emits nothing — no escalation"
+    );
+    // With a slot freed, the ready bead now dispatches an engineer.
+    let (_, dispatched) = fold(
+        &s,
+        EngineEvent::Ready {
+            project: pid(),
+            beads: vec![bead("b1")],
+            now_ms: 0,
+        },
+    );
+    assert_eq!(
+        engineer_launches(&dispatched),
+        1,
+        "the freed slot admits the engineer"
+    );
 }
 
 #[test]

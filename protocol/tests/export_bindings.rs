@@ -13,8 +13,8 @@ use orc_protocol::domain::{
     Agent, AgentCommandTag, AgentObservation, AutoResolveTrigger, AutonomyPosture, CommandFamily,
     Condition, DomainSignal, DomainSignalTag, DomainStatus, DomainStatusKind, Entity,
     EntityCommandTag, EventTag, FidelityMatrix, GateKind, LifecycleRail, LivenessFact, NeedsYou,
-    NodeState, Plan, ReviewVerdictTag, Routing, SupervisedWorker, SupervisorDirective, WorkerSignal,
-    WorkerSignalTag,
+    NodeState, Plan, ReviewVerdictTag, Routing, SupervisedWorker, SupervisorDirective,
+    WorkerSignal, WorkerSignalTag,
 };
 use orc_protocol::wire::{ClientMessage, QueryResultTag, QueryTag, ServerMessage};
 

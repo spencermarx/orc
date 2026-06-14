@@ -6,7 +6,7 @@
 
 use orc_protocol::domain::{
     BeadId, ConditionKind, DomainStatusKind, EntityRef, GateKind, GoalId, InvolveOverrides,
-    LifecyclePhase, ProjectId, RunId,
+    LifecyclePhase, Plan, ProjectId, RunId,
 };
 
 use crate::config::OrchestrationConfig;
@@ -32,6 +32,15 @@ impl OrchestrationState {
                     goal_review_round: hg.goal_review_round,
                     goal_review_verdict_passed: hg.goal_review_verdict_passed,
                     delivered: hg.delivered,
+                    // 3b: the durable plan VALUE lives in `plan.json` on disk — the shell reads it into
+                    // `HydratedGoal.plan`/`plan_version` ONLY when a withheld `GateKind::Plan` survived
+                    // the restart (so the gate and the fold version agree without re-deliberation);
+                    // otherwise `None`/0 and Plan re-entry re-spins the board.
+                    plan: hg.plan,
+                    plan_version: hg.plan_version,
+                    // Board deliberation state is NOT persisted (continuity's contract) — a restart
+                    // reaps the members + re-enters Plan, rebuilding the count from 0.
+                    board_members_live: 0,
                 },
             );
         }
@@ -117,6 +126,11 @@ pub struct HydratedGoal {
     pub goal_review_verdict_passed: bool,
     pub delivered: bool,
     pub run: Option<RunId>,
+    /// The co-planning plan (3b), read from `plan.json` on disk by the shell **only** when a withheld
+    /// `GateKind::Plan` survived the restart; otherwise `None` (Plan re-entry re-deliberates).
+    pub plan: Option<Plan>,
+    /// The fold-authoritative plan version paired with [`Self::plan`] (0 when no plan is hydrated).
+    pub plan_version: u32,
 }
 
 /// One bead's durable state, reconstructed at boot. `dispatched` is the in-flight guard (assignee

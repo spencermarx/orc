@@ -2,8 +2,8 @@
 //! round-bound (a verdict for a superseded round is dropped), each escalating exactly once at the cap.
 
 use orc_protocol::domain::{
-    AgentCommand, BeadId, CommandKind, DomainStatusKind, EntityRef, GateKind, GoalId, LifecyclePhase,
-    RunId,
+    AgentCommand, BeadId, CommandKind, DomainStatusKind, EntityRef, GateKind, GoalId,
+    LifecyclePhase, RunId,
 };
 
 use crate::fold::{EngineCommand, GitOp, ReviewVerdict};

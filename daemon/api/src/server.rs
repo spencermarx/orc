@@ -26,11 +26,11 @@ use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 
-use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp};
+use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp, Hydration};
 use orc_protocol::domain::{
     AgentCommand, AgentObservation, AgentRole, BeadId, CommandKind, ConditionKind, DomainSignal,
-    EntityCommand, EntityRef, EventKind, Harness, IdempotencyKey, LivenessFact, PersonaRef,
-    ProjectId, PromptAnswer, RunId, RunState,
+    EntityCommand, EntityRef, EventKind, GateKind, GoalId, Harness, IdempotencyKey, LifecyclePhase,
+    LivenessFact, PersonaRef, Plan, ProjectId, PromptAnswer, RunId, RunState, WorkerSignal,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
@@ -145,6 +145,9 @@ struct Inner {
     /// Each project's resolved **launch slice** (seeded with the rest of its config; read at every
     /// launch to fill the carrier's `LaunchKnobs`).
     launch_configs: HashMap<ProjectId, crate::config::LaunchConfig>,
+    /// Each project's resolved **board roster** (3b) — read when the fold emits `LaunchRoster` to
+    /// expand the co-planning board. Empty/unconfigured → the edge applies the default five.
+    rosters: HashMap<ProjectId, Vec<crate::config::BoardMember>>,
 }
 
 struct AppState<H: AgentHost> {
@@ -210,6 +213,7 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
             output_seq: HashMap::new(),
             config_root: config.config_root,
             launch_configs: HashMap::new(),
+            rosters: HashMap::new(),
         }),
     });
 
@@ -288,7 +292,14 @@ async fn hydrate_orchestration_at_boot<H: AgentHost>(
 
     // ── Hydrate the read model from the durable record (data at the edge; the fold stays pure). ──
     match inner.db.hydrate_orchestration() {
-        Ok(h) => inner.engine.orch.hydrate(h),
+        Ok(mut h) => {
+            // 3b — the co-planning plan is durable only in `plan.json` on disk (not a store column).
+            // For any goal whose withheld `GateKind::Plan` survived the restart, read the file into
+            // its `HydratedGoal` so the durable gate and the fold version agree and a pre-restart
+            // `Approve{version}` still decomposes — without re-deliberating the board.
+            restore_withheld_plans(inner, &mut h);
+            inner.engine.orch.hydrate(h);
+        }
         Err(e) => {
             tracing::error!(error = %e, "orchestration hydration failed — booting on the live fleet only");
         }
@@ -328,6 +339,43 @@ async fn hydrate_orchestration_at_boot<H: AgentHost>(
             0,
         );
     }
+}
+
+/// Fill `HydratedGoal.plan`/`plan_version` from the on-disk `plan.json` for any goal whose withheld
+/// `GateKind::Plan` survived the restart (3b) — the plan VALUE lives in the file, not a store column,
+/// so the durable gate and the fold version reconcile here, at the edge, before `hydrate()` consumes
+/// the data. Goals without a withheld Plan gate keep `None`/0 and re-deliberate on Plan re-entry.
+fn restore_withheld_plans(inner: &Inner, h: &mut Hydration) {
+    use std::collections::HashSet;
+    let planned: HashSet<GoalId> = h
+        .gates
+        .iter()
+        .filter(|(_, k, _)| *k == GateKind::Plan)
+        .filter_map(|(_, _, e)| match e {
+            EntityRef::Goal(g) => Some(g.clone()),
+            _ => None,
+        })
+        .collect();
+    if planned.is_empty() {
+        return;
+    }
+    for hg in h.goals.iter_mut() {
+        if planned.contains(&hg.id) {
+            if let Some((plan, version)) = read_goal_plan(inner, &hg.id) {
+                hg.plan = Some(plan);
+                hg.plan_version = version;
+            }
+        }
+    }
+}
+
+/// Read + parse a goal's durable `plan.json`, returning the plan and its version (the durable home of
+/// the plan version is the file itself).
+fn read_goal_plan(inner: &Inner, goal: &GoalId) -> Option<(Plan, u32)> {
+    let path = goal_plan_dir(inner, goal)?.join("plan.json");
+    let plan: Plan = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    let version = plan.version;
+    Some((plan, version))
 }
 
 /// Restore one live run's in-flight posture from its durable binding (the role tells engineer from
@@ -390,10 +438,20 @@ fn reconcile_live_run<H: AgentHost>(
         (Some(AgentRole::Captain), EntityRef::Goal(goal)) => {
             inner.engine.orch.set_goal_run(goal, run.clone());
         }
+        (Some(AgentRole::BoardMember), EntityRef::Goal(_)) => {
+            // 3b — board deliberation state is NOT persisted (continuity's contract): a restart
+            // **reaps** the live board members (no orphans, no posture restored — unlike a reviewer
+            // they hold no durable verdict) and, because the goal is durably `phase=Plan`, re-enters
+            // the board loop (a fresh `LaunchRoster` rebuilds the count from 0).
+            if let Some(pane) = inner.panes.get(run).cloned() {
+                let _ = state.host.reap(&pane);
+            }
+            inner.panes.remove(run);
+        }
         // A live reviewer is mid-review: the bead/goal stays Reviewing/Review and its verdict folds
         // when it arrives (the durable one-verdict-per-run claim absorbs a transcript re-read). A
-        // Scout/board member carries no orchestration posture. A NULL role (pre-v6 binding) is left
-        // conservative — nothing fabricated.
+        // Scout carries no orchestration posture. A NULL role (pre-v6 binding) is left conservative —
+        // nothing fabricated.
         _ => {}
     }
 }
@@ -457,6 +515,8 @@ fn resolve_project_config(inner: &mut Inner, project: &ProjectId) {
             inner
                 .launch_configs
                 .insert(project.clone(), resolved.launch);
+            // The board roster (3b) — read when the fold emits `LaunchRoster` to expand the board.
+            inner.rosters.insert(project.clone(), resolved.roster);
             // `resolved.budget` is the cost context's slice (3c wires its consumer); the roster is
             // the board's (3b). Both ride this same resolution — one loader, not three.
             let event = EventKind::ProjectConfigResolved {
@@ -920,6 +980,13 @@ fn apply_engine_at<H: AgentHost>(
                 }
             }
             EngineCommand::Git(op) => apply_git(state, inner, op, now_ms),
+            // ── Phase 3b: the co-planning board (edge expansions of fold intents) ──────────────────
+            EngineCommand::PlanArtifact { goal, plan } => write_plan_artifacts(inner, &goal, &plan),
+            EngineCommand::LaunchRoster { goal } => launch_roster(state, inner, &goal, now_ms),
+            EngineCommand::ReapBoard { goal } => reap_board(state, inner, &goal),
+            EngineCommand::DecomposePlan { goal, plan } => {
+                decompose_plan(state, inner, &goal, &plan, now_ms)
+            }
         }
     }
 }
@@ -1203,6 +1270,329 @@ fn approve_entity<H: AgentHost>(
     CommandOutcome::Applied
 }
 
+// ── Phase 3b: the co-planning board — edge expansions of the fold's typed intents ─────────────────────
+
+/// The stable project-relative directory for a goal's plan artifacts: `{repo}/.orc/goals/<goal_id>/`.
+fn goal_plan_dir(inner: &Inner, goal: &GoalId) -> Option<PathBuf> {
+    let project = inner
+        .db
+        .entity_project(&EntityRef::Goal(goal.clone()))
+        .ok()
+        .flatten()?;
+    let loc = inner.db.project_git(&project).ok().flatten()?;
+    Some(loc.repo_path.join(".orc").join("goals").join(goal.as_str()))
+}
+
+/// `PlanArtifact`: write `plan.json` (the value) + `plan.md` (a deterministic `render(value)` — no
+/// twin sync) at the goal's stable path. A **write-only** edge effect; failures are logged, never
+/// folded (the fold performs no I/O). Never re-read to produce an event (loop-avoidance: only a
+/// Captain `WorkerSignal` / the named edit producer crosses back).
+fn write_plan_artifacts(inner: &Inner, goal: &GoalId, plan: &Plan) {
+    let Some(dir) = goal_plan_dir(inner, goal) else {
+        tracing::warn!(goal = %goal.as_str(), "no repo for goal — cannot write plan artifacts");
+        return;
+    };
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        tracing::warn!(goal = %goal.as_str(), error = %e, "plan dir create failed");
+        return;
+    }
+    match serde_json::to_string_pretty(plan) {
+        Ok(json) => {
+            if let Err(e) = std::fs::write(dir.join("plan.json"), json) {
+                tracing::warn!(goal = %goal.as_str(), error = %e, "plan.json write failed");
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "plan.json serialize failed"),
+    }
+    let _ = std::fs::write(dir.join("plan.md"), render_plan_md(plan));
+}
+
+/// Render `plan.md` — a deterministic function of the plan value (the only sync direction).
+fn render_plan_md(plan: &Plan) -> String {
+    let mut out = format!(
+        "# Plan (v{})\n\n_Mode: {:?}_\n\n## Proposed beads\n",
+        plan.version, plan.mode
+    );
+    for b in &plan.beads {
+        out.push_str(&format!(
+            "\n### {} (`{}`)\n\n{}\n\n**Acceptance:** {}\n",
+            b.title, b.key, b.description, b.acceptance_criteria
+        ));
+        if !b.depends_on.is_empty() {
+            out.push_str(&format!("\n_Depends on: {}_\n", b.depends_on.join(", ")));
+        }
+    }
+    if !plan.decision_points.is_empty() {
+        out.push_str("\n## Decision points\n");
+        for d in &plan.decision_points {
+            out.push_str(&format!("\n- **{}** — {}\n", d.question, d.detail));
+        }
+    }
+    out
+}
+
+/// The co-planning **present**: the Captain finished synthesizing during the Plan phase — read +
+/// parse the on-disk `plan.json` and emit [`EngineEvent::PlanSynthesized`]. A **malformed** plan.json
+/// (the Captain produced unparseable output) is a **known typed state** — an `Escalation` condition on
+/// the goal — never a fold panic and never a silently-hung Plan phase.
+fn present_synthesized_plan<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    project: &ProjectId,
+    goal: &GoalId,
+    now_ms: u64,
+) {
+    let parsed = goal_plan_dir(inner, goal)
+        .map(|d| d.join("plan.json"))
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str::<Plan>(&s).ok());
+    match parsed {
+        Some(plan) => apply_engine_at(
+            state,
+            inner,
+            project,
+            EngineEvent::PlanSynthesized {
+                goal: goal.clone(),
+                plan,
+                now_ms,
+            },
+            now_ms,
+        ),
+        None => {
+            let key = fresh_key();
+            let _ = apply_entity(
+                state,
+                inner,
+                &key,
+                &EntityCommand::EmitCondition {
+                    project: project.clone(),
+                    kind: ConditionKind::Escalation,
+                    on: EntityRef::Goal(goal.clone()),
+                    detail: Some("the Captain produced an unparseable plan.json".into()),
+                },
+                Some(project),
+                now_ms,
+            );
+        }
+    }
+}
+
+/// The 3b **default-five** board roster — applied when a project configures no `[board] roster` (the
+/// resolved roster defaults empty). Each member's persona stem resolves via `PersonaRef::Named`.
+fn default_board() -> Vec<crate::config::BoardMember> {
+    [
+        ("Lead Architect", "lead-architect"),
+        ("Principal Engineer A", "principal-eng"),
+        ("Principal Engineer B", "principal-eng"),
+        ("Security", "security"),
+        ("Data", "data"),
+    ]
+    .into_iter()
+    .map(|(name, persona)| crate::config::BoardMember {
+        name: name.to_owned(),
+        persona: persona.to_owned(),
+    })
+    .collect()
+}
+
+/// `LaunchRoster`: expand the co-planning board onto a goal. Resolve the project's roster (the 3b
+/// default-five when unconfigured), admit `min(roster, budget)` under the **unified** worker cap,
+/// launch each member as a `BoardMember` (`PersonaRef::Named` + the deliberation kickoff), surface
+/// Capacity on the remainder, and feed back `BoardLaunched{count}` so the fold counts the live board
+/// against the cap. Roster-as-config never enters the fold.
+fn launch_roster<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    goal: &GoalId,
+    now_ms: u64,
+) {
+    let Some(project) = inner
+        .db
+        .entity_project(&EntityRef::Goal(goal.clone()))
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let configured = inner.rosters.get(&project).cloned().unwrap_or_default();
+    let roster = if configured.is_empty() {
+        default_board()
+    } else {
+        configured
+    };
+    let harness = inner.engine.orch.project_harness(&project);
+    let budget = inner.engine.orch.board_launch_budget(&project);
+    let k = roster.len().min(budget);
+    let on = EntityRef::Goal(goal.clone());
+    for member in roster.iter().take(k) {
+        let kickoff = format!(
+            "You are **{}** on the Architecture Board for this goal. Deliberate on the plan from your \
+             discipline, post your position and one structured critique of the others, then stop — the \
+             Captain reads the board's output and synthesizes the plan.",
+            member.name
+        );
+        let label = format!("board member {} for goal {}", member.name, goal.as_str());
+        let key = fresh_key();
+        let _ = launch_run(
+            state,
+            inner,
+            &key,
+            harness,
+            AgentRole::BoardMember,
+            &on,
+            &label,
+            &PersonaRef::Named(member.persona.clone()),
+            Some(&kickoff),
+            now_ms,
+        );
+    }
+    if k < roster.len() {
+        // The roster exceeded the cap — the board converges over the admitted subset (FYI Capacity).
+        let key = fresh_key();
+        let _ = apply_entity(
+            state,
+            inner,
+            &key,
+            &EntityCommand::EmitCondition {
+                project: project.clone(),
+                kind: ConditionKind::Capacity,
+                on: EntityRef::Project(project.clone()),
+                detail: None,
+            },
+            Some(&project),
+            now_ms,
+        );
+    }
+    // Tell the fold how many launched, so the unified cap measures the live board (and the present
+    // can clear the count).
+    apply_engine_at(
+        state,
+        inner,
+        &project,
+        EngineEvent::BoardLaunched {
+            goal: goal.clone(),
+            count: k,
+            now_ms,
+        },
+        now_ms,
+    );
+}
+
+/// `ReapBoard`: orphan-free teardown of a goal's live board members at the present (and on restart).
+/// Identity lives at the edge — enumerate the goal's live `BoardMember` runs by their durable binding
+/// and halt each pane (the fold tracks only a count).
+fn reap_board<H: AgentHost>(state: &Arc<AppState<H>>, inner: &mut Inner, goal: &GoalId) {
+    let on = EntityRef::Goal(goal.clone());
+    let targets: Vec<RunId> = inner
+        .panes
+        .keys()
+        .filter(|run| {
+            matches!(
+                inner.db.run_binding(run),
+                Ok(Some(b)) if b.role == Some(AgentRole::BoardMember) && b.entity == on
+            )
+        })
+        .cloned()
+        .collect();
+    for run in targets {
+        if let Some(pane) = inner.panes.get(&run).cloned() {
+            let _ = state.host.reap(&pane);
+        }
+        inner.panes.remove(&run);
+    }
+}
+
+/// `DecomposePlan`: materialize the approved plan's bead graph at the edge — create one bead per
+/// [`orc_protocol::domain::PlannedBead`] (carrying its **real** detail) capturing the store-minted
+/// `BeadId`, then wire the dependency edges by resolving each plan-local `key` to its minted id
+/// (decomposition is an edge expansion precisely because the id is minted store-side).
+fn decompose_plan<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    goal: &GoalId,
+    plan: &Plan,
+    now_ms: u64,
+) {
+    let Some(project) = inner
+        .db
+        .entity_project(&EntityRef::Goal(goal.clone()))
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let mut key_to_id: HashMap<String, BeadId> = HashMap::new();
+    for pb in &plan.beads {
+        if let Some(id) = apply_create_bead(state, inner, &project, goal, pb, now_ms) {
+            key_to_id.insert(pb.key.clone(), id);
+        }
+    }
+    for pb in &plan.beads {
+        let Some(bead) = key_to_id.get(&pb.key).cloned() else {
+            continue;
+        };
+        for dep_key in &pb.depends_on {
+            if let Some(dep) = key_to_id.get(dep_key).cloned() {
+                let key = fresh_key();
+                let _ = apply_entity(
+                    state,
+                    inner,
+                    &key,
+                    &EntityCommand::AddBeadDependency {
+                        project: project.clone(),
+                        bead: bead.clone(),
+                        depends_on: dep,
+                    },
+                    Some(&project),
+                    now_ms,
+                );
+            }
+        }
+    }
+}
+
+/// Create one bead through the transactional seam and **return its store-minted `BeadId`** (extracted
+/// from the `BeadCreated` delta) — the tail mirrors [`apply_entity`] (broadcast + feed each activity
+/// back into the fold) but surfaces the id the dependency wiring needs.
+fn apply_create_bead<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    project: &ProjectId,
+    goal: &GoalId,
+    pb: &orc_protocol::domain::PlannedBead,
+    now_ms: u64,
+) -> Option<BeadId> {
+    let key = fresh_key();
+    let cmd = EntityCommand::CreateBead {
+        project: project.clone(),
+        goal: goal.clone(),
+        title: pb.title.clone(),
+        description: pb.description.clone(),
+        acceptance_criteria: pb.acceptance_criteria.clone(),
+    };
+    let applied = inner.db.apply_command(&key, &cmd).ok()?;
+    let bead_id = applied.deltas.iter().find_map(|d| match &d.event {
+        EventKind::BeadCreated { bead, .. } => Some(bead.clone()),
+        _ => None,
+    });
+    let events: Vec<EventKind> = applied.deltas.iter().map(|d| d.event.clone()).collect();
+    broadcast(inner, applied.deltas);
+    for event in events {
+        apply_engine_at(
+            state,
+            inner,
+            project,
+            EngineEvent::Activity {
+                project: project.clone(),
+                event,
+                now_ms,
+            },
+            now_ms,
+        );
+    }
+    bead_id
+}
+
 /// The wire producer of [`EngineEvent::Resume`]: a human answer to an open QUESTION (or a cleared
 /// BLOCKED) — the fold delivers it down-channel, resolves the condition, and resumes the worker so
 /// the loop **closes**. Rejected when no live run inhabits the entity (nothing to resume).
@@ -1381,18 +1771,38 @@ fn produce_domain_signal<H: AgentHost>(
         return; // an unbound run has no entity to fold against
     };
     match signal {
-        DomainSignal::Worker(signal) => apply_engine_at(
-            state,
-            inner,
-            project,
-            EngineEvent::Worker {
-                run: run_id.clone(),
-                on,
-                signal,
+        DomainSignal::Worker(signal) => {
+            // 3b — the co-planning **present**: when the Captain (the goal-orchestrator agent
+            // inhabiting the goal) finishes synthesizing during the Plan phase, its plan crosses into
+            // the fold as `PlanSynthesized` — phase-gated AT THE EDGE (where `goal_phase` + the role
+            // binding live), NOT via a new `DomainSignal` arm. Every other worker signal folds as
+            // today. Runs behind the durable signal cursor, so it folds once across a restart.
+            if let (EntityRef::Goal(goal), WorkerSignal::NeedsReview | WorkerSignal::Completed) =
+                (&on, &signal)
+            {
+                let is_captain = matches!(
+                    inner.db.run_binding(run_id),
+                    Ok(Some(b)) if b.role == Some(AgentRole::Captain)
+                );
+                let in_plan = inner.engine.orch.goal_phase(goal) == Some(LifecyclePhase::Plan);
+                if is_captain && in_plan {
+                    present_synthesized_plan(state, inner, project, goal, now_ms);
+                    return;
+                }
+            }
+            apply_engine_at(
+                state,
+                inner,
+                project,
+                EngineEvent::Worker {
+                    run: run_id.clone(),
+                    on,
+                    signal,
+                    now_ms,
+                },
                 now_ms,
-            },
-            now_ms,
-        ),
+            )
+        }
         DomainSignal::ReviewerVerdict(verdict) => {
             // Join run → the round bound at spawn. A verdict from a run with no bound round has no
             // review to close — never fabricate one. Both tiers bind: a bead reviewer to
@@ -1503,17 +1913,40 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
         // A Dead worker escalates through the orchestration safety net (worktree preserved).
         if matches!(inner.engine.run_state(&run_id), Some(RunState::Dead)) {
             if let Ok(Some(on)) = inner.db.run_entity(&run_id) {
-                apply_engine_at(
-                    &state,
-                    &mut inner,
-                    &project,
-                    EngineEvent::AgentDead {
-                        run: run_id.clone(),
-                        on,
+                // 3b — an ephemeral **board member** that dies mid-deliberation is **excluded**, not
+                // escalated: the edge forks it into `BoardMemberEnded` (a pure cap decrement) so the
+                // Captain synthesizes from the survivors and the Plan phase never hangs. Every other
+                // role stays on the role-blind `AgentDead` escalation path (the safety-net chokepoint
+                // is never branched on role).
+                let role = inner
+                    .db
+                    .run_binding(&run_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|b| b.role);
+                match (role, &on) {
+                    (Some(AgentRole::BoardMember), EntityRef::Goal(goal)) => apply_engine_at(
+                        &state,
+                        &mut inner,
+                        &project,
+                        EngineEvent::BoardMemberEnded {
+                            goal: goal.clone(),
+                            now_ms,
+                        },
                         now_ms,
-                    },
-                    now_ms,
-                );
+                    ),
+                    _ => apply_engine_at(
+                        &state,
+                        &mut inner,
+                        &project,
+                        EngineEvent::AgentDead {
+                            run: run_id.clone(),
+                            on,
+                            now_ms,
+                        },
+                        now_ms,
+                    ),
+                }
             }
             break;
         }

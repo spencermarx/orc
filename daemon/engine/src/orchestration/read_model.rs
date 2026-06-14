@@ -7,12 +7,12 @@ use orc_protocol::domain::{
 };
 
 use crate::fold::{EngineCommand, GitOp};
-use crate::phase_action::{InvolveMoment, PhaseAction};
+use crate::phase_action::{InvolveMoment, LaunchSpec, PhaseAction};
 
 use super::delivery::{deliver, maybe_complete_goal};
 use super::{
-    compose_brief, config_for, emit_condition, goal_review_brief, involve_for_moment, launch,
-    send_prompt, set_bead_status, withhold, BeadOrch, GoalOrch, OrchestrationState, ProjectOrch,
+    compose_brief, config_for, goal_review_brief, involve_for_moment, launch, send_prompt,
+    set_bead_status, withhold, BeadOrch, GoalOrch, OrchestrationState, ProjectOrch,
 };
 
 /// Fold one Phase-2 activity event into the orchestration read model, emitting the follow-on policy
@@ -69,12 +69,18 @@ pub fn activity(
                     goal_review_round: 0,
                     goal_review_verdict_passed: false,
                     delivered: false,
+                    plan: None,
+                    plan_version: 0,
+                    board_members_live: 0,
                 },
             );
             // Provision the goal branch off the project's default branch on the LIVE path (the
             // shell executes against the real repo; never for a system project — the shell keys
             // off the typed class discriminant).
-            vec![EngineCommand::Git(GitOp::CreateGoalBranch { project: p, goal })]
+            vec![EngineCommand::Git(GitOp::CreateGoalBranch {
+                project: p,
+                goal,
+            })]
         }
         EventKind::BeadCreated {
             bead,
@@ -239,21 +245,30 @@ pub(crate) fn on_enter_phase(
     let config = config_for(orch, &project);
     let on = EntityRef::Goal(goal.clone());
     let mut cmds = vec![];
-    if let Some(role) = action.launch_on_entry {
-        // The Review-entry goal reviewer receives the routed goal-review instructions + judgment hook
-        // as its kickoff (never `None` — a real reviewer would park at its prompt); other on-entry
-        // ephemerals (the Investigate Scout) carry no kickoff.
-        let kickoff = match role {
-            AgentRole::Reviewer => Some(goal_review_brief(&config)),
-            _ => None,
-        };
-        cmds.push(launch(
-            config.harness,
-            role,
-            on.clone(),
-            format!("{} for goal {}", role.label(), goal.as_str()),
-            kickoff,
-        ));
+    // The on-entry launch is **data** (ADR-005 / 3b's `LaunchSpec`): a single ephemeral role inhabits
+    // the goal, the whole co-planning board roster launches (expanded at the edge), or nothing — no
+    // `if phase == Plan` branch.
+    match action.launch_on_entry {
+        LaunchSpec::None => {}
+        LaunchSpec::Role(role) => {
+            // The Review-entry goal reviewer receives the routed goal-review instructions + judgment
+            // hook as its kickoff (never `None` — a real reviewer would park at its prompt); other
+            // on-entry ephemerals (the Investigate Scout) carry no kickoff.
+            let kickoff = match role {
+                AgentRole::Reviewer => Some(goal_review_brief(&config)),
+                _ => None,
+            };
+            cmds.push(launch(
+                config.harness,
+                role,
+                on.clone(),
+                format!("{} for goal {}", role.label(), goal.as_str()),
+                kickoff,
+            ));
+        }
+        // The board roster: the fold names the intent; the edge resolves `ResolvedConfig.roster` (with
+        // the 3b default-five fallback) and launches each member, feeding back `BoardLaunched`.
+        LaunchSpec::Roster => cmds.push(EngineCommand::LaunchRoster { goal: goal.clone() }),
     }
     if action.dispatches_on_entry {
         cmds.push(EngineCommand::EvaluateReady {
@@ -263,26 +278,25 @@ pub(crate) fn on_enter_phase(
     match action.condition {
         // Delivery is a rich handler (configured pipeline vs manual presentation + GOAL_COMPLETE).
         Some(ConditionKind::Delivery) => cmds.extend(deliver(orch, &goal)),
-        // A per-goal involve-me gate (Plan → PLAN_REVIEW; Review → the blocking GoalReview gate).
-        // Resolved via the one exhaustive `involve_for_moment` accessor; a per-goal override beats the
-        // project default. (The deployed unconditional standing-condition emit is deleted — there is
-        // no second emit mechanism.)
-        Some(kind) => {
+        // A per-goal involve-me gate, resolved via the one exhaustive `involve_for_moment` accessor
+        // (a per-goal override beats the project default). Exhaustive over the moment — no catch-all.
+        Some(_) => {
             if let Some(moment) = action.involve {
-                if involve_for_moment(moment, &involve, &config).pauses() {
-                    match moment {
-                        // GOAL_REVIEW is a DURABLE blocking gate (condition + withheld gate),
-                        // composed with the reviewer verdict — Deliver waits for the human approval.
-                        InvolveMoment::GoalReview => {
+                match moment {
+                    // GOAL_REVIEW is a DURABLE blocking gate (condition + withheld gate), composed
+                    // with the reviewer verdict — withheld on entry when the human is involved.
+                    InvolveMoment::GoalReview => {
+                        if involve_for_moment(moment, &involve, &config).pauses() {
                             cmds.extend(withhold(orch, &project, GateKind::GoalReview, &on));
                         }
-                        // Plan's gate surfaces a PLAN_REVIEW condition only (its withhold is 3b's).
-                        InvolveMoment::Plan | InvolveMoment::Delivery => {
-                            if !orch.is_open(&project, kind, &on) {
-                                cmds.push(emit_condition(&project, kind, on, None));
-                            }
-                        }
                     }
+                    // 3b — the Plan involve gate is consulted at the **present** (post Captain
+                    // synthesis), not on bare Plan entry: the durable `GateKind::Plan` withhold lands
+                    // in `board::plan_synthesized`. The deployed condition-only PLAN_REVIEW-on-entry
+                    // emit is **deleted** (direct cutover) — there is no second emit mechanism.
+                    InvolveMoment::Plan => {}
+                    // Delivery's condition is handled by the `deliver()` arm above; never reached here.
+                    InvolveMoment::Delivery => {}
                 }
             }
         }

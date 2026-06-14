@@ -109,6 +109,12 @@ impl Db {
                 // The captain run (delivery recipient), from its durable binding (liveness is the
                 // fleet reconcile's concern; the binding persists).
                 run: self.captain_run_for_goal(&id)?,
+                // 3b — the co-planning plan is NOT a store column: it lives in `plan.json` on disk.
+                // The store hydrates `None`/0; the edge reads the file into these fields ONLY for a
+                // goal whose durable `GateKind::Plan` survived the restart (board state is otherwise
+                // not persisted — Plan re-entry re-deliberates).
+                plan: None,
+                plan_version: 0,
             });
         }
         Ok(())

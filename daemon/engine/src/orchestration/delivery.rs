@@ -9,8 +9,8 @@ use orc_protocol::domain::{
 use crate::fold::EngineCommand;
 
 use super::{
-    config_for, delivery_brief, emit_condition, involve_gate, send_prompt, set_goal_phase, withhold,
-    OrchestrationState,
+    config_for, delivery_brief, emit_condition, involve_gate, send_prompt, set_goal_phase,
+    withhold, OrchestrationState,
 };
 
 /// When a bead reaches Done, check whether its goal is fully done; if so, run the goal-review gate
@@ -101,7 +101,12 @@ pub(crate) fn execute_delivery(orch: &mut OrchestrationState, goal: &GoalId) -> 
         }
     }
     if !orch.is_open(&project, ConditionKind::GoalComplete, &on) {
-        cmds.push(emit_condition(&project, ConditionKind::GoalComplete, on, None));
+        cmds.push(emit_condition(
+            &project,
+            ConditionKind::GoalComplete,
+            on,
+            None,
+        ));
     }
     if let Some(g) = orch.goals.get_mut(goal) {
         g.delivered = true;

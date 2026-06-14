@@ -70,13 +70,25 @@ pub fn resume(
 pub fn approve(
     orch: &mut OrchestrationState,
     on: EntityRef,
-    _plan_version: Option<u32>,
+    plan_version: Option<u32>,
     _now_ms: u64,
 ) -> Vec<EngineCommand> {
     let project = project_of(orch, &on);
     let Some(kind) = orch.withheld_gate(&project, &on) else {
         return vec![];
     };
+    // 3b — a `GateKind::Plan` release is **version-bound**: the approval must name exactly the
+    // fold-authoritative plan version, else it is a **stale** approval (the user approved a plan the
+    // board has since re-spun) and is **rejected** — the gate is NOT released, no beads are created.
+    // This is a pure-fold property (the held plan + the approved version), provable in a table test.
+    if kind == GateKind::Plan {
+        if let EntityRef::Goal(goal) = &on {
+            let current = orch.goals.get(goal).map(|g| g.plan_version);
+            if plan_version != current {
+                return vec![];
+            }
+        }
+    }
     // Release the gate + resolve its paired condition (computed before any further mutation).
     let mut cmds = release_gate_cmds(&project, kind, &on);
     match (kind, &on) {
@@ -105,6 +117,18 @@ pub fn approve(
                     g.goal_review_verdict_passed = false;
                     cmds.push(set_goal_phase(&project, goal, LifecyclePhase::Deliver));
                 }
+            }
+        }
+        (GateKind::Plan, EntityRef::Goal(goal)) => {
+            // 3b — the version-bound approval released the Plan gate (resolving PLAN_REVIEW above);
+            // decompose from EXACTLY the approved, fold-held plan (the edge resolves keys → minted
+            // BeadIds), then advance to Dispatch (its on-entry EvaluateReady waves the root beads).
+            if let Some(plan) = orch.goals.get(goal).and_then(|g| g.plan.clone()) {
+                cmds.push(EngineCommand::DecomposePlan {
+                    goal: goal.clone(),
+                    plan,
+                });
+                cmds.push(set_goal_phase(&project, goal, LifecyclePhase::Dispatch));
             }
         }
         // A gate kind on an unexpected entity class (unrepresentable on the live path) — release only.
