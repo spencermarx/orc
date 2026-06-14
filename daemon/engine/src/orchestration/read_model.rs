@@ -1,0 +1,292 @@
+//! The **read-model fold** — Phase-2 activity events → the orchestration projection (projects/goals/
+//! beads + open conditions + withheld gates), plus the data-driven on-entry phase action (ADR-005).
+
+use orc_protocol::domain::{
+    AgentRole, ConditionKind, DomainStatusKind, EntityRef, EventKind, GateKind, GoalId,
+    LifecyclePhase, ProjectId,
+};
+
+use crate::fold::{EngineCommand, GitOp};
+use crate::phase_action::{InvolveMoment, PhaseAction};
+
+use super::delivery::{deliver, maybe_complete_goal};
+use super::{
+    compose_brief, config_for, emit_condition, goal_review_brief, involve_for_moment, launch,
+    send_prompt, set_bead_status, withhold, BeadOrch, GoalOrch, OrchestrationState, ProjectOrch,
+};
+
+/// Fold one Phase-2 activity event into the orchestration read model, emitting the follow-on policy
+/// commands a state change implies (wave dispatch on a completed bead; the on-entry phase action when a
+/// goal advances). Exhaustive over [`EventKind`] (no catch-all).
+pub fn activity(
+    orch: &mut OrchestrationState,
+    project: ProjectId,
+    event: EventKind,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    match event {
+        EventKind::ProjectCreated { project: p, .. } => {
+            // A newly-created project starts at the documented defaults; its real resolved config
+            // (incl. posture) arrives via `configure` + the `ProjectConfigResolved` activity the
+            // loader emits right after creation (and again at boot / on re-resolve).
+            orch.projects.entry(p).or_insert_with(|| ProjectOrch {
+                config: Default::default(),
+                open: Vec::new(),
+                withheld: Vec::new(),
+            });
+            vec![]
+        }
+        EventKind::ProjectConfigResolved {
+            project: p,
+            posture,
+        } => {
+            // The read-model mirror of the loader's resolution (the full config arrives via
+            // `configure`; the activity stream records the posture so replay stays honest).
+            let entry = orch.projects.entry(p).or_insert_with(|| ProjectOrch {
+                config: Default::default(),
+                open: Vec::new(),
+                withheld: Vec::new(),
+            });
+            entry.config.posture = posture;
+            vec![]
+        }
+        EventKind::GoalCreated {
+            goal,
+            project: p,
+            name,
+            phase,
+            involve,
+            ..
+        } => {
+            orch.goals.insert(
+                goal.clone(),
+                GoalOrch {
+                    project: p.clone(),
+                    name,
+                    phase,
+                    involve,
+                    run: None,
+                    goal_review_round: 0,
+                    goal_review_verdict_passed: false,
+                    delivered: false,
+                },
+            );
+            // Provision the goal branch off the project's default branch on the LIVE path (the
+            // shell executes against the real repo; never for a system project — the shell keys
+            // off the typed class discriminant).
+            vec![EngineCommand::Git(GitOp::CreateGoalBranch { project: p, goal })]
+        }
+        EventKind::BeadCreated {
+            bead,
+            goal,
+            project: p,
+            title,
+            description,
+            acceptance_criteria,
+        } => {
+            orch.beads.insert(
+                bead,
+                BeadOrch {
+                    project: p,
+                    goal,
+                    title,
+                    description,
+                    acceptance_criteria,
+                    status: DomainStatusKind::Pending,
+                    assignee: None,
+                    merged: false,
+                    dispatched: false,
+                    review_round: 0,
+                    resolving_conflict: false,
+                },
+            );
+            vec![]
+        }
+        EventKind::GoalPhaseSet { goal, phase } => {
+            if let Some(g) = orch.goals.get_mut(&goal) {
+                // Entering Review from a non-Review phase is a new goal-review round — the same rule
+                // the store applies to the authoritative `goal_review` column (a projection that
+                // agrees by construction). A fresh round resets the composed-gate verdict half.
+                if matches!(phase, LifecyclePhase::Review) && g.phase != LifecyclePhase::Review {
+                    g.goal_review_round += 1;
+                    g.goal_review_verdict_passed = false;
+                }
+                g.phase = phase;
+            }
+            on_enter_phase(orch, goal, phase)
+        }
+        EventKind::BeadDependencyAdded { .. } => vec![],
+        EventKind::BeadAssigned { bead, run } => {
+            // Mutate the bead first, capturing what the brief needs; the mutable borrow must end before
+            // `config_for` (an immutable borrow of `orch`).
+            let info = {
+                let Some(b) = orch.beads.get_mut(&bead) else {
+                    return vec![];
+                };
+                b.assignee = run.clone();
+                match run {
+                    Some(r) => {
+                        // Dispatch confirmed: move to Building and deliver the composed brief (worktree
+                        // setup hook routed as the engineer's first action).
+                        b.dispatched = true;
+                        b.status = DomainStatusKind::Building;
+                        Some((r, b.clone()))
+                    }
+                    None => {
+                        b.dispatched = false;
+                        None
+                    }
+                }
+            };
+            match info {
+                Some((r, b)) => {
+                    let goal_name = orch
+                        .goals
+                        .get(&b.goal)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_else(|| b.goal.as_str().to_owned());
+                    let config = config_for(orch, &b.project);
+                    let brief = compose_brief(&b, &goal_name, &config);
+                    vec![
+                        send_prompt(&r, brief),
+                        set_bead_status(&b.project, &bead, DomainStatusKind::Building),
+                    ]
+                }
+                None => vec![],
+            }
+        }
+        EventKind::BeadStatusSet { bead, status } => {
+            if let Some(b) = orch.beads.get_mut(&bead) {
+                // Entering Reviewing from a non-Reviewing status is a new review round — the same
+                // rule the store applies to the authoritative `bead_review` column, folded over the
+                // same ordered stream (a projection that agrees by construction).
+                if matches!(status, DomainStatusKind::Reviewing)
+                    && b.status != DomainStatusKind::Reviewing
+                {
+                    b.review_round += 1;
+                }
+                b.status = status;
+            }
+            if matches!(status, DomainStatusKind::Done) {
+                // A completed bead unblocks dependents (wave) and may complete its goal (review gate).
+                let mut cmds = vec![EngineCommand::EvaluateReady {
+                    project: project.clone(),
+                }];
+                cmds.extend(maybe_complete_goal(orch, &bead));
+                cmds
+            } else {
+                vec![]
+            }
+        }
+        EventKind::ConditionEmitted { kind, on, .. } => {
+            if let Some(p) = orch.projects.get_mut(&project) {
+                if !p.open.iter().any(|(k, e)| *k == kind && *e == on) {
+                    p.open.push((kind, on));
+                }
+            }
+            vec![]
+        }
+        EventKind::ConditionResolved { trigger, on } => {
+            if let Some(p) = orch.projects.get_mut(&project) {
+                // Resolve every open kind whose descriptor's auto-resolve trigger matches the key.
+                p.open
+                    .retain(|(k, e)| !(*e == on && k.descriptor().auto_resolve_on == trigger));
+            }
+            vec![]
+        }
+        EventKind::GateWithheld { kind, on } => {
+            // Mirror the durable `withheld_gate` table into the read-model projection (at most one
+            // per entity — the store PK enforces it; here we replace any prior key on the entity).
+            if let Some(p) = orch.projects.get_mut(&project) {
+                p.withheld.retain(|(_, e)| *e != on);
+                p.withheld.push((kind, on));
+            }
+            vec![]
+        }
+        EventKind::GateReleased { on, .. } => {
+            if let Some(p) = orch.projects.get_mut(&project) {
+                p.withheld.retain(|(_, e)| *e != on);
+            }
+            vec![]
+        }
+        // Agent-liveness/spawn/output events carry no orchestration read-model mutation (health is the
+        // fleet fold's; the run→entity binding + the mechanical QUESTION mapping are the shell's).
+        EventKind::DaemonReady { .. }
+        | EventKind::AgentSpawned { .. }
+        | EventKind::AgentOutput { .. }
+        | EventKind::AgentRunStateChanged { .. }
+        | EventKind::AgentAwaitingInput { .. }
+        | EventKind::AgentRespawned { .. }
+        | EventKind::AgentReaped { .. } => vec![],
+    }
+}
+
+/// The data-driven on-entry action for a phase (ADR-005: read the descriptor, never branch on the
+/// variant). Investigate/Review launch their ephemeral role; Dispatch asks the shell to evaluate
+/// `ready`; the Plan gate pauses + raises `PLAN_REVIEW`; the Review entry raises `GOAL_REVIEW`; the
+/// Deliver entry runs the delivery handler. All keyed by the descriptor's fields, not the variant.
+pub(crate) fn on_enter_phase(
+    orch: &mut OrchestrationState,
+    goal: GoalId,
+    phase: LifecyclePhase,
+) -> Vec<EngineCommand> {
+    let Some(g) = orch.goals.get(&goal) else {
+        return vec![];
+    };
+    let project = g.project.clone();
+    let involve = g.involve.clone();
+    let action = PhaseAction::for_phase(phase);
+    let config = config_for(orch, &project);
+    let on = EntityRef::Goal(goal.clone());
+    let mut cmds = vec![];
+    if let Some(role) = action.launch_on_entry {
+        // The Review-entry goal reviewer receives the routed goal-review instructions + judgment hook
+        // as its kickoff (never `None` — a real reviewer would park at its prompt); other on-entry
+        // ephemerals (the Investigate Scout) carry no kickoff.
+        let kickoff = match role {
+            AgentRole::Reviewer => Some(goal_review_brief(&config)),
+            _ => None,
+        };
+        cmds.push(launch(
+            config.harness,
+            role,
+            on.clone(),
+            format!("{} for goal {}", role.label(), goal.as_str()),
+            kickoff,
+        ));
+    }
+    if action.dispatches_on_entry {
+        cmds.push(EngineCommand::EvaluateReady {
+            project: project.clone(),
+        });
+    }
+    match action.condition {
+        // Delivery is a rich handler (configured pipeline vs manual presentation + GOAL_COMPLETE).
+        Some(ConditionKind::Delivery) => cmds.extend(deliver(orch, &goal)),
+        // A per-goal involve-me gate (Plan → PLAN_REVIEW; Review → the blocking GoalReview gate).
+        // Resolved via the one exhaustive `involve_for_moment` accessor; a per-goal override beats the
+        // project default. (The deployed unconditional standing-condition emit is deleted — there is
+        // no second emit mechanism.)
+        Some(kind) => {
+            if let Some(moment) = action.involve {
+                if involve_for_moment(moment, &involve, &config).pauses() {
+                    match moment {
+                        // GOAL_REVIEW is a DURABLE blocking gate (condition + withheld gate),
+                        // composed with the reviewer verdict — Deliver waits for the human approval.
+                        InvolveMoment::GoalReview => {
+                            cmds.extend(withhold(orch, &project, GateKind::GoalReview, &on));
+                        }
+                        // Plan's gate surfaces a PLAN_REVIEW condition only (its withhold is 3b's).
+                        InvolveMoment::Plan | InvolveMoment::Delivery => {
+                            if !orch.is_open(&project, kind, &on) {
+                                cmds.push(emit_condition(&project, kind, on, None));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+    cmds
+}
