@@ -15,9 +15,10 @@ use tokio_tungstenite::tungstenite::Message;
 use orc_api::{serve, RunningServer, ServeConfig};
 use orc_harness::{fake_agent_bin, wait_until, GitFixture, TmuxFixture};
 use orc_protocol::domain::{
-    AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionKind, DomainStatusKind,
-    EntityCommand, EntityRef, EventKind, GateKind, GoalId, Harness, IdempotencyKey, LifecyclePhase,
-    ProjectId, WorkspaceId,
+    AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionCause, ConditionKind,
+    DomainStatusKind, EntityCommand, EntityRef, EventKind, GateKind, GoalId, Harness,
+    IdempotencyKey, LifecyclePhase, PersonaRef, Plan, PlanMode, PlannedBead, ProjectId,
+    WorkspaceId,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, Query, QueryKind, QueryResultKind, ServerMessage,
@@ -253,8 +254,36 @@ const NEEDS_REVIEW_SCRIPT: &str = r#"[
 /// its environment at server start (during the daemon's boot reconcile), so the returned guard must
 /// be held until `boot` returns — it serializes the env window across parallel tests in this binary
 /// (an async-aware mutex: the guard deliberately spans the boot await).
+/// Serializes the env-snapshot window across parallel tests in this binary (the tmux server
+/// snapshots its environment at boot; the guard deliberately spans the boot await).
+static SCRIPT_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn set_script(name: &str, script: &str) -> tokio::sync::MutexGuard<'static, ()> {
     set_scripts(name, script, None).await.0
+}
+
+/// As [`set_script`], also scripting the **board roster** (the default script) + the **Captain** role
+/// (`ORC_FAKE_SCRIPT_CAPTAIN`) — so a Plan-phase fleet behaves per role: members deliberate/idle, the
+/// Captain synthesizes (signals NeedsReview). The Captain var is cleared by [`set_scripts`] so it never
+/// leaks into a sibling test's boot window.
+async fn set_board_scripts(
+    name: &str,
+    member: &str,
+    captain: &str,
+) -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = SCRIPT_ENV.lock().await;
+    let member_path =
+        std::env::temp_dir().join(format!("orc-live-{}-{name}.json", std::process::id()));
+    std::fs::write(&member_path, member).unwrap();
+    std::env::set_var("ORC_FAKE_SCRIPT", &member_path);
+    let captain_path = std::env::temp_dir().join(format!(
+        "orc-live-{}-{name}-captain.json",
+        std::process::id()
+    ));
+    std::fs::write(&captain_path, captain).unwrap();
+    std::env::set_var("ORC_FAKE_SCRIPT_CAPTAIN", &captain_path);
+    std::env::remove_var("ORC_FAKE_SCRIPT_REVIEWER");
+    guard
 }
 
 /// As [`set_script`], optionally also scripting the **reviewer role** (`ORC_FAKE_SCRIPT_REVIEWER` —
@@ -266,11 +295,12 @@ async fn set_scripts(
     script: &str,
     reviewer: Option<&str>,
 ) -> (tokio::sync::MutexGuard<'static, ()>, std::path::PathBuf) {
-    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let guard = ENV.lock().await;
+    let guard = SCRIPT_ENV.lock().await;
     let path = std::env::temp_dir().join(format!("orc-live-{}-{name}.json", std::process::id()));
     std::fs::write(&path, script).unwrap();
     std::env::set_var("ORC_FAKE_SCRIPT", &path);
+    // Clear the board Captain override so it never leaks from a board test into this boot window.
+    std::env::remove_var("ORC_FAKE_SCRIPT_CAPTAIN");
     let reviewer_path = std::env::temp_dir().join(format!(
         "orc-live-{}-{name}-reviewer.json",
         std::process::id()
@@ -1543,6 +1573,208 @@ async fn a_two_project_client_resumes_both_streams_across_a_restart() {
     assert!(
         saw_a && saw_b,
         "both projects' deltas replayed, demuxable by scope"
+    );
+
+    server.shutdown().await;
+}
+
+// ── Phase 3c: the budget circuit-breaker, end to end on real tmux ─────────────────────────────────────
+
+/// An engineer that receives its brief, burns **\$1.00** of transcript cost (the supervisor classifies
+/// it into a `CostObserved`), then idles — far over the project's **\$0.01** cap.
+const BUDGET_BURN_SCRIPT: &str = r#"[
+    {"step":"await_keys","pattern":"Assignment"},
+    {"step":"output","text":"BRIEF-RECEIVED"},
+    {"step":"usage","micro_usd":1000000,"tokens":500},
+    {"step":"idle"}
+]"#;
+
+/// YOLO fake fleet with a tiny per-project budget cap (so a single turn's cost trips it).
+const BUDGET_CONFIG: &str =
+    "posture = \"yolo\"\n[defaults]\nagent_cmd = \"fake\"\n[budgets]\nproject_cap_usd = 0.01\n";
+
+#[tokio::test]
+async fn a_budget_cap_circuit_breaks_dispatch_end_to_end() {
+    // Cost rides the transcript substrate → transcripts ON. The engineer's metered spend rolls up,
+    // the cost context evaluates it against the cap, and the breach crosses into the fold as one
+    // ESCALATION carrying the typed Budget cause — the whole classify→persist→rollup→evaluate→
+    // BudgetExceeded→escalation pipeline, proven end to end on real tmux + SQLite.
+    let script = set_script("budget", BUDGET_BURN_SCRIPT).await;
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot_with(&fx, dir.path(), true).await;
+    drop(script);
+    let mut ws = connect(&server).await;
+
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    let (project, goal, _bead) =
+        create_hierarchy(&mut ws, BUDGET_CONFIG, repo.path(), &worktrees).await;
+
+    // Dispatch the bead → the engineer spawns, works, and emits its cost turn.
+    let outcome = command(
+        &mut ws,
+        "budget-dispatch",
+        CommandKind::Entity(EntityCommand::SetGoalPhase {
+            project: project.clone(),
+            goal: goal.clone(),
+            phase: LifecyclePhase::Dispatch,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+
+    // The cap trips: exactly one ESCALATION with the typed Budget cause, on the project scope.
+    let on = await_delta(&mut ws, |e| match e {
+        EventKind::ConditionEmitted {
+            kind: ConditionKind::Escalation,
+            on,
+            cause: Some(ConditionCause::Budget),
+            ..
+        } => Some(on.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        on,
+        EntityRef::Project(project),
+        "the budget escalation lands on the project scope (cause=Budget)"
+    );
+
+    server.shutdown().await;
+}
+
+// ── Phase 3b: the co-planning Architecture Board, end to end on real tmux ─────────────────────────────
+
+/// A board member deliberates in its pane, then idles (the Captain reads its output).
+const BOARD_MEMBER_SCRIPT: &str = r#"[{"step":"output","text":"deliberating"},{"step":"idle"}]"#;
+/// The Captain has read the board + written plan.json; it signals the plan is ready (NeedsReview).
+const CAPTAIN_SYNTH_SCRIPT: &str = r#"[{"step":"signal","signal":{"type":"worker_signal","signal":"NeedsReview"}},{"step":"idle"}]"#;
+
+#[tokio::test]
+async fn the_co_planning_board_presents_a_plan_gate_and_decomposes_on_approval() {
+    // Members deliberate; the Captain synthesizes (writes plan.json + signals); the present withholds a
+    // durable GateKind::Plan gate; approve-by-version decomposes the plan into real beads — the whole
+    // 3b state machine, end to end on real tmux + SQLite.
+    let script = set_board_scripts("board", BOARD_MEMBER_SCRIPT, CAPTAIN_SYNTH_SCRIPT).await;
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot_with(&fx, dir.path(), true).await;
+    drop(script);
+    let mut ws = connect(&server).await;
+
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    let (project, goal, _bead) =
+        create_hierarchy(&mut ws, FAKE_CONFIG, repo.path(), &worktrees).await;
+
+    // Enter Plan → the board roster launches (the default five, capped to the worker cap).
+    let outcome = command(
+        &mut ws,
+        "board-plan",
+        CommandKind::Entity(EntityCommand::SetGoalPhase {
+            project: project.clone(),
+            goal: goal.clone(),
+            phase: LifecyclePhase::Plan,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+    await_delta(&mut ws, |e| match e {
+        EventKind::AgentSpawned {
+            role: AgentRole::BoardMember,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // The Captain has synthesized: write plan.json at the goal's stable path (what the edge reads when
+    // the Captain signals), then launch the Captain run that signals NeedsReview.
+    let plan = Plan {
+        version: 0, // the fold overwrites to its authoritative version
+        mode: PlanMode::Draft,
+        beads: vec![PlannedBead {
+            key: "a".into(),
+            title: "decomposed bead A".into(),
+            description: "do A".into(),
+            acceptance_criteria: "A is done".into(),
+            depends_on: vec![],
+        }],
+        decision_points: vec![],
+    };
+    let plan_dir = repo.path().join(".orc").join("goals").join(goal.as_str());
+    std::fs::create_dir_all(&plan_dir).unwrap();
+    std::fs::write(
+        plan_dir.join("plan.json"),
+        serde_json::to_string(&plan).unwrap(),
+    )
+    .unwrap();
+    let outcome = command(
+        &mut ws,
+        "launch-captain",
+        CommandKind::AgentControl(AgentCommand::Launch {
+            harness: Harness::Fake,
+            role: AgentRole::Captain,
+            inhabits: EntityRef::Goal(goal.clone()),
+            label: "captain".into(),
+            persona: PersonaRef::Role(AgentRole::Captain),
+            kickoff: None,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+
+    // The present: a durable GateKind::Plan gate is withheld, surfacing PLAN_REVIEW.
+    await_delta(&mut ws, |e| match e {
+        EventKind::GateWithheld {
+            kind: GateKind::Plan,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+    await_delta(&mut ws, |e| match e {
+        EventKind::ConditionEmitted {
+            kind: ConditionKind::PlanReview,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Approve the synthesized version → release the gate + decompose into real beads.
+    let outcome = command(
+        &mut ws,
+        "approve-plan",
+        CommandKind::AgentControl(AgentCommand::Approve {
+            on: EntityRef::Goal(goal.clone()),
+            plan_version: Some(1),
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+    await_delta(&mut ws, |e| match e {
+        EventKind::GateReleased {
+            kind: GateKind::Plan,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
+    // The plan's bead is materialized with its REAL detail (not the empty-acceptance fold helper).
+    let acceptance = await_delta(&mut ws, |e| match e {
+        EventKind::BeadCreated {
+            title,
+            acceptance_criteria,
+            ..
+        } if title == "decomposed bead A" => Some(acceptance_criteria.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        acceptance, "A is done",
+        "the decomposed bead carries the plan's real acceptance criteria"
     );
 
     server.shutdown().await;

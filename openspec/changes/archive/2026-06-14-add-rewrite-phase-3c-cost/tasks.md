@@ -27,5 +27,5 @@
 
 ## 5. Wire + validation
 - [x] 5.1 New wire types (`ConditionCause`, `CostObserved`, `CostFigure`/`CostFigureTag`, `BudgetConfig`; the `Condition`/`EmitCondition`/`ConditionEmitted` cause field) — companion `*Tag`+`ALL`, `ts-rs` regen, drift/round-trip/`never`-default + exhaustiveness gates green. (`BudgetCleared` is engine-internal — off `EventKind`/the wire — like `BudgetExceeded`.)
-- [ ] 5.2 `openspec validate add-rewrite-phase-3c-cost --strict`; `cargo fmt --check` + `clippy -D warnings` (clean); all Rust + TS lanes + gates green. **Remaining:** an end-to-end harness test (fake-agent usage → budget pause) + validate.
+- [x] 5.2 `openspec validate add-rewrite-phase-3c-cost --strict` ✓; `cargo fmt --check` + `clippy -D warnings` clean; all Rust lanes green. The **end-to-end harness test** `a_budget_cap_circuit_breaks_dispatch_end_to_end` drives a fake-agent that burns transcript cost past a `$0.01` cap on real tmux → the classify→persist→rollup→evaluate→`BudgetExceeded`→`ESCALATION{cause:Budget}` pipeline fires end to end (via a new fake-agent `Usage` step).
 - [x] 5.3 **ADR-007** updated (Accepted/realized + the `Run→…→Workspace` rollup + the **budget-pause = open condition with autonomous release, no `GateKind::Budget`** note); `migrations/CHANGELOG.md` v6→v7 entry.

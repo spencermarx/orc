@@ -29,6 +29,10 @@ pub enum Step {
     Menu { prompt: String },
     /// Render a question and block until any answer line arrives.
     Question { text: String },
+    /// Emit a **cost/usage** turn into the transcript (3c) — the `result`-shaped line Claude appends
+    /// with `total_cost_usd` + token usage, which the supervisor classifies into a `CostObserved`
+    /// fact. `micro_usd` is the dollar figure in micro-dollars (millionths) so the step stays `Eq`.
+    Usage { micro_usd: u64, tokens: u64 },
     /// Block until an input line contains `pattern`.
     AwaitKeys { pattern: String },
     /// Go quiet for `ms` (or, if absent, effectively forever) — alive but idle/awaiting.

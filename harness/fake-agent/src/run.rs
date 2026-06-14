@@ -108,6 +108,17 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
                 let _ = write!(out, "\x07");
                 let _ = out.flush();
             }
+            Step::Usage { micro_usd, tokens } => {
+                // The `result`-shaped transcript line Claude appends with cost + token usage (3c) —
+                // the substrate the supervisor classifies into a `CostObserved`. micro-dollars → USD.
+                let cost_usd = *micro_usd as f64 / 1_000_000.0;
+                transcript_append(
+                    opts,
+                    &format!(
+                        r#"{{"type":"result","total_cost_usd":{cost_usd},"usage":{{"output_tokens":{tokens}}}}}"#
+                    ),
+                );
+            }
             Step::Permission { prompt } => {
                 run_prompt(opts, &mut out, AwaitingKind::Permission, prompt);
             }
