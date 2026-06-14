@@ -36,6 +36,10 @@ pub fn apply_event(tx: &Connection, project: &str, log_seq: i64, event: &EventKi
             kind,
             on,
             detail,
+            // The typed cause (3c) is persisted on the authoritative `condition` table and rebuilt into
+            // the engine's budget projection at hydration; the Inbox read-model column that surfaces it
+            // to the user is Phase-4 (Inbox rendering).
+            cause: _,
         } => {
             let d = kind.descriptor();
             if matches!(d.routing, Routing::Inbox) {
@@ -109,6 +113,9 @@ pub fn inbox(conn: &Connection, project: &str) -> Result<Vec<InboxItem>> {
                         kind: dec::<ConditionKind>(&kind)?,
                         on: entity_from_parts(&on_kind, &on_id)?,
                         detail,
+                        // The Inbox projection does not carry the typed cause yet (Phase-4 rendering);
+                        // the authoritative cause lives on the `condition` table + the engine projection.
+                        cause: None,
                     },
                     needs_you: needs_you != 0,
                     emitted_seq,
@@ -188,6 +195,7 @@ mod tests {
             kind: ConditionKind::Question,
             on: EntityRef::Bead(BeadId::new("b1")),
             detail: None,
+            cause: None,
         };
         let a = activity::append(&conn, &clock, "p1", "fleet", &ev).unwrap();
         apply_event(&conn, "p1", a.log_seq, &ev).unwrap();

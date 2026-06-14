@@ -25,15 +25,20 @@ pub fn activity(
     _now_ms: u64,
 ) -> Vec<EngineCommand> {
     match event {
-        EventKind::ProjectCreated { project: p, .. } => {
+        EventKind::ProjectCreated {
+            project: p,
+            workspace,
+            ..
+        } => {
             // A newly-created project starts at the documented defaults; its real resolved config
             // (incl. posture) arrives via `configure` + the `ProjectConfigResolved` activity the
-            // loader emits right after creation (and again at boot / on re-resolve).
-            orch.projects.entry(p).or_insert_with(|| ProjectOrch {
-                config: Default::default(),
-                open: Vec::new(),
-                withheld: Vec::new(),
-            });
+            // loader emits right after creation (and again at boot / on re-resolve). The workspace is
+            // recorded so the 3c budget circuit-breaker can check a workspace-scoped cap.
+            let entry = orch
+                .projects
+                .entry(p)
+                .or_insert_with(|| ProjectOrch::new_in_workspace(workspace.clone()));
+            entry.workspace = workspace;
             vec![]
         }
         EventKind::ProjectConfigResolved {
@@ -42,11 +47,10 @@ pub fn activity(
         } => {
             // The read-model mirror of the loader's resolution (the full config arrives via
             // `configure`; the activity stream records the posture so replay stays honest).
-            let entry = orch.projects.entry(p).or_insert_with(|| ProjectOrch {
-                config: Default::default(),
-                open: Vec::new(),
-                withheld: Vec::new(),
-            });
+            let entry = orch
+                .projects
+                .entry(p)
+                .or_insert_with(|| ProjectOrch::new_with_config(Default::default()));
             entry.config.posture = posture;
             vec![]
         }
@@ -184,7 +188,11 @@ pub fn activity(
                 vec![]
             }
         }
-        EventKind::ConditionEmitted { kind, on, .. } => {
+        EventKind::ConditionEmitted {
+            kind, on, cause, ..
+        } => {
+            // 3c — a budget Escalation opens the scope's circuit-breaker (the cross-cutting projection).
+            orch.note_condition_emitted(kind, &on, cause);
             if let Some(p) = orch.projects.get_mut(&project) {
                 if !p.open.iter().any(|(k, e)| *k == kind && *e == on) {
                     p.open.push((kind, on));
@@ -193,6 +201,8 @@ pub fn activity(
             vec![]
         }
         EventKind::ConditionResolved { trigger, on } => {
+            // 3c — an EscalationHandled clears any budget pause on the scope (the autonomous un-pause).
+            orch.note_condition_resolved(trigger, &on);
             if let Some(p) = orch.projects.get_mut(&project) {
                 // Resolve every open kind whose descriptor's auto-resolve trigger matches the key.
                 p.open

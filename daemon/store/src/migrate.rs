@@ -55,6 +55,11 @@ const STEPS: &[Step] = &[
         name: "restart continuity (the run_binding.role for fleet-reconcile posture rebuild)",
         up: step_6_run_binding_role,
     },
+    Step {
+        version: 7,
+        name: "cost bounded context (persisted per-turn cost + the typed condition.cause)",
+        up: step_7_cost_and_cause,
+    },
 ];
 
 /// Apply every pending step in order, each in its own transaction. Returns the version reached.
@@ -394,26 +399,87 @@ fn step_6_run_binding_role(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Step 7 — the **cost bounded context** (3c) + the **typed condition cause**.
+///
+/// `cost_turn` is the persisted, restart-idempotent leaf: one row per (run, turn) carrying the honest
+/// availability union (cost/tokens are NULL iff `Unavailable` — never a fabricated `$0`). The
+/// **PRIMARY KEY (run, turn_index)** is the idempotency backstop — re-reading a transcript after a
+/// restart re-ingests the same turns, which `INSERT OR IGNORE` absorbs, so the Run→Bead→Goal→Project→
+/// Workspace rollups (summed up the entity FK chain) never double-count. `at_ms` stamps the observation
+/// for monthly-window budget accounting (clock-as-data). `condition.cause` (nullable `ConditionCause`)
+/// adds the typed reason an escalation was raised (M2 left it a detail string).
+fn step_7_cost_and_cause(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "ALTER TABLE condition ADD COLUMN cause TEXT;  -- nullable ConditionCause (3c)
+         CREATE TABLE cost_turn (
+             run          TEXT NOT NULL,
+             turn_index   INTEGER NOT NULL,
+             availability TEXT NOT NULL,   -- Known | Estimated | Unavailable (the honest union)
+             cost_usd     REAL,            -- NULL iff availability = Unavailable (never $0)
+             tokens       INTEGER,         -- NULL iff availability = Unavailable
+             at_ms        INTEGER NOT NULL,-- observation time (clock-as-data) for monthly windowing
+             PRIMARY KEY (run, turn_index) -- the per-turn idempotency backstop
+         );
+         CREATE INDEX cost_turn_by_run ON cost_turn (run);",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn target_is_six() {
-        assert_eq!(target_version(), 6);
+    fn target_is_seven() {
+        assert_eq!(target_version(), 7);
+    }
+
+    #[test]
+    fn v7_adds_the_cost_turn_leaf_and_the_typed_condition_cause() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        assert_eq!(run(&mut conn).unwrap(), 7);
+        // The cost leaf is keyed by (run, turn_index) — the per-turn idempotency backstop.
+        conn.execute(
+            "INSERT INTO cost_turn (run, turn_index, availability, cost_usd, tokens, at_ms)
+             VALUES ('r1', 0, 'Known', 1.5, 100, 1000)",
+            [],
+        )
+        .unwrap();
+        // A duplicate turn is rejected by the PK (re-ingesting a re-read transcript never double-counts).
+        let dup = conn.execute(
+            "INSERT INTO cost_turn (run, turn_index, availability, cost_usd, tokens, at_ms)
+             VALUES ('r1', 0, 'Estimated', 9.9, 999, 2000)",
+            [],
+        );
+        assert!(dup.is_err(), "the per-turn PK is the idempotency backstop");
+        // An Unavailable turn carries NULL cost/tokens (never a fabricated $0).
+        conn.execute(
+            "INSERT INTO cost_turn (run, turn_index, availability, cost_usd, tokens, at_ms)
+             VALUES ('r1', 1, 'Unavailable', NULL, NULL, 1001)",
+            [],
+        )
+        .unwrap();
+        // The typed `condition.cause` column is present + nullable.
+        let has_cause: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('condition') WHERE name = 'cause'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_cause, 1, "the condition.cause column exists");
     }
 
     #[test]
     fn fresh_db_migrates_straight_to_target() {
         let mut conn = Connection::open_in_memory().unwrap();
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 6);
+        assert_eq!(reached, 7);
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(v, 6);
+        assert_eq!(v, 7);
     }
 
     #[test]
@@ -510,7 +576,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 6);
+        assert_eq!(reached, 7);
         // The system project is typed; the v2 rows carry the new columns with sound defaults.
         let kind: String = conn
             .query_row(
@@ -536,7 +602,7 @@ mod tests {
             .unwrap();
         assert_eq!(involve, None, "NULL = the project config default");
         // Idempotent: a re-run applies nothing and stays at v3.
-        assert_eq!(run(&mut conn).unwrap(), 6);
+        assert_eq!(run(&mut conn).unwrap(), 7);
     }
 
     #[test]
@@ -555,7 +621,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 6);
+        assert_eq!(run(&mut conn).unwrap(), 7);
         // The pre-v4 binding carries the new rails with sound defaults: no bound round (not a
         // review run), no verdict produced.
         let (bound, produced): (Option<i64>, i64) = conn
@@ -586,7 +652,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 6);
+        assert_eq!(run(&mut conn).unwrap(), 7);
         // The pre-v5 goal carries a backfilled round-0 review row (NULL would be a typed hole).
         let round: i64 = conn
             .query_row(
@@ -613,7 +679,7 @@ mod tests {
             "a second gate on the same entity must be rejected"
         );
         // Idempotent: a re-run applies nothing and stays at v5.
-        assert_eq!(run(&mut conn).unwrap(), 6);
+        assert_eq!(run(&mut conn).unwrap(), 7);
     }
 
     #[test]
@@ -634,7 +700,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 6);
+        assert_eq!(run(&mut conn).unwrap(), 7);
         // The pre-v6 binding carries a NULL role (recorded from v6 on; the reconcile is conservative).
         let role: Option<String> = conn
             .query_row("SELECT role FROM run_binding WHERE run = 'r1'", [], |r| {
@@ -654,7 +720,7 @@ mod tests {
             .unwrap();
         assert_eq!(consumed, 0);
         // Idempotent: a re-run stays at v6.
-        assert_eq!(run(&mut conn).unwrap(), 6);
+        assert_eq!(run(&mut conn).unwrap(), 7);
     }
 
     #[test]
@@ -674,7 +740,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 6);
+        assert_eq!(reached, 7);
         // The v2 write-model tables now exist.
         for t in [
             "workspace",

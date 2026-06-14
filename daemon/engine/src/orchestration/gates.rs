@@ -28,7 +28,9 @@ pub fn agent_dead(
     safety_net(&project, &on, SafetyTrigger::Dead)
 }
 
-/// A budget-cap crossing (3c) → escalate through the **same** chokepoint as every other escalation.
+/// A budget-cap crossing (3c) → escalate through the **same** chokepoint as every other escalation
+/// (emitting `Escalation{cause:Budget}` on the scope; the fold's read model then opens the scope's
+/// circuit-breaker, which `ready()` consults).
 pub fn budget_exceeded(
     _orch: &OrchestrationState,
     project: ProjectId,
@@ -36,6 +38,23 @@ pub fn budget_exceeded(
     _now_ms: u64,
 ) -> Vec<EngineCommand> {
     safety_net(&project, &on, SafetyTrigger::Budget)
+}
+
+/// The **autonomous** budget un-pause (3c): cost re-evaluated spend under the cap → resolve the scope's
+/// budget `Escalation` via its `EscalationHandled` trigger (the same key the `Escalation` descriptor
+/// auto-resolves on), lifting the circuit-breaker. **Never** a human `Approve`. Idempotent (a resolve
+/// for a scope with no open budget escalation is a no-op at the store).
+pub fn budget_cleared(
+    _orch: &OrchestrationState,
+    project: ProjectId,
+    on: EntityRef,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
+    vec![resolve_condition(
+        &project,
+        AutoResolveTrigger::EscalationHandled,
+        on,
+    )]
 }
 
 /// `ProvideAnswer`: deliver an answer/unblock to the worker, resolve its open QUESTION/BLOCKED, and

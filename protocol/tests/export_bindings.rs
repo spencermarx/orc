@@ -10,11 +10,11 @@ use std::path::Path;
 use ts_rs::TS;
 
 use orc_protocol::domain::{
-    Agent, AgentCommandTag, AgentObservation, AutoResolveTrigger, AutonomyPosture, CommandFamily,
-    Condition, DomainSignal, DomainSignalTag, DomainStatus, DomainStatusKind, Entity,
-    EntityCommandTag, EventTag, FidelityMatrix, GateKind, LifecycleRail, LivenessFact, NeedsYou,
-    NodeState, Plan, ReviewVerdictTag, Routing, SupervisedWorker, SupervisorDirective,
-    WorkerSignal, WorkerSignalTag,
+    Agent, AgentCommandTag, AgentObservation, AutoResolveTrigger, AutonomyPosture, BudgetConfig,
+    CommandFamily, Condition, CostFigureTag, CostObserved, DomainSignal, DomainSignalTag,
+    DomainStatus, DomainStatusKind, Entity, EntityCommandTag, EventTag, FidelityMatrix, GateKind,
+    LifecycleRail, LivenessFact, NeedsYou, NodeState, Plan, ReviewVerdictTag, Routing,
+    SupervisedWorker, SupervisorDirective, WorkerSignal, WorkerSignalTag,
 };
 use orc_protocol::wire::{ClientMessage, QueryResultTag, QueryTag, ServerMessage};
 
@@ -68,6 +68,12 @@ fn export_bindings() {
     // EventKind), exported explicitly so its `Plan.ts`/`PlanMode.ts`/`PlannedBead.ts`/
     // `DecisionPoint.ts` bindings are stable roots for the Phase-4 co-planning surface.
     Plan::export_all_to(&dir).unwrap();
+    // The cost bounded context's boundary types (3c) — the supervisor→cost fact + the resolved budget
+    // slice (+ `CostFigure`/`CostFigureTag` transitively); roots for the Phase-4 Usage surface.
+    // (`ConditionCause` lands transitively via `Condition`.)
+    CostObserved::export_all_to(&dir).unwrap();
+    CostFigureTag::export_all_to(&dir).unwrap();
+    BudgetConfig::export_all_to(&dir).unwrap();
 
     write_barrel(&dir);
 }

@@ -79,6 +79,40 @@ pub enum Routing {
     Ambient,
 }
 
+/// The **typed reason** a condition was raised (3c) — the wire/store-safe projection of the engine's
+/// internal `SafetyTrigger`. The deployed model captured this only as a free `detail` string; the typed
+/// cause lets policy reason over *why* an escalation exists (the load-bearing case: a budget cap — the
+/// `ready()` circuit-breaker pauses new dispatch while an `Escalation` with `cause = Budget` is open on
+/// the scope). The engine `SafetyTrigger` type does **not** leak into `protocol`; this is its projection.
+/// `Escalation` is the only kind that carries a cause today; other kinds carry `None` (the kind is the
+/// reason). A unit enum — its own exhaustiveness witness via [`CONDITION_CAUSES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+pub enum ConditionCause {
+    /// Review rounds exhausted (bounded loop hit its cap).
+    MaxRounds,
+    /// A merge conflict the resolver could not settle.
+    ConflictUnsettled,
+    /// An out-of-scope discovery that needs a human call.
+    OutOfScope,
+    /// A worker exhausted its respawns (Dead) — never auto-torn-down.
+    Dead,
+    /// A budget cap was exceeded (3c) — the cause the `ready()` circuit-breaker keys on.
+    Budget,
+}
+
+/// Every condition cause, in declaration order (the exhaustiveness witness).
+pub const CONDITION_CAUSES: [ConditionCause; 5] = [
+    ConditionCause::MaxRounds,
+    ConditionCause::ConflictUnsettled,
+    ConditionCause::OutOfScope,
+    ConditionCause::Dead,
+    ConditionCause::Budget,
+];
+
+impl ConditionCause {
+    pub const ALL: [ConditionCause; 5] = CONDITION_CAUSES;
+}
+
 /// The data-driven metadata for one condition kind.
 ///
 /// A Rust-internal derived helper (computed from [`ConditionKind`] via the single data table); the
@@ -132,6 +166,10 @@ pub struct Condition {
     pub kind: ConditionKind,
     pub on: EntityRef,
     pub detail: Option<String>,
+    /// The **typed reason** this condition was raised (3c) — `Some` for an `Escalation` carrying a
+    /// cause (e.g. `Budget`), `None` where the kind itself is the reason. The wire/store projection of
+    /// the engine's `SafetyTrigger`.
+    pub cause: Option<ConditionCause>,
 }
 
 impl Condition {
@@ -152,6 +190,18 @@ mod tests {
     #[test]
     fn there_are_exactly_nine_conditions() {
         assert_eq!(CONDITION_KINDS.len(), 9);
+    }
+
+    #[test]
+    fn there_are_exactly_five_condition_causes_that_never_default() {
+        // CONDITION_KINDS stays 9; the cause is a separate typed projection (3c).
+        assert_eq!(CONDITION_CAUSES.len(), 5);
+        assert_eq!(ConditionCause::ALL.len(), 5);
+        for c in CONDITION_CAUSES {
+            let json = serde_json::to_string(&c).unwrap();
+            assert_eq!(serde_json::from_str::<ConditionCause>(&json).unwrap(), c);
+        }
+        assert!(serde_json::from_str::<ConditionCause>("\"Vibes\"").is_err());
     }
 
     #[test]
@@ -193,12 +243,14 @@ mod tests {
                 kind: ConditionKind::Question,
                 on: EntityRef::Bead(super::super::ids::BeadId::new("b1")),
                 detail: Some("which db?".into()),
+                cause: None,
             },
             Condition {
                 id: ConditionId::new("c2"),
                 kind: ConditionKind::Capacity,
                 on: EntityRef::Project(super::super::ids::ProjectId::new("p1")),
                 detail: None,
+                cause: None,
             },
         ];
         let needs = conditions

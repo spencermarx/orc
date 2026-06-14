@@ -9,9 +9,10 @@ use orc_engine::{
     MergeAttempt, OrchestrationConfig, OrchestrationState, ReviewVerdict,
 };
 use orc_protocol::domain::{
-    AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionId, ConditionKind,
-    DomainStatusKind, EntityCommand, EntityRef, EventKind, FoundKind, GateKind, GoalId, Harness,
-    LifecyclePhase, Plan, PlanMode, PlannedBead, ProjectId, RunId, WorkerSignal,
+    AgentCommand, AgentRole, AutoResolveTrigger, AutonomyPosture, BeadId, CommandKind,
+    ConditionCause, ConditionId, ConditionKind, DomainStatusKind, EntityCommand, EntityRef,
+    EventKind, FoundKind, GateKind, GoalId, Harness, LifecyclePhase, Plan, PlanMode, PlannedBead,
+    ProjectId, RunId, WorkerSignal,
 };
 
 // ── Phase 3b board helpers ────────────────────────────────────────────────────────────────────────────
@@ -227,12 +228,17 @@ fn settle(mut state: EngineState, project: &ProjectId, cmds: &[EngineCommand]) -
 fn entity_event(ec: &EntityCommand) -> Option<EventKind> {
     match ec {
         EntityCommand::EmitCondition {
-            kind, on, detail, ..
+            kind,
+            on,
+            detail,
+            cause,
+            ..
         } => Some(EventKind::ConditionEmitted {
             condition: ConditionId::new("c-test"),
             kind: *kind,
             on: on.clone(),
             detail: detail.clone(),
+            cause: *cause,
         }),
         EntityCommand::ResolveCondition { trigger, on, .. } => Some(EventKind::ConditionResolved {
             trigger: *trigger,
@@ -1398,6 +1404,72 @@ fn plan_feedback_respins_to_a_new_version_without_releasing_the_gate() {
         },
     );
     assert!(stale.is_empty(), "the superseded version is rejected");
+}
+
+#[test]
+fn an_open_budget_escalation_circuit_breaks_dispatch_until_cleared() {
+    // 3c — the budget circuit-breaker (the deployed no-op fix). YOLO so a ready bead would otherwise
+    // launch immediately; the open budget Escalation must pause it.
+    let s = seeded(yolo_cfg(), LifecyclePhase::Dispatch, &["b1"]);
+    let (s, _) = fold(
+        &s,
+        act(EventKind::ConditionEmitted {
+            condition: ConditionId::new("c-budget"),
+            kind: ConditionKind::Escalation,
+            on: EntityRef::Project(pid()),
+            detail: Some("budget cap exceeded".into()),
+            cause: Some(ConditionCause::Budget),
+        }),
+    );
+    let (_, blocked) = fold(
+        &s,
+        EngineEvent::Ready {
+            project: pid(),
+            beads: vec![bead("b1")],
+            now_ms: 0,
+        },
+    );
+    assert_eq!(
+        engineer_launches(&blocked),
+        0,
+        "an open budget escalation circuit-breaks new dispatch for the scope"
+    );
+
+    // The AUTONOMOUS un-pause: cost emits BudgetCleared → the fold resolves the escalation via
+    // EscalationHandled (NEVER a human Approve).
+    let (_, cleared) = fold(
+        &s,
+        EngineEvent::BudgetCleared {
+            project: pid(),
+            on: EntityRef::Project(pid()),
+            now_ms: 0,
+        },
+    );
+    assert!(
+        cleared.iter().any(|c| matches!(
+            c,
+            EngineCommand::Domain(CommandKind::Entity(EntityCommand::ResolveCondition {
+                trigger: AutoResolveTrigger::EscalationHandled,
+                ..
+            }))
+        )),
+        "the un-pause resolves via EscalationHandled, autonomously"
+    );
+    // Feed the resolution back → the circuit-breaker lifts → dispatch resumes under the cap.
+    let s2 = settle(s, &pid(), &cleared);
+    let (_, resumed) = fold(
+        &s2,
+        EngineEvent::Ready {
+            project: pid(),
+            beads: vec![bead("b1")],
+            now_ms: 0,
+        },
+    );
+    assert_eq!(
+        engineer_launches(&resumed),
+        1,
+        "the autonomous clear resumes dispatch"
+    );
 }
 
 #[test]

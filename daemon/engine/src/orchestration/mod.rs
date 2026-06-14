@@ -33,9 +33,9 @@
 use std::collections::BTreeMap;
 
 use orc_protocol::domain::{
-    AgentCommand, AgentRole, AutoResolveTrigger, BeadId, CommandKind, ConditionKind,
-    DomainStatusKind, EntityCommand, EntityRef, GateKind, GoalId, InvolveChoice, InvolveOverrides,
-    LifecyclePhase, Plan, ProjectId, RunId,
+    AgentCommand, AgentRole, AutoResolveTrigger, BeadId, CommandKind, ConditionCause,
+    ConditionKind, DomainStatusKind, EntityCommand, EntityRef, GateKind, GoalId, InvolveChoice,
+    InvolveOverrides, LifecyclePhase, Plan, ProjectId, RunId, WorkspaceId,
 };
 
 use crate::config::{Hook, InvolveGate, OrchestrationConfig};
@@ -56,7 +56,7 @@ mod worker;
 // these by their `orchestration::*` path; the names are unchanged from the pre-decomposition module.
 pub use board::{board_launched, board_member_ended, plan_edited, plan_synthesized};
 pub use dispatch::ready;
-pub use gates::{agent_dead, approve, budget_exceeded, resume};
+pub use gates::{agent_dead, approve, budget_cleared, budget_exceeded, resume};
 pub use hydration::{HydratedBead, HydratedGoal, Hydration};
 pub use merge::{merge_outcome, rebased};
 pub use read_model::activity;
@@ -68,6 +68,10 @@ pub use worker::worker;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ProjectOrch {
     pub(crate) config: OrchestrationConfig,
+    /// The workspace this project belongs to (learned from `ProjectCreated`/hydration) — so the
+    /// budget circuit-breaker (3c) can check a **workspace**-scoped budget escalation against a
+    /// project's `ready()`, not only a project-scoped one.
+    pub(crate) workspace: WorkspaceId,
     /// Open conditions as `(kind, entity)` keys — the projection that lets the fold avoid re-emitting an
     /// already-open condition (the same dedupe the store enforces; never a bespoke counter). A small
     /// per-project list (neither key implements `Ord`, so not a set).
@@ -78,6 +82,29 @@ pub(crate) struct ProjectOrch {
     /// it; the fold mirrors that invariant). `add-restart-and-resume-continuity` rebuilds this from
     /// the durable record.
     pub(crate) withheld: Vec<(GateKind, EntityRef)>,
+}
+
+impl ProjectOrch {
+    /// A project seeded by the config loader (workspace defaults to the system workspace until
+    /// `ProjectCreated`/hydration learns the real one).
+    fn new_with_config(config: OrchestrationConfig) -> Self {
+        ProjectOrch {
+            config,
+            workspace: WorkspaceId::new("ws-system"),
+            open: Vec::new(),
+            withheld: Vec::new(),
+        }
+    }
+
+    /// A project seeded from an entity event in a known workspace (default config until resolved).
+    fn new_in_workspace(workspace: WorkspaceId) -> Self {
+        ProjectOrch {
+            config: OrchestrationConfig::default(),
+            workspace,
+            open: Vec::new(),
+            withheld: Vec::new(),
+        }
+    }
 }
 
 /// One goal's orchestration state.
@@ -150,6 +177,12 @@ pub struct OrchestrationState {
     pub(crate) projects: BTreeMap<ProjectId, ProjectOrch>,
     pub(crate) goals: BTreeMap<GoalId, GoalOrch>,
     pub(crate) beads: BTreeMap<BeadId, BeadOrch>,
+    /// The entity **scopes** with an open budget `Escalation` (3c) — the cross-cutting projection of
+    /// `Escalation{cause:Budget}` conditions (a Project or a Workspace), folded from `ConditionEmitted`/
+    /// `ConditionResolved` and rehydrated at boot. The `ready()` circuit-breaker consults it: while a
+    /// scope is paused, dispatch emits no new launches for it. **The open condition IS the pause** (no
+    /// boolean); it survives a restart by construction.
+    pub(crate) open_budget_scopes: Vec<EntityRef>,
 }
 
 impl OrchestrationState {
@@ -159,16 +192,12 @@ impl OrchestrationState {
     /// here — the fold only routes them; config enters the fold as **data**, never file I/O.
     pub fn configure(&mut self, project: ProjectId, config: OrchestrationConfig) {
         match self.projects.get_mut(&project) {
+            // Preserve the learned workspace (configure is the config seed; `ProjectCreated`/hydration
+            // sets the real workspace) — re-resolving config never clobbers it.
             Some(p) => p.config = config,
             None => {
-                self.projects.insert(
-                    project,
-                    ProjectOrch {
-                        config,
-                        open: Vec::new(),
-                        withheld: Vec::new(),
-                    },
-                );
+                self.projects
+                    .insert(project, ProjectOrch::new_with_config(config));
             }
         }
     }
@@ -249,6 +278,49 @@ impl OrchestrationState {
     pub fn project_harness(&self, project: &ProjectId) -> orc_protocol::domain::Harness {
         config_for(self, project).harness
     }
+
+    /// Whether new dispatch is **budget-paused** for a project (3c): an open `Escalation{cause:Budget}`
+    /// on the project **or** its workspace. The `ready()` circuit-breaker consults this before the
+    /// per-bead slot loop — composing with M2's per-bead `GateKind::Dispatch` withhold (orthogonal).
+    pub(crate) fn budget_paused(&self, project: &ProjectId) -> bool {
+        let on_project = EntityRef::Project(project.clone());
+        let on_workspace = self
+            .projects
+            .get(project)
+            .map(|p| EntityRef::Workspace(p.workspace.clone()));
+        self.open_budget_scopes
+            .iter()
+            .any(|s| *s == on_project || Some(s) == on_workspace.as_ref())
+    }
+
+    /// Whether a budget escalation is open on a scope (for assertions/inspection).
+    pub fn budget_scope_open(&self, on: &EntityRef) -> bool {
+        self.open_budget_scopes.contains(on)
+    }
+
+    /// Fold a `ConditionEmitted` into the budget-scope projection: an `Escalation{cause:Budget}` opens
+    /// the scope (idempotent). Other conditions are irrelevant to the circuit-breaker.
+    pub(crate) fn note_condition_emitted(
+        &mut self,
+        kind: ConditionKind,
+        on: &EntityRef,
+        cause: Option<ConditionCause>,
+    ) {
+        if kind == ConditionKind::Escalation
+            && cause == Some(ConditionCause::Budget)
+            && !self.open_budget_scopes.contains(on)
+        {
+            self.open_budget_scopes.push(on.clone());
+        }
+    }
+
+    /// Fold a `ConditionResolved` into the budget-scope projection: an `EscalationHandled` on a scope
+    /// clears its budget pause (the autonomous `BudgetCleared` un-pause resolves via this trigger).
+    pub(crate) fn note_condition_resolved(&mut self, trigger: AutoResolveTrigger, on: &EntityRef) {
+        if trigger == AutoResolveTrigger::EscalationHandled {
+            self.open_budget_scopes.retain(|s| s != on);
+        }
+    }
 }
 
 // ── The single safety-net chokepoint ─────────────────────────────────────────────────────────────────
@@ -281,28 +353,45 @@ pub(crate) fn safety_net(
     on: &EntityRef,
     trigger: SafetyTrigger,
 ) -> Vec<EngineCommand> {
-    let (kind, detail) = match trigger {
-        SafetyTrigger::Blocked { reason } => (ConditionKind::Blocked, Some(reason)),
-        SafetyTrigger::Question { text } => (ConditionKind::Question, Some(text)),
+    // Map the engine-internal trigger to (surfacing kind, typed cause, detail). The **cause** (3c) is
+    // the wire/store projection of the trigger — `Escalation`s now record *why* (e.g. `Budget`), not
+    // just a detail string; `Blocked`/`Question` carry no cause (the kind is the reason).
+    let (kind, cause, detail) = match trigger {
+        SafetyTrigger::Blocked { reason } => (ConditionKind::Blocked, None, Some(reason)),
+        SafetyTrigger::Question { text } => (ConditionKind::Question, None, Some(text)),
         SafetyTrigger::MaxRounds => (
             ConditionKind::Escalation,
+            Some(ConditionCause::MaxRounds),
             Some("review rounds exhausted".to_owned()),
         ),
         SafetyTrigger::ConflictUnsettled => (
             ConditionKind::Escalation,
+            Some(ConditionCause::ConflictUnsettled),
             Some("merge conflict could not be settled".to_owned()),
         ),
-        SafetyTrigger::OutOfScope { detail } => (ConditionKind::Escalation, Some(detail)),
+        SafetyTrigger::OutOfScope { detail } => (
+            ConditionKind::Escalation,
+            Some(ConditionCause::OutOfScope),
+            Some(detail),
+        ),
         SafetyTrigger::Dead => (
             ConditionKind::Escalation,
+            Some(ConditionCause::Dead),
             Some("worker exhausted its respawns (Dead)".to_owned()),
         ),
         SafetyTrigger::Budget => (
             ConditionKind::Escalation,
+            Some(ConditionCause::Budget),
             Some("budget cap exceeded".to_owned()),
         ),
     };
-    vec![emit_condition(project, kind, on.clone(), detail)]
+    vec![emit_condition_caused(
+        project,
+        kind,
+        on.clone(),
+        detail,
+        cause,
+    )]
 }
 
 // ── Phase-2 command builders (the fold emits these; the shell executes via the seam) ──────────────────
@@ -313,11 +402,25 @@ pub(crate) fn emit_condition(
     on: EntityRef,
     detail: Option<String>,
 ) -> EngineCommand {
+    emit_condition_caused(project, kind, on, detail, None)
+}
+
+/// Emit a condition carrying its **typed cause** (3c) — used by the safety-net chokepoint so an
+/// `Escalation` records *why* (e.g. `Budget`), not just a detail string. The ordinary `emit_condition`
+/// path carries `None` (the kind is the reason).
+pub(crate) fn emit_condition_caused(
+    project: &ProjectId,
+    kind: ConditionKind,
+    on: EntityRef,
+    detail: Option<String>,
+    cause: Option<ConditionCause>,
+) -> EngineCommand {
     EngineCommand::Domain(CommandKind::Entity(EntityCommand::EmitCondition {
         project: project.clone(),
         kind,
         on,
         detail,
+        cause,
     }))
 }
 

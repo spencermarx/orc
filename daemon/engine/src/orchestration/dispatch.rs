@@ -50,6 +50,16 @@ pub fn ready(
     beads: Vec<orc_protocol::domain::BeadId>,
     _now_ms: u64,
 ) -> Vec<EngineCommand> {
+    // 3c — the **scope-level budget circuit-breaker**, evaluated BEFORE the per-bead slot loop: while
+    // an open `Escalation{cause:Budget}` is on this project or its workspace, dispatch emits **no new
+    // launches** for the scope and returns early (Capacity-style). This **composes with** (does not
+    // replace) M2's per-bead `GateKind::Dispatch` withhold below — the two are orthogonal (the budget
+    // guard is a project/workspace circuit-breaker released autonomously by cost re-evaluation; the
+    // dispatch gate is per-bead human approval). Already-running agents are unaffected. (This is the
+    // real fix for the deployed no-op: `ready()` consulted no condition before 3c.)
+    if orch.budget_paused(&project) {
+        return vec![];
+    }
     let config = config_for(orch, &project);
     let cap = config.max_workers as usize;
     // The dispatch gate (default Ask): under an Interactive posture a ready bead is **withheld** as a

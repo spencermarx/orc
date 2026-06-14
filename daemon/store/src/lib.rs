@@ -42,7 +42,7 @@ pub use seam::{AppendedEvent, Applied};
 pub use work::{ReadyBead, WorkTracking};
 
 /// The current write-schema version applied by [`Db::migrate`] (restart continuity → 6).
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// A journaled prompt-delivery intent (Phase-1 §6). Recorded pending before the prompt is sent and
 /// acked only on observed consumption, so a crash mid-write replays it exactly once.

@@ -292,8 +292,18 @@ pub enum EngineEvent {
         now_ms: u64,
     },
     /// A budget-cap crossing from the cost bounded context (3c seam) — a domain event, **not** a
-    /// liveness fact; it enters the **same** safety-net chokepoint as every other escalation.
+    /// liveness fact; it enters the **same** safety-net chokepoint as every other escalation (emitting
+    /// `Escalation{cause:Budget}` on the scope, which the `ready()` circuit-breaker then consults).
     BudgetExceeded {
+        project: ProjectId,
+        on: EntityRef,
+        now_ms: u64,
+    },
+    /// The **autonomous** budget un-pause (3c): cost re-evaluated spend against the (new-month/raised)
+    /// cap and found it under, so it emits this fact — the engine resolves the scope's budget
+    /// `Escalation` (via `EscalationHandled`), lifting the circuit-breaker. **Never** a human `Approve`
+    /// (that path is for human-judgment gates).
+    BudgetCleared {
         project: ProjectId,
         on: EntityRef,
         now_ms: u64,
@@ -452,6 +462,11 @@ pub fn fold(state: &EngineState, event: EngineEvent) -> (EngineState, Vec<Engine
             on,
             now_ms,
         } => orchestration::budget_exceeded(&next.orch, project, on, now_ms),
+        EngineEvent::BudgetCleared {
+            project,
+            on,
+            now_ms,
+        } => orchestration::budget_cleared(&next.orch, project, on, now_ms),
         EngineEvent::Resume {
             run,
             on,

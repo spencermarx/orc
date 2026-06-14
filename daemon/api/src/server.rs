@@ -334,6 +334,7 @@ async fn hydrate_orchestration_at_boot<H: AgentHost>(
                 detail: Some(
                     "reviewer verdict was claimed but its outcome was lost to a crash".into(),
                 ),
+                cause: None,
             },
             Some(&project),
             0,
@@ -1369,6 +1370,7 @@ fn present_synthesized_plan<H: AgentHost>(
                     kind: ConditionKind::Escalation,
                     on: EntityRef::Goal(goal.clone()),
                     detail: Some("the Captain produced an unparseable plan.json".into()),
+                    cause: None,
                 },
                 Some(project),
                 now_ms,
@@ -1458,6 +1460,7 @@ fn launch_roster<H: AgentHost>(
                 kind: ConditionKind::Capacity,
                 on: EntityRef::Project(project.clone()),
                 detail: None,
+                cause: None,
             },
             Some(&project),
             now_ms,

@@ -14,8 +14,8 @@
 use rusqlite::{params, Connection};
 
 use orc_protocol::domain::{
-    AgentRole, AutoResolveTrigger, AwaitingKind, ConditionKind, EntityCommand, EntityRef,
-    EventKind, GateKind, Harness, IdempotencyKey, ProjectId, RunId, RunState,
+    AgentRole, AutoResolveTrigger, AwaitingKind, ConditionCause, ConditionKind, EntityCommand,
+    EntityRef, EventKind, GateKind, Harness, IdempotencyKey, ProjectId, RunId, RunState,
 };
 use orc_protocol::wire::{CommandOutcome, Topic};
 
@@ -121,6 +121,7 @@ fn do_emit_condition(
     kind: ConditionKind,
     on: &EntityRef,
     detail: Option<&str>,
+    cause: Option<ConditionCause>,
 ) -> Result<AppendedEvent> {
     let cid = ids::mint_condition_id();
     let event = EventKind::ConditionEmitted {
@@ -128,9 +129,10 @@ fn do_emit_condition(
         kind,
         on: on.clone(),
         detail: detail.map(str::to_owned),
+        cause,
     };
     let a = activity::append(tx, clock, project, FLEET, &event)?;
-    condition::emit(tx, project, &cid, kind, on, detail, a.log_seq)?;
+    condition::emit(tx, project, &cid, kind, on, detail, cause, a.log_seq)?;
     projection::apply_event(tx, project, a.log_seq, &event)?;
     Ok(AppendedEvent {
         project: ProjectId::new(project),
@@ -397,6 +399,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
             kind,
             on,
             detail,
+            cause,
         } => Ok(vec![do_emit_condition(
             tx,
             clock,
@@ -404,6 +407,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
             *kind,
             on,
             detail.as_deref(),
+            *cause,
         )?]),
         EntityCommand::ResolveCondition {
             project,
@@ -568,6 +572,7 @@ impl Db {
                             ConditionKind::Question,
                             &entity,
                             None,
+                            None, // the mechanical liveness→QUESTION mapping carries no typed cause
                         )?);
                     }
                 }
@@ -608,7 +613,15 @@ impl Db {
         detail: Option<&str>,
     ) -> Result<Vec<AppendedEvent>> {
         let tx = self.conn.transaction()?;
-        let d = do_emit_condition(&tx, self.clock.as_ref(), project.as_str(), kind, on, detail)?;
+        let d = do_emit_condition(
+            &tx,
+            self.clock.as_ref(),
+            project.as_str(),
+            kind,
+            on,
+            detail,
+            None,
+        )?;
         tx.commit()?;
         Ok(vec![d])
     }

@@ -197,6 +197,7 @@ impl CommandResultId {
                         kind: ConditionKind::Question,
                         on: on.clone(),
                         detail: Some("which db?".into()),
+                        cause: None,
                     },
                     needs_you: true,
                     on,

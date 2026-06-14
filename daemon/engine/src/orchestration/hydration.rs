@@ -5,11 +5,9 @@
 //! the engine, and they emit no commands (the fold judgment is untouched; hydration only seeds state).
 
 use orc_protocol::domain::{
-    BeadId, ConditionKind, DomainStatusKind, EntityRef, GateKind, GoalId, InvolveOverrides,
-    LifecyclePhase, Plan, ProjectId, RunId,
+    BeadId, ConditionCause, ConditionKind, DomainStatusKind, EntityRef, GateKind, GoalId,
+    InvolveOverrides, LifecyclePhase, Plan, ProjectId, RunId, WorkspaceId,
 };
-
-use crate::config::OrchestrationConfig;
 
 use super::{BeadOrch, GoalOrch, OrchestrationState, ProjectOrch};
 
@@ -62,22 +60,43 @@ impl OrchestrationState {
                 },
             );
         }
-        for (project, kind, on) in h.conditions {
-            let p = self.projects.entry(project).or_insert_with(|| ProjectOrch {
-                config: OrchestrationConfig::default(),
-                open: Vec::new(),
-                withheld: Vec::new(),
-            });
+        // 3c — restore each project's workspace, so the budget circuit-breaker can check a
+        // workspace-scoped cap against the project's `ready()` (config-resolution seeds the system
+        // workspace; this learns the real one before any boot `EvaluateReady`).
+        // Enrich only projects already present in the read model with their workspace — never fabricate
+        // an empty `ProjectOrch` for an activity-less project (configure() seeds every real project at
+        // boot; the conditions/gates loops below create any other project that carries durable state),
+        // so "rebuild == live fold" holds.
+        for (project, workspace) in h.projects {
+            if let Some(p) = self.projects.get_mut(&project) {
+                p.workspace = workspace;
+            }
+        }
+        // 3c — collect the open budget escalations as we rebuild the open-condition projection, so the
+        // circuit-breaker is paused at boot before the first `EvaluateReady` (no separate step).
+        let mut budget_scopes: Vec<EntityRef> = Vec::new();
+        for (project, kind, on, cause) in h.conditions {
+            if kind == ConditionKind::Escalation && cause == Some(ConditionCause::Budget) {
+                budget_scopes.push(on.clone());
+            }
+            let p = self
+                .projects
+                .entry(project)
+                .or_insert_with(|| ProjectOrch::new_with_config(Default::default()));
             if !p.open.iter().any(|(k, e)| *k == kind && *e == on) {
                 p.open.push((kind, on));
             }
         }
+        for s in budget_scopes {
+            if !self.open_budget_scopes.contains(&s) {
+                self.open_budget_scopes.push(s);
+            }
+        }
         for (project, kind, on) in h.gates {
-            let p = self.projects.entry(project).or_insert_with(|| ProjectOrch {
-                config: OrchestrationConfig::default(),
-                open: Vec::new(),
-                withheld: Vec::new(),
-            });
+            let p = self
+                .projects
+                .entry(project)
+                .or_insert_with(|| ProjectOrch::new_with_config(Default::default()));
             p.withheld.retain(|(_, e)| *e != on);
             p.withheld.push((kind, on));
         }
@@ -106,10 +125,14 @@ impl OrchestrationState {
 /// gates; consumed by [`OrchestrationState::hydrate`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hydration {
+    /// Each project's workspace (3c) — restores `ProjectOrch.workspace` so the budget circuit-breaker
+    /// can check a workspace-scoped cap.
+    pub projects: Vec<(ProjectId, WorkspaceId)>,
     pub goals: Vec<HydratedGoal>,
     pub beads: Vec<HydratedBead>,
-    /// Open conditions as `(project, kind, entity)` — the `open` projection.
-    pub conditions: Vec<(ProjectId, ConditionKind, EntityRef)>,
+    /// Open conditions as `(project, kind, entity, cause)` — the `open` projection (3c adds the typed
+    /// `cause`, so an open budget `Escalation` rehydrates the circuit-breaker before any `EvaluateReady`).
+    pub conditions: Vec<(ProjectId, ConditionKind, EntityRef, Option<ConditionCause>)>,
     /// Withheld gates as `(project, kind, entity)` — the `withheld` projection (M2's durable record).
     pub gates: Vec<(ProjectId, GateKind, EntityRef)>,
 }

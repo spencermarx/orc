@@ -34,6 +34,95 @@ the single source of truth — never describe a wire type that is not generated 
 
 ---
 
+## Cost bounded context — persisted per-turn cost + the typed condition cause (`SCHEMA_VERSION` 6 → 7)
+
+The `add-rewrite-phase-3c-cost` change meters real agent-CLI spend, rolls it up the entity subtree, and
+governs it with budgets — **never blocking the pure orchestration fold**. Budget enforcement is an **open
+`ESCALATION{cause:Budget}` condition** a `ready()` circuit-breaker consults (released **autonomously** by
+cost re-evaluation, never a human `Approve`); it is **not** a `GateKind`. One contiguous `Step{version: 7}`
+(steps 1–6 untouched).
+
+### SCHEMA MIGRATIONS (applied automatically on daemon boot)
+
+#### `cost_turn` — Additive (new table)
+
+**What:** `cost_turn(run, turn_index, availability, cost_usd, tokens, at_ms, PRIMARY KEY (run, turn_index))`
+— the persisted, restart-idempotent cost **leaf**. One row per agent turn; the **honest availability union**
+means `cost_usd`/`tokens` are **NULL iff `availability='Unavailable'`** (never a fabricated `$0`). **Why:**
+rollups (Run→Bead→Goal→Project→Workspace) sum up the entity FK chain over this persisted source; the
+**per-turn primary key** is the idempotency backstop, so re-reading a transcript after a restart re-ingests
+the same turns and the duplicate is absorbed — the rollups never double-count. `at_ms` stamps the
+observation (clock-as-data) for monthly-window budget accounting. **Power-loss:** forward-only `CREATE`.
+
+#### `condition` — Additive (`cause`)
+
+**What:** `cause TEXT` (nullable `ConditionCause`) — the **typed reason** an escalation was raised
+(`MaxRounds | ConflictUnsettled | OutOfScope | Dead | Budget`), the wire/store projection of the engine's
+internal `SafetyTrigger` (M2 captured this only as a free `detail` string). **Why:** the budget
+circuit-breaker keys on an open `Escalation` with `cause=Budget`; persisting the cause means the pause
+**survives a restart** (hydration rebuilds the open condition + its cause before the boot `EvaluateReady`).
+`CONDITION_KINDS` stays **9** — the cause is a separate typed projection, not a 10th kind. **Power-loss:**
+forward-only `ALTER … ADD COLUMN`.
+
+### WIRE-PROTOCOL CHANGES (regenerated from the domain model via ts-rs)
+
+#### `Condition` / `EmitCondition` / `ConditionEmitted` — Breaking (new `cause` field)
+
+**What:** Each gains **`cause: ConditionCause | null`**. New string union **`ConditionCause`** (5 variants)
++ the cost boundary types **`CostObserved{run, turn_index, figure}`**, **`CostFigure`** (the
+`Known | Estimated | Unavailable` availability union + `CostFigureTag`), and **`BudgetConfig`** (the resolved
+budget slice, moved into `protocol` so the cost crate stays `protocol`-only). **Client impact:** additive
+for readers; a client constructing `EmitCondition` supplies `cause` (`null` for non-budget conditions). The
+cost/budget types do **not** ride `EventKind`/the live WS wire — only their folded consequences do.
+
+### OPERATIONAL CHANGES
+
+#### The budget circuit-breaker — `ready()` now consults the open budget escalation
+
+**What:** `ready()` returns early (emits no new launches) for a project while an open `Escalation{cause:
+Budget}` is on the project **or its workspace** — **composing with** (not replacing) M2's per-bead
+`GateKind::Dispatch` withhold. **Why:** the deployed `ready()` consulted no condition, so a budget escalation
+surfaced but launches continued (a no-op pause). The un-pause is **autonomous** — cost emits `BudgetCleared`
+when spend drops under the (new-month/raised) cap → the engine resolves the escalation (via
+`EscalationHandled`), never a human `Approve`. **Action:** set `[budgets]` caps in `.orc/config`
+(`workspace_monthly_cap_usd` root-tier-only, `project_cap_usd`, `alert_threshold`); the soft alert raises an
+Inbox notice without pausing.
+
+---
+
+## Co-planning Architecture Board — the Plan value + the durable Plan gate (wire only, no schema)
+
+The `add-rewrite-phase-3b-co-planning-board` change adds the multi-agent planning board. It rides M2's
+existing `withheld_gate` table (**no schema migration**): a presented plan is withheld as a durable
+`GateKind::Plan` gate.
+
+### WIRE-PROTOCOL CHANGES (regenerated from the domain model via ts-rs)
+
+#### `AgentCommand::Approve` — Breaking (`plan_version`)
+
+**What:** `Approve{on}` → **`Approve{on, plan_version: number | null}`** — a `GateKind::Plan` approval
+carries the plan version it approves (a stale-version approval is rejected by the fold); the four non-plan
+gates carry `null`. New string union member **`GateKind::Plan`** (`GATE_KINDS` 4 → 5;
+`paired_condition(Plan)=PlanReview`, so the generic `Approve` release resolves `PLAN_REVIEW`). New
+**`Plan`** value (`version`, `mode: PlanMode {Draft|Extend|Critique}`, `beads: PlannedBead[]` with
+plan-local string dependency keys, `decision_points`) + its `plan.json`/`plan.md` artifacts under
+`{project}/.orc/goals/<goal_id>/`. **Client impact:** a client constructing `Approve` supplies
+`plan_version` (`null` for dispatch/merge/goal-review/delivery). The `Plan` value does **not** ride
+`EventKind`/the live WS wire — only its folded consequences (`GateWithheld`, `ConditionEmitted`,
+`BeadCreated`) do.
+
+### OPERATIONAL CHANGES
+
+#### The Plan phase launches a board roster
+
+**What:** Entering Plan launches a roster of `BoardMember` agents (the project's `[board] roster`, or the
+built-in **default five** — Lead Architect, Principal Eng ×2, Security, Data — when unconfigured); the
+Captain synthesizes a `plan.json`, presented behind the durable `GateKind::Plan` gate. **Action:** author
+`personas/{lead-architect,principal-eng,security,data}.md` exist by default; override per project under
+`{project}/.orc/`. Board members count against the per-project worker cap.
+
+---
+
 ## Restart and resume continuity (`SCHEMA_VERSION` 5 → 6)
 
 The `add-restart-and-resume-continuity` change makes a mid-goal daemon restart continue the goal

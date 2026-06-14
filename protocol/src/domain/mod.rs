@@ -8,6 +8,7 @@
 mod agent;
 mod command;
 mod condition;
+mod cost;
 mod entity;
 mod event;
 mod gate;
@@ -28,9 +29,10 @@ pub use command::{
     PersonaRef, PromptAnswer,
 };
 pub use condition::{
-    AutoResolveTrigger, Condition, ConditionDescriptor, ConditionKind, NeedsYou, Routing,
-    CONDITION_KINDS,
+    AutoResolveTrigger, Condition, ConditionCause, ConditionDescriptor, ConditionKind, NeedsYou,
+    Routing, CONDITION_CAUSES, CONDITION_KINDS,
 };
+pub use cost::{BudgetConfig, CostFigure, CostFigureTag, CostObserved};
 pub use entity::{
     AutonomyPosture, BeadProvision, Entity, InvolveChoice, InvolveOverrides, ProjectKind,
 };

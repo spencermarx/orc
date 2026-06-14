@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::agent::{AgentRole, EntityRef, Harness};
-use super::condition::{AutoResolveTrigger, ConditionKind};
+use super::condition::{AutoResolveTrigger, ConditionCause, ConditionKind};
 use super::entity::InvolveOverrides;
 use super::gate::GateKind;
 use super::ids::{BeadId, GoalId, ProjectId, RunId, WorkspaceId};
@@ -253,12 +253,14 @@ pub enum EntityCommand {
         bead: BeadId,
         status: DomainStatusKind,
     },
-    /// Emit a condition onto an entity (persisted open with its resolution key).
+    /// Emit a condition onto an entity (persisted open with its resolution key). `cause` is the typed
+    /// reason (3c) — `Some(Budget)` for a budget `Escalation`, `None` where the kind is the reason.
     EmitCondition {
         project: ProjectId,
         kind: ConditionKind,
         on: EntityRef,
         detail: Option<String>,
+        cause: Option<ConditionCause>,
     },
     /// Resolve the open condition(s) matching a resolution key `(trigger, on)`.
     ResolveCondition {
@@ -440,6 +442,7 @@ mod tests {
                 kind: ConditionKind::Question,
                 on: EntityRef::Bead(BeadId::new("b1")),
                 detail: Some("which db?".into()),
+                cause: None,
             },
             EntityCommand::ResolveCondition {
                 project: ProjectId::new("p1"),

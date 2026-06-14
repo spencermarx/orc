@@ -183,6 +183,7 @@ fn run_scenario(config: OrchestrationConfig) -> (OrchestrationState, Db, Project
             kind: ConditionKind::Question,
             on: EntityRef::Bead(b2.clone()),
             detail: Some("which db?".into()),
+            cause: None,
         },
     );
     // Advance the goal into Review (the authoritative goal round → 1).

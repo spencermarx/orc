@@ -5,13 +5,16 @@
 
 use rusqlite::{params, Connection};
 
-use orc_protocol::domain::{AutoResolveTrigger, Condition, ConditionId, ConditionKind, EntityRef};
+use orc_protocol::domain::{
+    AutoResolveTrigger, Condition, ConditionCause, ConditionId, ConditionKind, EntityRef,
+};
 
 use crate::enc::{dec, enc, entity_from_parts, entity_parts};
 use crate::Result;
 
 /// Persist an emitted condition **open** with its resolution key `(auto_resolve_on, on)`. Routing and
 /// the needs-you rollup derive generically from the descriptor (asserted by the protocol's own tests).
+#[allow(clippy::too_many_arguments)] // a persistence helper mirroring the condition row's columns
 pub fn emit(
     tx: &Connection,
     project: &str,
@@ -19,14 +22,18 @@ pub fn emit(
     kind: ConditionKind,
     on: &EntityRef,
     detail: Option<&str>,
+    cause: Option<ConditionCause>,
     emitted_seq: i64,
 ) -> Result<()> {
     let (on_kind, on_id) = entity_parts(on);
     let auto = kind.descriptor().auto_resolve_on;
+    // The typed cause (3c) — `Some(Budget)` for a budget escalation, `None` where the kind is the
+    // reason. Persisted so the budget circuit-breaker survives a restart with its cause.
+    let cause_enc = cause.map(|c| enc(&c)).transpose()?;
     tx.execute(
         "INSERT INTO condition
-           (id, project_id, kind, on_kind, on_id, detail, auto_resolve_on, state, resolved_seq, emitted_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'open', NULL, ?8)",
+           (id, project_id, kind, on_kind, on_id, detail, cause, auto_resolve_on, state, resolved_seq, emitted_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'open', NULL, ?9)",
         params![
             id.as_str(),
             project,
@@ -34,6 +41,7 @@ pub fn emit(
             on_kind,
             on_id,
             detail,
+            cause_enc,
             enc(&auto)?,
             emitted_seq
         ],
@@ -148,7 +156,7 @@ pub fn is_open(conn: &Connection, id: &str) -> Result<bool> {
 pub fn read_condition(conn: &Connection, id: &str) -> Result<Option<Condition>> {
     let row = conn
         .query_row(
-            "SELECT id, kind, on_kind, on_id, detail FROM condition WHERE id = ?1 AND state = 'open'",
+            "SELECT id, kind, on_kind, on_id, detail, cause FROM condition WHERE id = ?1 AND state = 'open'",
             [id],
             |r| {
                 Ok((
@@ -157,6 +165,7 @@ pub fn read_condition(conn: &Connection, id: &str) -> Result<Option<Condition>> 
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, Option<String>>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                 ))
             },
         )
@@ -167,11 +176,12 @@ pub fn read_condition(conn: &Connection, id: &str) -> Result<Option<Condition>> 
         })?;
     match row {
         None => Ok(None),
-        Some((id, kind, on_kind, on_id, detail)) => Ok(Some(Condition {
+        Some((id, kind, on_kind, on_id, detail, cause)) => Ok(Some(Condition {
             id: ConditionId::new(id),
             kind: dec::<ConditionKind>(&kind)?,
             on: entity_from_parts(&on_kind, &on_id)?,
             detail,
+            cause: cause.map(|c| dec::<ConditionCause>(&c)).transpose()?,
         })),
     }
 }

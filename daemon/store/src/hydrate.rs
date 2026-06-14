@@ -43,10 +43,17 @@ impl Db {
     pub fn hydrate_orchestration(&self) -> Result<Hydration> {
         let mut hydration = Hydration::default();
         for project in self.projects()? {
+            // 3c — restore the project→workspace mapping so the budget circuit-breaker can check a
+            // workspace-scoped cap.
+            hydration
+                .projects
+                .push((project.id.clone(), project.workspace.clone()));
             self.hydrate_project_goals(&project.id, &mut hydration)?;
             self.hydrate_project_beads(&project.id, &mut hydration)?;
-            for (kind, on) in self.open_conditions(&project.id)? {
-                hydration.conditions.push((project.id.clone(), kind, on));
+            for (kind, on, cause) in self.open_conditions(&project.id)? {
+                hydration
+                    .conditions
+                    .push((project.id.clone(), kind, on, cause));
             }
             for (kind, on) in self.withheld_gates(&project.id)? {
                 hydration.gates.push((project.id.clone(), kind, on));
@@ -179,24 +186,34 @@ impl Db {
     }
 
     /// The open conditions on a project, as `(kind, entity)` — the `open` projection input.
+    #[allow(clippy::type_complexity)]
     pub fn open_conditions(
         &self,
         project: &ProjectId,
-    ) -> Result<Vec<(orc_protocol::domain::ConditionKind, EntityRef)>> {
+    ) -> Result<
+        Vec<(
+            orc_protocol::domain::ConditionKind,
+            EntityRef,
+            Option<orc_protocol::domain::ConditionCause>,
+        )>,
+    > {
         let mut stmt = self.conn.prepare(
-            "SELECT kind, on_kind, on_id FROM condition
+            "SELECT kind, on_kind, on_id, cause FROM condition
              WHERE project_id = ?1 AND state = 'open' ORDER BY emitted_seq",
         )?;
-        let rows: Vec<(String, String, String)> = stmt
+        let rows: Vec<(String, String, String, Option<String>)> = stmt
             .query_map([project.as_str()], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?
             .collect::<std::result::Result<_, _>>()?;
         rows.into_iter()
-            .map(|(kind, on_kind, on_id)| {
+            .map(|(kind, on_kind, on_id, cause)| {
                 Ok((
                     dec::<orc_protocol::domain::ConditionKind>(&kind)?,
                     entity_from_parts(&on_kind, &on_id)?,
+                    cause
+                        .map(|c| dec::<orc_protocol::domain::ConditionCause>(&c))
+                        .transpose()?,
                 ))
             })
             .collect()

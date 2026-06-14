@@ -293,6 +293,7 @@ fn an_emitted_condition_is_persisted_routed_and_counts_toward_needs_you() {
             kind: ConditionKind::Question,
             on: EntityRef::Bead(bead),
             detail: Some("which db?".into()),
+            cause: None,
         },
     )
     .unwrap();
@@ -316,6 +317,7 @@ fn a_trigger_resolves_only_the_matching_open_condition() {
                 kind: ConditionKind::Question,
                 on: EntityRef::Bead(bead.clone()),
                 detail: None,
+                cause: None,
             },
         )
         .unwrap();
@@ -349,6 +351,7 @@ fn re_delivering_a_trigger_is_a_noop_and_inbox_auto_clears() {
             kind: ConditionKind::Question,
             on: EntityRef::Bead(bead.clone()),
             detail: None,
+            cause: None,
         },
     )
     .unwrap();
@@ -626,6 +629,7 @@ fn inbox_rebuild_equals_incremental() {
             kind: ConditionKind::Question,
             on: EntityRef::Bead(a.clone()),
             detail: None,
+            cause: None,
         },
     )
     .unwrap();
@@ -636,6 +640,7 @@ fn inbox_rebuild_equals_incremental() {
             kind: ConditionKind::Blocked,
             on: EntityRef::Bead(b.clone()),
             detail: None,
+            cause: None,
         },
     )
     .unwrap();

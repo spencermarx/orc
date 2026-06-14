@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::agent::{AgentRole, EntityRef, Harness};
-use super::condition::{AutoResolveTrigger, ConditionKind};
+use super::condition::{AutoResolveTrigger, ConditionCause, ConditionKind};
 use super::entity::{AutonomyPosture, InvolveOverrides};
 use super::gate::GateKind;
 use super::ids::{BeadId, ConditionId, GoalId, ProjectId, RunId, WorkspaceId};
@@ -95,12 +95,14 @@ pub enum EventKind {
         bead: BeadId,
         status: DomainStatusKind,
     },
-    /// A condition was emitted onto an entity (persisted open with its resolution key).
+    /// A condition was emitted onto an entity (persisted open with its resolution key). `cause` is the
+    /// typed reason (3c) — `Some(Budget)` for a budget `Escalation`, `None` where the kind is the reason.
     ConditionEmitted {
         condition: ConditionId,
         kind: ConditionKind,
         on: EntityRef,
         detail: Option<String>,
+        cause: Option<ConditionCause>,
     },
     /// A condition was resolved — the `RESOLVED` log entry, naming its resolution key
     /// `(trigger, on)`. `RESOLVED` is never a condition row or a 10th kind, only this log entry.
@@ -271,6 +273,7 @@ mod tests {
                 kind: ConditionKind::Question,
                 on: EntityRef::Bead(BeadId::new("b1")),
                 detail: Some("which db?".into()),
+                cause: None,
             },
             EventKind::ConditionResolved {
                 trigger: AutoResolveTrigger::AnswerProvided,
