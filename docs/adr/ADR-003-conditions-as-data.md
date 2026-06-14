@@ -1,6 +1,6 @@
 # ADR-003: Conditions as data-driven descriptors
 
-- **Status:** Proposed
+- **Status:** **Accepted** — realized by M2 (gates-as-data) and extended by Phase 3b/3c
 - **Source of truth:** [`domain-model` spec](../../openspec/specs/domain-model/spec.md)
 - **Supplements:** [high-level plan §6](../../v2-specs/_planning/orc-rewrite-high-level-plan.md)
 
@@ -24,6 +24,17 @@ the gate's paired condition via that descriptor's auto-resolve trigger (closing 
 open-`DELIVERY` leak). At most one withheld gate per entity is a schema invariant. See the ADDED
 [`approval-and-safety`](../../openspec/specs/approval-and-safety/spec.md) requirement "Gates are data,
 durable, with one release discipline".
+
+## Extension (Phase 3b / 3c)
+The data-driven discipline absorbs the last two backend changes with **no new machinery**:
+- **3b** adds **`GateKind::Plan`** (`GATE_KINDS` → 5, `paired_condition(Plan) = PlanReview`) — the
+  co-planning board's durable plan gate rides the same `withheld`/generic-`Approve` machinery (the
+  approval merely carries the `plan_version` it releases). See [ADR-015](ADR-015-co-planning-board-state-machine.md).
+- **3c** adds a typed **`ConditionCause`** — the wire/store projection of the engine's `SafetyTrigger`
+  (the engine type never leaks into `protocol`), threaded through `Condition`/`EmitCondition`/the v7
+  `condition.cause` column — so a condition records *why* it was raised (the budget circuit-breaker
+  keys on `Escalation{cause:Budget}`). `CONDITION_KINDS` **stays 9** — the cause is a separate typed
+  projection, not a 10th kind. See [ADR-007](ADR-007-cost-bounded-context.md).
 
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

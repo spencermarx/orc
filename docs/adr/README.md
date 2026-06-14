@@ -9,7 +9,7 @@ competing source.
 |-----|-------|--------|-----------------|
 | [001](ADR-001-cqrs-lite-vs-event-sourcing.md) | CQRS-lite vs full event sourcing | **Accepted** | `state-store`/`command-seam`/`read-projections` (Phase 2; record-authoritative provision in the live execution path) |
 | [002](ADR-002-work-tracking-sqlite-vs-dolt.md) | Work-tracking in SQLite vs Dolt | **Accepted** | `work-tracking` (Phase 2; the done definition live since the live execution path) |
-| [003](ADR-003-conditions-as-data.md) | Conditions as data-driven descriptors | **Accepted** | `domain-model`; extended to **gates-as-data** by `approval-and-safety` (M2) |
+| [003](ADR-003-conditions-as-data.md) | Conditions as data-driven descriptors | **Accepted** | `domain-model`; **gates-as-data** (M2); extended by 3b (`GateKind::Plan`) + 3c (typed `ConditionCause`) |
 | [004](ADR-004-parametric-supervised-worker.md) | Parametric supervised-worker protocol | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, both tiers); production half in `agent-domain-signals` (M1) |
 | [005](ADR-005-lifecycle-phases-as-data.md) | Lifecycle phases as data | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, generic rail) |
 | [006](ADR-006-liveness-facts-vs-health-policy.md) | Supervision liveness-facts vs engine health-policy | **Accepted** | `agent-test-harness` |
