@@ -777,6 +777,7 @@ fn goal_review_involve_composes_the_verdict_and_the_human_approval() {
         &s,
         EngineEvent::Approve {
             on: EntityRef::Goal(gid()),
+            plan_version: None,
             now_ms: 0,
         },
     );
@@ -884,6 +885,7 @@ fn merge_gate_withholds_under_interactive_and_releases_on_approve() {
         &s,
         EngineEvent::Approve {
             on: EntityRef::Bead(bead("b1")),
+            plan_version: None,
             now_ms: 0,
         },
     );
@@ -927,6 +929,7 @@ fn dispatch_gate_withholds_and_releases_on_approve() {
         &s,
         EngineEvent::Approve {
             on: EntityRef::Bead(bead("b1")),
+            plan_version: None,
             now_ms: 0,
         },
     );

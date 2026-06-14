@@ -308,10 +308,16 @@ pub enum EngineEvent {
         now_ms: u64,
     },
     /// An explicit human approval releasing the one withheld gate on an entity (dispatch / merge /
-    /// goal-review / delivery — at most one per entity) under an Interactive posture: the fold
+    /// goal-review / delivery / plan — at most one per entity) under an Interactive posture: the fold
     /// releases the durable gate, resolves its paired condition, and performs the gated effect
-    /// (launch / ff-merge / advance-to-Deliver / execute-delivery).
-    Approve { on: EntityRef, now_ms: u64 },
+    /// (launch / ff-merge / advance-to-Deliver / execute-delivery / decompose-the-plan). For a
+    /// `GateKind::Plan` withhold the approval carries the `plan_version` it approves (a stale version
+    /// is rejected by the fold); the four non-plan gates carry `None`.
+    Approve {
+        on: EntityRef,
+        plan_version: Option<u32>,
+        now_ms: u64,
+    },
 }
 
 /// A typed output of the fold — an effect for the imperative shell (supervisor/api/store/git) to
@@ -399,7 +405,11 @@ pub fn fold(state: &EngineState, event: EngineEvent) -> (EngineState, Vec<Engine
             text,
             now_ms,
         } => orchestration::resume(&mut next.orch, run, on, text, now_ms),
-        EngineEvent::Approve { on, now_ms } => orchestration::approve(&mut next.orch, on, now_ms),
+        EngineEvent::Approve {
+            on,
+            plan_version,
+            now_ms,
+        } => orchestration::approve(&mut next.orch, on, plan_version, now_ms),
     };
     (next, commands)
 }

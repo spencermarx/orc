@@ -657,6 +657,7 @@ async fn approve_releases_a_withheld_gate_over_the_wire() {
         "approve",
         CommandKind::AgentControl(AgentCommand::Approve {
             on: EntityRef::Goal(goal.clone()),
+            plan_version: None,
         }),
     )
     .await;
@@ -676,6 +677,7 @@ async fn approve_releases_a_withheld_gate_over_the_wire() {
         "approve-again",
         CommandKind::AgentControl(AgentCommand::Approve {
             on: EntityRef::Goal(goal.clone()),
+            plan_version: None,
         }),
     )
     .await;
@@ -1411,6 +1413,7 @@ async fn a_withheld_merge_gate_survives_a_restart_and_releases() {
         "approve-after-restart",
         CommandKind::AgentControl(AgentCommand::Approve {
             on: EntityRef::Bead(bead.clone()),
+            plan_version: None,
         }),
     )
     .await;

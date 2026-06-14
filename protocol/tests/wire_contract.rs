@@ -61,6 +61,7 @@ fn client_messages() -> Vec<ClientMessage> {
             idempotency_key: IdempotencyKey::new("k6"),
             kind: CommandKind::AgentControl(AgentCommand::Approve {
                 on: orc_protocol::domain::EntityRef::Bead(orc_protocol::domain::BeadId::new("b1")),
+                plan_version: None,
             }),
         }),
         ClientMessage::Command(Command {

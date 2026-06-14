@@ -16,12 +16,14 @@ use ts_rs::TS;
 
 use super::condition::ConditionKind;
 
-/// The four withheld-gate kinds. Serializes as a TS string union.
+/// The five withheld-gate kinds. Serializes as a TS string union.
 ///
 /// `Dispatch`/`Merge` surface no user-facing condition (they are reflected in the bead's read-model
-/// state); `GoalReview`/`Delivery` each pair with the same-named [`ConditionKind`] in the Inbox.
-/// (The Plan gate's withhold is 3b's to wire; 3c consults this shape for budget — neither adds a
-/// kind here without owning its semantics.)
+/// state); `GoalReview`/`Delivery`/`Plan` each pair with their user-facing [`ConditionKind`] in the
+/// Inbox. (3b's co-planning board withholds `Plan` once the Captain presents the synthesized plan;
+/// **3c consults the open-condition query for budget — it adds no `GateKind`**, because a budget cap
+/// clears autonomously on spend-drop/new-month, never by a human `Approve`, and is per-scope, which
+/// would collide with the at-most-one-gate-per-entity invariant.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 pub enum GateKind {
     /// A ready bead's dispatch is withheld (`gates.dispatch = Ask`) until approved.
@@ -32,18 +34,22 @@ pub enum GateKind {
     GoalReview,
     /// A goal's delivery pipeline is withheld pending the human's delivery go-ahead.
     Delivery,
+    /// A goal's co-planning plan is withheld pending the human's plan review (3b) — surfaces
+    /// `PLAN_REVIEW`; the generic `Approve{plan_version}` release resolves it and decomposes.
+    Plan,
 }
 
 /// Every gate kind, in declaration order (the exhaustiveness witness).
-pub const GATE_KINDS: [GateKind; 4] = [
+pub const GATE_KINDS: [GateKind; 5] = [
     GateKind::Dispatch,
     GateKind::Merge,
     GateKind::GoalReview,
     GateKind::Delivery,
+    GateKind::Plan,
 ];
 
 impl GateKind {
-    pub const ALL: [GateKind; 4] = GATE_KINDS;
+    pub const ALL: [GateKind; 5] = GATE_KINDS;
 
     /// The user-facing [`ConditionKind`] this gate surfaces while withheld, or `None` for a gate
     /// reflected only in read-model state. The **generic release** resolves this paired condition via
@@ -55,6 +61,7 @@ impl GateKind {
             GateKind::Merge => None,
             GateKind::GoalReview => Some(ConditionKind::GoalReview),
             GateKind::Delivery => Some(ConditionKind::Delivery),
+            GateKind::Plan => Some(ConditionKind::PlanReview),
         }
     }
 }
@@ -65,14 +72,14 @@ mod tests {
     use crate::domain::AutoResolveTrigger;
 
     #[test]
-    fn there_are_exactly_four_gate_kinds() {
-        assert_eq!(GATE_KINDS.len(), 4);
-        assert_eq!(GateKind::ALL.len(), 4);
+    fn there_are_exactly_five_gate_kinds() {
+        assert_eq!(GATE_KINDS.len(), 5);
+        assert_eq!(GateKind::ALL.len(), 5);
     }
 
     #[test]
     fn paired_conditions_resolve_through_their_descriptor() {
-        // The two surfacing gates pair with their same-named condition; the release resolves it via
+        // The surfacing gates pair with their user-facing condition; the release resolves it via
         // that condition's auto-resolve trigger (no open-condition leak).
         assert_eq!(
             GateKind::GoalReview.paired_condition(),
@@ -81,6 +88,19 @@ mod tests {
         assert_eq!(
             GateKind::Delivery.paired_condition(),
             Some(ConditionKind::Delivery)
+        );
+        // 3b's Plan gate surfaces PLAN_REVIEW; the generic Approve release resolves it via PlanApproved.
+        assert_eq!(
+            GateKind::Plan.paired_condition(),
+            Some(ConditionKind::PlanReview)
+        );
+        assert_eq!(
+            GateKind::Plan
+                .paired_condition()
+                .unwrap()
+                .descriptor()
+                .auto_resolve_on,
+            AutoResolveTrigger::PlanApproved
         );
         assert_eq!(GateKind::Dispatch.paired_condition(), None);
         assert_eq!(GateKind::Merge.paired_condition(), None);

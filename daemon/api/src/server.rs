@@ -770,8 +770,8 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
                     unknown_run(run)
                 }
             }
-            AgentCommand::Approve { on } => {
-                let outcome = approve_entity(state, &mut inner, on, 0);
+            AgentCommand::Approve { on, plan_version } => {
+                let outcome = approve_entity(state, &mut inner, on, *plan_version, 0);
                 let _ = inner.db.record_idempotency(&cmd.idempotency_key, &outcome);
                 outcome
             }
@@ -980,8 +980,8 @@ fn apply_domain<H: AgentHost>(
                 EngineEvent::HaltRequested { run },
                 now_ms,
             ),
-            AgentCommand::Approve { on } => {
-                let _ = approve_entity(state, inner, &on, now_ms);
+            AgentCommand::Approve { on, plan_version } => {
+                let _ = approve_entity(state, inner, &on, plan_version, now_ms);
             }
             AgentCommand::ProvideAnswer { on, text } => {
                 let _ = provide_answer(state, inner, &on, &text, now_ms);
@@ -1180,6 +1180,7 @@ fn approve_entity<H: AgentHost>(
     state: &Arc<AppState<H>>,
     inner: &mut Inner,
     on: &EntityRef,
+    plan_version: Option<u32>,
     now_ms: u64,
 ) -> CommandOutcome {
     let project = inner
@@ -1194,6 +1195,7 @@ fn approve_entity<H: AgentHost>(
         &project,
         EngineEvent::Approve {
             on: on.clone(),
+            plan_version,
             now_ms,
         },
         now_ms,

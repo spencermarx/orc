@@ -13,7 +13,7 @@ use orc_protocol::domain::{
     Agent, AgentCommandTag, AgentObservation, AutoResolveTrigger, AutonomyPosture, CommandFamily,
     Condition, DomainSignal, DomainSignalTag, DomainStatus, DomainStatusKind, Entity,
     EntityCommandTag, EventTag, FidelityMatrix, GateKind, LifecycleRail, LivenessFact, NeedsYou,
-    NodeState, ReviewVerdictTag, Routing, SupervisedWorker, SupervisorDirective, WorkerSignal,
+    NodeState, Plan, ReviewVerdictTag, Routing, SupervisedWorker, SupervisorDirective, WorkerSignal,
     WorkerSignalTag,
 };
 use orc_protocol::wire::{ClientMessage, QueryResultTag, QueryTag, ServerMessage};
@@ -64,6 +64,10 @@ fn export_bindings() {
     // The withheld-gate kind (M2) — reachable transitively via EventKind/EntityCommand, exported
     // explicitly so its `GateKind.ts` binding is a stable root.
     GateKind::export_all_to(&dir).unwrap();
+    // The co-planning plan value (3b) — engine-internal (rides PlanSynthesized/PlanArtifact, never
+    // EventKind), exported explicitly so its `Plan.ts`/`PlanMode.ts`/`PlannedBead.ts`/
+    // `DecisionPoint.ts` bindings are stable roots for the Phase-4 co-planning surface.
+    Plan::export_all_to(&dir).unwrap();
 
     write_barrel(&dir);
 }

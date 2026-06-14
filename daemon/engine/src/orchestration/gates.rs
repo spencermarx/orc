@@ -67,7 +67,12 @@ pub fn resume(
 /// trigger (the leak fix), then performs the kind's gated effect — Dispatch → launch the engineer;
 /// Merge → ff-merge; Delivery → execute the pipeline; GoalReview → advance to Deliver iff the
 /// reviewer verdict has already passed (the composed gate). No withheld gate → a no-op.
-pub fn approve(orch: &mut OrchestrationState, on: EntityRef, _now_ms: u64) -> Vec<EngineCommand> {
+pub fn approve(
+    orch: &mut OrchestrationState,
+    on: EntityRef,
+    _plan_version: Option<u32>,
+    _now_ms: u64,
+) -> Vec<EngineCommand> {
     let project = project_of(orch, &on);
     let Some(kind) = orch.withheld_gate(&project, &on) else {
         return vec![];

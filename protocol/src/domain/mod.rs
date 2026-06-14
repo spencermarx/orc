@@ -15,6 +15,7 @@ mod ids;
 mod liveness;
 mod observation;
 mod phase;
+mod plan;
 mod run_state;
 mod state_matrix;
 mod status;
@@ -44,6 +45,7 @@ pub use observation::{
     arbitrate, AgentObservation, FidelityEntry, FidelityMatrix, ObservationSource,
 };
 pub use phase::{LifecyclePhase, LifecycleRail, PhaseDescriptor, LIFECYCLE_PHASES};
+pub use plan::{DecisionPoint, Plan, PlanMode, PlannedBead, PLAN_MODES};
 pub use run_state::RunState;
 pub use state_matrix::{
     allowed_run_states, is_legal, legal_combinations, IllegalStateError, NodeState,

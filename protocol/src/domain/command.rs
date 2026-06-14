@@ -135,11 +135,16 @@ pub enum AgentCommand {
     AnswerPrompt { run: RunId, answer: PromptAnswer },
     /// Stop a running agent (the user verb that drives an engine `Reap`).
     Halt { run: RunId },
-    /// Release the one withheld gate on an entity (dispatch / merge / goal-review / delivery — at
-    /// most one per entity) — the wire producer of `EngineEvent::Approve`. The generic release
+    /// Release the one withheld gate on an entity (dispatch / merge / goal-review / delivery / plan —
+    /// at most one per entity) — the wire producer of `EngineEvent::Approve`. The generic release
     /// resolves the gate's paired condition and performs its gated effect. Without it the default
-    /// posture parks forever.
-    Approve { on: EntityRef },
+    /// posture parks forever. For a `GateKind::Plan` withhold (3b) the approval carries the
+    /// `plan_version` it approves — a stale-version approval is rejected by the fold; the four
+    /// non-plan gates carry `None`.
+    Approve {
+        on: EntityRef,
+        plan_version: Option<u32>,
+    },
     /// Answer an open QUESTION / clear a BLOCKED on an entity — the wire producer of
     /// `EngineEvent::Resume` (the answer is delivered down-channel, the condition resolved, and the
     /// worker resumed, so the loop **closes**).
@@ -377,6 +382,7 @@ mod tests {
             },
             AgentCommand::Approve {
                 on: EntityRef::Bead(BeadId::new("b1")),
+                plan_version: None,
             },
             AgentCommand::ProvideAnswer {
                 on: EntityRef::Bead(BeadId::new("b1")),
