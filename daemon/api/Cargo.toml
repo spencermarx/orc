@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 orc-protocol = { workspace = true }
+orc-cost = { workspace = true }
 orc-engine = { workspace = true }
 orc-store = { workspace = true }
 tokio = { workspace = true }

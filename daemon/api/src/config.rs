@@ -199,16 +199,9 @@ struct RawBoardMember {
 
 // ── The resolved slices (typed; meaningful emptiness banned) ─────────────────────────────────────────
 
-/// The **budget slice** (the cost bounded context — 3c — consumes it; defined once, here).
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct BudgetConfig {
-    /// The workspace monthly cap in USD (root tier only). `None` = uncapped.
-    pub workspace_monthly_cap_usd: Option<f64>,
-    /// The per-project cap in USD. `None` = uncapped.
-    pub project_cap_usd: Option<f64>,
-    /// The alert threshold as a fraction of a cap. `None` = no alert.
-    pub alert_threshold: Option<f64>,
-}
+/// The **budget slice** (the cost bounded context — 3c — consumes it). It lives in `protocol` (3c
+/// moved it there) so the cost crate stays `protocol`-only; the loader resolves it from `[budgets]`.
+pub use orc_protocol::domain::BudgetConfig;
 
 /// The **launch slice** — seeds the launch carrier's knobs (`LaunchKnobs`) per project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

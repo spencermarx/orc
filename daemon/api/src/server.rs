@@ -102,6 +102,12 @@ pub trait AgentHost: Send + Sync + 'static {
     /// for a harness with no structured channel — a domain signal/verdict is never fabricated from
     /// a screen scrape.
     fn domain_signals(&self, pane_id: &str) -> Result<Vec<DomainSignal>>;
+    /// The **ordered per-turn cost figures** observed from the harness's structured substrate (3c) —
+    /// classified off the **same** transcript liveness reads (cost never opens a *second* harness
+    /// reader). Empty for a harness whose `cost_source()` is not `Transcript`, so the run's cost is
+    /// honestly `Unavailable` — never a fabricated `$0`. The api ingests these into the cost context
+    /// behind the per-turn idempotency key.
+    fn costs(&self, pane_id: &str) -> Result<Vec<orc_protocol::domain::CostFigure>>;
     /// Capture a pane's current visible content.
     fn capture(&self, pane_id: &str) -> Result<String>;
     /// Whether the pane's process is still alive.
@@ -148,6 +154,9 @@ struct Inner {
     /// Each project's resolved **board roster** (3b) — read when the fold emits `LaunchRoster` to
     /// expand the co-planning board. Empty/unconfigured → the edge applies the default five.
     rosters: HashMap<ProjectId, Vec<crate::config::BoardMember>>,
+    /// Each project's resolved **budget slice** (3c) — read by the cost-ingest evaluation to govern
+    /// spend against the per-project + workspace caps. Default (uncapped) until config resolution.
+    budgets: HashMap<ProjectId, orc_protocol::domain::BudgetConfig>,
 }
 
 struct AppState<H: AgentHost> {
@@ -214,6 +223,7 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
             config_root: config.config_root,
             launch_configs: HashMap::new(),
             rosters: HashMap::new(),
+            budgets: HashMap::new(),
         }),
     });
 
@@ -518,8 +528,8 @@ fn resolve_project_config(inner: &mut Inner, project: &ProjectId) {
                 .insert(project.clone(), resolved.launch);
             // The board roster (3b) — read when the fold emits `LaunchRoster` to expand the board.
             inner.rosters.insert(project.clone(), resolved.roster);
-            // `resolved.budget` is the cost context's slice (3c wires its consumer); the roster is
-            // the board's (3b). Both ride this same resolution — one loader, not three.
+            // The budget slice (3c) — read by the cost-ingest evaluation to govern spend.
+            inner.budgets.insert(project.clone(), resolved.budget);
             let event = EventKind::ProjectConfigResolved {
                 project: project.clone(),
                 posture,
@@ -1271,6 +1281,109 @@ fn approve_entity<H: AgentHost>(
     CommandOutcome::Applied
 }
 
+// ── Phase 3c: budget governance (the cost context's verdict → the engine, never blocking the fold) ────
+
+/// Evaluate a project's spend (and its workspace's) against the resolved [`BudgetConfig`] caps and feed
+/// the verdict to the engine: a fresh **Exceeded** opens the scope's circuit-breaker (`BudgetExceeded`);
+/// a return to **Within** while paused lifts it autonomously (`BudgetCleared`); an **Alerting** crossing
+/// is an informational notice (the Inbox row is Phase-4). Cost stays a separate context — it produces a
+/// verdict the shell turns into a domain event; it never blocks the pure fold.
+fn govern_budget<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    project: &ProjectId,
+    now_ms: u64,
+) {
+    let budgets = inner.budgets.get(project).copied().unwrap_or_default();
+    let project_spend = inner.db.project_spend_usd(project).unwrap_or(0.0);
+    govern_scope(
+        state,
+        inner,
+        project,
+        EntityRef::Project(project.clone()),
+        project_spend,
+        budgets.project_cap_usd,
+        budgets.alert_threshold,
+        now_ms,
+    );
+    // The workspace monthly cap (root-tier; the same for every project in the workspace). The window
+    // is all-time for now — a wall-clock monthly reset rides the clock-as-data source (a follow-up).
+    if budgets.workspace_monthly_cap_usd.is_some() {
+        if let Some(workspace) = project_workspace(inner, project) {
+            let ws_spend = inner.db.workspace_spend_usd(&workspace, 0).unwrap_or(0.0);
+            govern_scope(
+                state,
+                inner,
+                project,
+                EntityRef::Workspace(workspace),
+                ws_spend,
+                budgets.workspace_monthly_cap_usd,
+                budgets.alert_threshold,
+                now_ms,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // a governance step over one scope's full (spend, cap, alert) tuple
+fn govern_scope<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    inner: &mut Inner,
+    project: &ProjectId,
+    on: EntityRef,
+    spend_usd: f64,
+    cap_usd: Option<f64>,
+    alert_threshold: Option<f64>,
+    now_ms: u64,
+) {
+    use orc_cost::BudgetStatus;
+    let paused = inner.engine.orch.budget_scope_open(&on);
+    match orc_cost::evaluate(spend_usd, cap_usd, alert_threshold) {
+        // A fresh hard-cap crossing — open the circuit-breaker (once; the open condition IS the pause).
+        BudgetStatus::Exceeded if !paused => apply_engine_at(
+            state,
+            inner,
+            project,
+            EngineEvent::BudgetExceeded {
+                project: project.clone(),
+                on,
+                now_ms,
+            },
+            now_ms,
+        ),
+        // Spend back under the cap while paused — the autonomous un-pause (never a human Approve).
+        BudgetStatus::Within if paused => apply_engine_at(
+            state,
+            inner,
+            project,
+            EngineEvent::BudgetCleared {
+                project: project.clone(),
+                on,
+                now_ms,
+            },
+            now_ms,
+        ),
+        BudgetStatus::Alerting { fraction } => {
+            tracing::info!(project = %project, ?on, fraction, "budget alert (Inbox surfacing is Phase-4)")
+        }
+        _ => {}
+    }
+}
+
+/// A project's workspace (for the workspace-cap rollup) — read from the durable project record.
+fn project_workspace(
+    inner: &Inner,
+    project: &ProjectId,
+) -> Option<orc_protocol::domain::WorkspaceId> {
+    inner
+        .db
+        .projects()
+        .ok()?
+        .into_iter()
+        .find(|p| &p.id == project)
+        .map(|p| p.workspace)
+}
+
 // ── Phase 3b: the co-planning board — edge expansions of the fold's typed intents ─────────────────────
 
 /// The stable project-relative directory for a goal's plan artifacts: `{repo}/.orc/goals/<goal_id>/`.
@@ -1912,6 +2025,24 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
             consumed_signals = signals.len();
             // Persist the cursor so a restart resumes here — the transcript re-read folds nothing.
             let _ = inner.db.set_signal_cursor(&run_id, consumed_signals);
+        }
+        // 3c — ingest the harness's per-turn cost telemetry (off the SAME transcript; cost opens no
+        // second reader) and **govern the budget**. Each turn is persisted idempotently (the per-turn
+        // PK absorbs a transcript re-read across a restart — no double-count), so we can re-offer the
+        // whole stream every tick. Re-evaluate budgets only when a NEW turn landed.
+        let costs = state.host.costs(&pane).unwrap_or_default();
+        let mut newly_ingested = false;
+        for (turn_index, figure) in costs.iter().enumerate() {
+            if inner
+                .db
+                .insert_cost_turn(&run_id, turn_index as u32, figure, now_ms as i64)
+                .unwrap_or(false)
+            {
+                newly_ingested = true;
+            }
+        }
+        if newly_ingested {
+            govern_budget(&state, &mut inner, &project, now_ms);
         }
         // A Dead worker escalates through the orchestration safety net (worktree preserved).
         if matches!(inner.engine.run_state(&run_id), Some(RunState::Dead)) {

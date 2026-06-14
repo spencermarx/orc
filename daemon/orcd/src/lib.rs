@@ -288,6 +288,21 @@ impl AgentHost for TmuxAgentHost {
             .unwrap_or_default())
     }
 
+    fn costs(&self, pane_id: &str) -> Result<Vec<orc_protocol::domain::CostFigure>> {
+        // 3c — cost rides the **same** transcript substrate, classified off the `usage` field; only a
+        // harness whose `cost_source()` is `Transcript` carries it (else the run's cost is honestly
+        // `Unavailable`). Cost never opens a second harness reader (harness-agnosticism holds).
+        let adapter = self.adapter_for_pane(pane_id)?;
+        if adapter.cost_source() != orc_supervisor::CostSource::Transcript {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .transcript_for_pane(pane_id)
+            .as_deref()
+            .map(orc_supervisor::observe_costs_file)
+            .unwrap_or_default())
+    }
+
     fn capture(&self, pane_id: &str) -> Result<String> {
         self.tmux.capture_pane(pane_id)
     }

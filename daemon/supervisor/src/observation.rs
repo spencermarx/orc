@@ -8,7 +8,12 @@
 
 use std::path::Path;
 
-use orc_protocol::domain::{AgentObservation, AwaitingKind, DomainSignal};
+use orc_protocol::domain::{AgentObservation, AwaitingKind, CostFigure, DomainSignal};
+
+/// A rough blended `$`/token estimate for harnesses that report **tokens but no cost** (the
+/// `Estimated` arm). Real Claude telemetry carries `total_cost_usd` (the `Known` arm), so this only
+/// drives the honest-but-derived fallback — never the authoritative figure.
+const ESTIMATED_USD_PER_TOKEN: f64 = 0.000_006;
 
 /// Glyphs that spin/tick and must not be read as real activity. **Unambiguous** glyphs only — braille
 /// and block rotators. ASCII spinners are deliberately excluded because they collide with real text
@@ -105,6 +110,48 @@ pub fn observe_domain_signals_file(path: &Path) -> Vec<DomainSignal> {
 /// collide; an unknown `type` is rejected, never defaulted.
 fn classify_domain_signal_line(line: &str) -> Option<DomainSignal> {
     serde_json::from_str(line.trim()).ok()
+}
+
+/// Classify the harness's transcript into **per-turn cost figures** (3c) — the same structured
+/// substrate liveness reads, off a different field. A line carrying a `usage` object (Claude emits one
+/// per turn, with `total_cost_usd` on the terminal `result`) yields a [`CostFigure`]: `Known` when a
+/// real `total_cost_usd` is present, else `Estimated` (tokens × a documented blended rate). A line with
+/// no usable usage yields nothing; a harness whose transcript carries no usage at all yields an empty
+/// stream, so the run's cost is **`Unavailable`** — **never** a fabricated `$0`. The cost context
+/// subscribes to these (the supervisor never lets cost open a *second* harness reader).
+pub fn observe_costs(jsonl: &str) -> Vec<CostFigure> {
+    jsonl.lines().filter_map(classify_cost_line).collect()
+}
+
+/// Read + classify a transcript file into the ordered per-turn cost figures (empty if absent).
+pub fn observe_costs_file(path: &Path) -> Vec<CostFigure> {
+    std::fs::read_to_string(path)
+        .map(|src| observe_costs(&src))
+        .unwrap_or_default()
+}
+
+fn classify_cost_line(line: &str) -> Option<CostFigure> {
+    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+    let usage = v.get("usage")?;
+    let token = |k: &str| {
+        usage
+            .get(k)
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0)
+    };
+    let tokens = token("input_tokens") + token("output_tokens");
+    let cost = v.get("total_cost_usd").and_then(serde_json::Value::as_f64);
+    match (cost, tokens) {
+        // No usable telemetry on this line — not a cost turn.
+        (None, 0) => None,
+        // A real dollar figure (Claude's `result`) — authoritative.
+        (Some(cost_usd), tokens) => Some(CostFigure::Known { cost_usd, tokens }),
+        // Tokens but no dollars — an honest, flagged estimate (never silently $0).
+        (None, tokens) => Some(CostFigure::Estimated {
+            cost_usd: tokens as f64 * ESTIMATED_USD_PER_TOKEN,
+            tokens,
+        }),
+    }
 }
 
 fn classify_transcript_line(line: &str) -> Option<AgentObservation> {
@@ -310,6 +357,32 @@ mod tests {
         );
         assert_eq!(observe_domain_signal(r#"{"type":"stop"}"#), None);
         assert_eq!(observe_domain_signal(r#"{"type":"telepathy"}"#), None);
+    }
+
+    #[test]
+    fn costs_classify_off_the_transcript_with_an_honest_availability() {
+        // Claude's terminal `result` carries `total_cost_usd` + usage → Known; a bare assistant turn
+        // with only usage tokens → Estimated; a line with no usage → not a cost turn.
+        let jsonl = concat!(
+            r#"{"type":"assistant","usage":{"input_tokens":100,"output_tokens":50}}"#,
+            "\n",
+            r#"{"type":"stop"}"#,
+            "\n",
+            r#"{"type":"result","total_cost_usd":0.0123,"usage":{"input_tokens":200,"output_tokens":80}}"#,
+        );
+        let figs = observe_costs(jsonl);
+        assert_eq!(figs.len(), 2, "two turns carry usage; `stop` carries none");
+        assert!(matches!(figs[0], CostFigure::Estimated { tokens: 150, .. }));
+        assert_eq!(
+            figs[1],
+            CostFigure::Known {
+                cost_usd: 0.0123,
+                tokens: 280
+            }
+        );
+        // A transcript with no usage at all → no figures → the run stays Unavailable (never $0).
+        assert!(observe_costs(r#"{"type":"assistant","text":"hi"}"#).is_empty());
+        assert!(observe_costs(r#"{"type":"stop"}"#).is_empty());
     }
 
     #[test]

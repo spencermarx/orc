@@ -18,6 +18,7 @@ use thiserror::Error;
 pub mod activity;
 pub mod clock;
 pub mod condition;
+pub mod cost;
 mod enc;
 pub mod git;
 pub mod hydrate;
