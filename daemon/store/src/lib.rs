@@ -26,6 +26,7 @@ pub mod ids;
 pub mod migrate;
 pub mod model;
 pub mod projection;
+pub mod query;
 pub mod seam;
 pub mod work;
 
@@ -42,8 +43,8 @@ pub use projection::InboxItem;
 pub use seam::{AppendedEvent, Applied};
 pub use work::{ReadyBead, WorkTracking};
 
-/// The current write-schema version applied by [`Db::migrate`] (restart continuity → 6).
-pub const SCHEMA_VERSION: i64 = 7;
+/// The current write-schema version applied by [`Db::migrate`] (UI read-projections → 8).
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// A journaled prompt-delivery intent (Phase-1 §6). Recorded pending before the prompt is sent and
 /// acked only on observed consumption, so a crash mid-write replays it exactly once.
@@ -78,6 +79,12 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 pub struct Db {
     conn: Connection,
     clock: Box<dyn Clock>,
+    /// The **War-Log provenance correlation** stamped on appends for the current command cascade — set
+    /// by the imperative shell at the cascade root (under the connection lock the single-writer
+    /// connection IS) and cleared after, so every append in one command's post-commit re-feed carries
+    /// the same `caused_by` while autonomous/liveness appends carry NULL. Never threaded through the
+    /// pure engine fold, never inside the `EventKind` JSON.
+    current_correlation: Option<orc_protocol::domain::CorrelationId>,
 }
 
 impl Db {
@@ -109,7 +116,11 @@ impl Db {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        let mut db = Db { conn, clock };
+        let mut db = Db {
+            conn,
+            clock,
+            current_correlation: None,
+        };
         // Boot order (store side): migrate write schema → integrity-check → migrate/rebuild read.
         db.migrate()?;
         db.integrity_check()?;
@@ -122,6 +133,14 @@ impl Db {
     /// `SystemTime::now`).
     pub fn clock_now_ms(&self) -> i64 {
         self.clock.now_ms()
+    }
+
+    /// Stamp (or clear) the **War-Log provenance correlation** for the current command cascade. The
+    /// imperative shell sets it from `Command.id` at the cascade root (under the connection lock) and
+    /// clears it (`None`) once the command completes, so a command's appends carry its correlation and
+    /// autonomous/liveness appends carry NULL. The lock serializes cascades → the stamp is unambiguous.
+    pub fn set_correlation(&mut self, correlation: Option<orc_protocol::domain::CorrelationId>) {
+        self.current_correlation = correlation;
     }
 
     /// Apply pending versioned migration steps in order (idempotent), reaching [`SCHEMA_VERSION`].

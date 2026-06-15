@@ -14,8 +14,9 @@
 use rusqlite::{params, Connection};
 
 use orc_protocol::domain::{
-    AgentRole, AutoResolveTrigger, AwaitingKind, ConditionCause, ConditionKind, EntityCommand,
-    EntityRef, EventKind, GateKind, Harness, IdempotencyKey, ProjectId, RunId, RunState,
+    AgentRole, AutoResolveTrigger, AwaitingKind, ConditionCause, ConditionKind, CorrelationId,
+    EntityCommand, EntityRef, EventKind, GateKind, Harness, IdempotencyKey, ProjectId, RunId,
+    RunState,
 };
 use orc_protocol::wire::{CommandOutcome, Topic};
 
@@ -29,16 +30,19 @@ use crate::{condition, ids, model, projection, work, Db, Result, StoreError, SYS
 /// **sequence space** the seq belongs to (seqs are per-(project, topic)): the fan-out keys its
 /// per-connection watermark on it so two projects' interleaved fleet deltas never suppress each
 /// other.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)] // not Eq: EventKind carries CostFigure (f64)
 pub struct AppendedEvent {
     pub project: ProjectId,
     pub topic: Topic,
     pub seq: i64,
     pub event: EventKind,
+    /// War-Log provenance — the correlation of the command that rooted this event's cascade (echoed on
+    /// the broadcast `Delta`); `None` for autonomous/liveness/agent-output appends.
+    pub caused_by: Option<CorrelationId>,
 }
 
 /// The result of applying a command: its outcome + the deltas committed (to broadcast after commit).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)] // not Eq: AppendedEvent carries EventKind (f64 cost)
 pub struct Applied {
     pub outcome: CommandOutcome,
     pub deltas: Vec<AppendedEvent>,
@@ -95,25 +99,34 @@ fn idem_put(
 
 const FLEET: &str = "fleet";
 
+/// Lift a provenance correlation string into the typed [`CorrelationId`] stamped on an `AppendedEvent`.
+fn corr(caused_by: Option<&str>) -> Option<CorrelationId> {
+    caused_by.map(CorrelationId::new)
+}
+
 fn emit_plain(
     tx: &Connection,
     clock: &dyn Clock,
     project: &str,
     event: EventKind,
+    caused_by: Option<&str>,
 ) -> Result<AppendedEvent> {
     // Materialize the write-model row first: `ProjectCreated` creates the very project the
-    // `activity_log` row's `project_id` foreign-keys to, so the row must exist before the append.
-    model::apply_event(tx, &ProjectId::new(project), &event)?;
-    let a = activity::append(tx, clock, project, FLEET, &event)?;
+    // `activity_log` row's `project_id` foreign-keys to, so the row must exist before the append. The
+    // clock stamps a new bead/goal's `created_at` (the same instant the creation event is appended).
+    model::apply_event(tx, &ProjectId::new(project), clock.now_ms(), &event)?;
+    let a = activity::append_caused(tx, clock, project, FLEET, &event, caused_by)?;
     projection::apply_event(tx, project, a.log_seq, &event)?;
     Ok(AppendedEvent {
         project: ProjectId::new(project),
         topic: Topic::Fleet,
         seq: a.seq,
         event,
+        caused_by: corr(caused_by),
     })
 }
 
+#[allow(clippy::too_many_arguments)] // a persistence helper mirroring the condition row's columns + provenance
 fn do_emit_condition(
     tx: &Connection,
     clock: &dyn Clock,
@@ -122,6 +135,7 @@ fn do_emit_condition(
     on: &EntityRef,
     detail: Option<&str>,
     cause: Option<ConditionCause>,
+    caused_by: Option<&str>,
 ) -> Result<AppendedEvent> {
     let cid = ids::mint_condition_id();
     let event = EventKind::ConditionEmitted {
@@ -131,7 +145,7 @@ fn do_emit_condition(
         detail: detail.map(str::to_owned),
         cause,
     };
-    let a = activity::append(tx, clock, project, FLEET, &event)?;
+    let a = activity::append_caused(tx, clock, project, FLEET, &event, caused_by)?;
     condition::emit(tx, project, &cid, kind, on, detail, cause, a.log_seq)?;
     projection::apply_event(tx, project, a.log_seq, &event)?;
     Ok(AppendedEvent {
@@ -139,6 +153,7 @@ fn do_emit_condition(
         topic: Topic::Fleet,
         seq: a.seq,
         event,
+        caused_by: corr(caused_by),
     })
 }
 
@@ -148,6 +163,7 @@ fn do_resolve_condition(
     project: &str,
     trigger: AutoResolveTrigger,
     on: &EntityRef,
+    caused_by: Option<&str>,
 ) -> Result<Option<AppendedEvent>> {
     // Peek first: a no-op resolve appends no `RESOLVED` log entry ("re-delivering a trigger is a no-op").
     if condition::open_ids_for_key(tx, project, trigger, on)?.is_empty() {
@@ -157,7 +173,7 @@ fn do_resolve_condition(
         trigger,
         on: on.clone(),
     };
-    let a = activity::append(tx, clock, project, FLEET, &event)?;
+    let a = activity::append_caused(tx, clock, project, FLEET, &event, caused_by)?;
     condition::resolve_keyed(tx, project, trigger, on, a.log_seq)?;
     projection::apply_event(tx, project, a.log_seq, &event)?;
     Ok(Some(AppendedEvent {
@@ -165,6 +181,7 @@ fn do_resolve_condition(
         topic: Topic::Fleet,
         seq: a.seq,
         event,
+        caused_by: corr(caused_by),
     }))
 }
 
@@ -180,6 +197,7 @@ fn do_withhold_gate(
     project: &str,
     kind: GateKind,
     on: &EntityRef,
+    caused_by: Option<&str>,
 ) -> Result<Option<AppendedEvent>> {
     let (on_kind, on_id) = entity_parts(on);
     let exists: i64 = tx.query_row(
@@ -194,7 +212,7 @@ fn do_withhold_gate(
         kind,
         on: on.clone(),
     };
-    let a = activity::append(tx, clock, project, FLEET, &event)?;
+    let a = activity::append_caused(tx, clock, project, FLEET, &event, caused_by)?;
     tx.execute(
         "INSERT INTO withheld_gate (project_id, gate_kind, on_kind, on_id, emitted_seq)
          VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -205,6 +223,7 @@ fn do_withhold_gate(
         topic: Topic::Fleet,
         seq: a.seq,
         event,
+        caused_by: corr(caused_by),
     }))
 }
 
@@ -217,6 +236,7 @@ fn do_release_gate(
     project: &str,
     kind: GateKind,
     on: &EntityRef,
+    caused_by: Option<&str>,
 ) -> Result<Option<AppendedEvent>> {
     let (on_kind, on_id) = entity_parts(on);
     let deleted = tx.execute(
@@ -230,12 +250,13 @@ fn do_release_gate(
         kind,
         on: on.clone(),
     };
-    let a = activity::append(tx, clock, project, FLEET, &event)?;
+    let a = activity::append_caused(tx, clock, project, FLEET, &event, caused_by)?;
     Ok(Some(AppendedEvent {
         project: ProjectId::new(project),
         topic: Topic::Fleet,
         seq: a.seq,
         event,
+        caused_by: corr(caused_by),
     }))
 }
 
@@ -251,18 +272,28 @@ fn bind_run_tx(
     inhabits: &EntityRef,
     project: &str,
     role: AgentRole,
+    harness: Harness,
     bound_round: Option<u32>,
 ) -> Result<()> {
     let (kind, id) = entity_parts(inhabits);
     tx.execute(
-        "INSERT INTO run_binding (run, project_id, entity_kind, entity_id, role, bound_round)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO run_binding (run, project_id, entity_kind, entity_id, role, harness, bound_round)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
          ON CONFLICT(run) DO UPDATE SET project_id = excluded.project_id,
                                         entity_kind = excluded.entity_kind,
                                         entity_id = excluded.entity_id,
                                         role = excluded.role,
+                                        harness = excluded.harness,
                                         bound_round = excluded.bound_round",
-        params![run.as_str(), project, kind, id, enc(&role)?, bound_round],
+        params![
+            run.as_str(),
+            project,
+            kind,
+            id,
+            enc(&role)?,
+            enc(&harness)?,
+            bound_round
+        ],
     )?;
     Ok(())
 }
@@ -291,7 +322,12 @@ fn run_entity_tx(conn: &Connection, run: &RunId) -> Result<Option<EntityRef>> {
 /// the deltas, or `Err(StoreError::Rejected)` for a domain rejection (e.g. a dependency cycle) that
 /// leaves the write model untouched. The agent-control family is **unrepresentable** here — the
 /// command union is split by family, so this seam can only ever receive an [`EntityCommand`].
-fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec<AppendedEvent>> {
+fn build(
+    tx: &Connection,
+    clock: &dyn Clock,
+    kind: &EntityCommand,
+    caused_by: Option<&str>,
+) -> Result<Vec<AppendedEvent>> {
     match kind {
         EntityCommand::CreateProject {
             workspace,
@@ -311,7 +347,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
                 // (one home for the resolution — consumers never re-default).
                 default_branch: default_branch.clone().unwrap_or_else(|| "main".to_owned()),
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
         }
         EntityCommand::CreateGoal {
             project,
@@ -329,7 +365,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
                 phase: *phase,
                 involve: involve.clone(),
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
         }
         EntityCommand::CreateBead {
             project,
@@ -347,7 +383,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
                 description: description.clone(),
                 acceptance_criteria: acceptance_criteria.clone(),
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
         }
         EntityCommand::SetGoalPhase {
             project,
@@ -358,7 +394,7 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
                 goal: goal.clone(),
                 phase: *phase,
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
         }
         EntityCommand::AddBeadDependency {
             project,
@@ -374,25 +410,29 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
                 bead: bead.clone(),
                 depends_on: depends_on.clone(),
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
         }
         EntityCommand::AssignBead { project, bead, run } => {
             let ev = EventKind::BeadAssigned {
                 bead: bead.clone(),
                 run: run.clone(),
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
         }
         EntityCommand::SetBeadStatus {
             project,
             bead,
             status,
         } => {
+            // The `BeadStatusSet` event carries the **round-bearing** `DomainStatus` — the round rides
+            // from the authoritative `bead_review` column (the command stays round-erased; the round is
+            // engine/store-owned). One source of the increment rule (see [`model::status_with_round`]).
+            let domain_status = model::status_with_round(tx, bead.as_str(), *status)?;
             let ev = EventKind::BeadStatusSet {
                 bead: bead.clone(),
-                status: *status,
+                status: domain_status,
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev)?])
+            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
         }
         EntityCommand::EmitCondition {
             project,
@@ -408,23 +448,24 @@ fn build(tx: &Connection, clock: &dyn Clock, kind: &EntityCommand) -> Result<Vec
             on,
             detail.as_deref(),
             *cause,
+            caused_by,
         )?]),
         EntityCommand::ResolveCondition {
             project,
             trigger,
             on,
         } => Ok(
-            do_resolve_condition(tx, clock, project.as_str(), *trigger, on)?
+            do_resolve_condition(tx, clock, project.as_str(), *trigger, on, caused_by)?
                 .into_iter()
                 .collect(),
         ),
         EntityCommand::WithholdGate { project, kind, on } => {
-            Ok(do_withhold_gate(tx, clock, project.as_str(), *kind, on)?
+            Ok(do_withhold_gate(tx, clock, project.as_str(), *kind, on, caused_by)?
                 .into_iter()
                 .collect())
         }
         EntityCommand::ReleaseGate { project, kind, on } => {
-            Ok(do_release_gate(tx, clock, project.as_str(), *kind, on)?
+            Ok(do_release_gate(tx, clock, project.as_str(), *kind, on, caused_by)?
                 .into_iter()
                 .collect())
         }
@@ -453,6 +494,9 @@ impl Db {
     /// Apply an **entity-lifecycle** command in one transaction (idempotency → write-model → activity
     /// append → live projection → commit). Returns the outcome + deltas to broadcast after commit.
     pub fn apply_command(&mut self, key: &IdempotencyKey, kind: &EntityCommand) -> Result<Applied> {
+        // The current command's provenance correlation (stamped by the imperative shell at the cascade
+        // root). A `Duplicate` is caught above (it appends nothing), so the original id is kept.
+        let caused_by = self.current_correlation.as_ref().map(|c| c.as_str().to_owned());
         let tx = self.conn.transaction()?;
         if let Some(prev) = idem_get(&tx, key)? {
             // A duplicate: nothing changes; replay the original disposition.
@@ -461,7 +505,7 @@ impl Db {
                 deltas: vec![],
             });
         }
-        let (outcome, deltas) = match build(&tx, self.clock.as_ref(), kind) {
+        let (outcome, deltas) = match build(&tx, self.clock.as_ref(), kind, caused_by.as_deref()) {
             Ok(deltas) => (CommandOutcome::Applied, deltas),
             Err(StoreError::Rejected(reason)) => (CommandOutcome::Rejected { reason }, vec![]),
             Err(e) => return Err(e), // real error → tx drops → rollback
@@ -505,7 +549,8 @@ impl Db {
             }
             _ => None,
         };
-        bind_run_tx(&tx, run, inhabits, &project, role, bound_round)?;
+        let caused_by = self.current_correlation.as_ref().map(|c| c.as_str().to_owned());
+        bind_run_tx(&tx, run, inhabits, &project, role, harness, bound_round)?;
         let deltas = vec![emit_plain(
             &tx,
             self.clock.as_ref(),
@@ -515,6 +560,7 @@ impl Db {
                 role,
                 harness,
             },
+            caused_by.as_deref(),
         )?];
         idem_put(&tx, self.clock.as_ref(), key, &CommandOutcome::Applied)?;
         tx.commit()?;
@@ -534,22 +580,25 @@ impl Db {
         topic: &Topic,
         event: &EventKind,
     ) -> Result<Vec<AppendedEvent>> {
+        let caused_by = self.current_correlation.as_ref().map(|c| c.as_str().to_owned());
         let tx = self.conn.transaction()?;
         let topic_key = activity::topic_key(topic);
-        let a = activity::append(
+        let a = activity::append_caused(
             &tx,
             self.clock.as_ref(),
             project.as_str(),
             &topic_key,
             event,
+            caused_by.as_deref(),
         )?;
-        model::apply_event(&tx, project, event)?;
+        model::apply_event(&tx, project, self.clock.now_ms(), event)?;
         projection::apply_event(&tx, project.as_str(), a.log_seq, event)?;
         let mut out = vec![AppendedEvent {
             project: project.clone(),
             topic: topic.clone(),
             seq: a.seq,
             event: event.clone(),
+            caused_by: corr(caused_by.as_deref()),
         }];
         match event {
             // Emit-once QUESTION on entering Awaiting for a question (Unknown fails safe to a human).
@@ -573,6 +622,7 @@ impl Db {
                             &entity,
                             None,
                             None, // the mechanical liveness→QUESTION mapping carries no typed cause
+                            caused_by.as_deref(),
                         )?);
                     }
                 }
@@ -592,6 +642,7 @@ impl Db {
                         project.as_str(),
                         AutoResolveTrigger::AnswerProvided,
                         &entity,
+                        caused_by.as_deref(),
                     )? {
                         out.push(delta);
                     }
@@ -612,6 +663,7 @@ impl Db {
         on: &EntityRef,
         detail: Option<&str>,
     ) -> Result<Vec<AppendedEvent>> {
+        let caused_by = self.current_correlation.as_ref().map(|c| c.as_str().to_owned());
         let tx = self.conn.transaction()?;
         let d = do_emit_condition(
             &tx,
@@ -621,6 +673,7 @@ impl Db {
             on,
             detail,
             None,
+            caused_by.as_deref(),
         )?;
         tx.commit()?;
         Ok(vec![d])
@@ -725,6 +778,18 @@ impl Db {
     /// The "Needs you" rollup (open needs-you conditions; read ≠ resolved).
     pub fn needs_you(&self, project: &ProjectId) -> Result<u32> {
         condition::needs_you_count(&self.conn, project.as_str())
+    }
+
+    /// Whether an open condition of `kind` exists on `on` — the **authoritative** open-condition check
+    /// (the `condition` table), independent of the fold's in-memory read model (which only tracks
+    /// projects it has materialized). The budget re-eval pass's `BudgetAlert` emit-once guard reads this.
+    pub fn condition_open(
+        &self,
+        project: &ProjectId,
+        kind: ConditionKind,
+        on: &EntityRef,
+    ) -> Result<bool> {
+        condition::open_exists(&self.conn, project.as_str(), kind, on)
     }
 
     /// The live Inbox queue for a project (the served read model; rendering is Phase 4).

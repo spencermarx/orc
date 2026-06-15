@@ -12,9 +12,9 @@ use std::path::PathBuf;
 use rusqlite::{params, Connection, OptionalExtension};
 
 use orc_protocol::domain::{
-    AutonomyPosture, BeadId, BeadProvision, BeadView, DomainStatusKind, EntityRef, EventKind,
-    GoalId, GoalView, LifecyclePhase, ProjectId, ProjectKind, ProjectView, RunId, RunState,
-    WorkspaceId,
+    AutonomyPosture, BeadId, BeadProvision, BeadView, DomainStatus, DomainStatusKind, EntityRef,
+    EventKind, GateKind, GoalId, GoalView, InvolveChoice, InvolveOverrides, LifecyclePhase,
+    MergeState, ProjectId, ProjectKind, ProjectView, RunId, RunState, WorkspaceId,
 };
 
 use crate::enc::{dec, enc};
@@ -23,7 +23,11 @@ use crate::{Result, StoreError};
 /// Materialize the write-model row(s) implied by one activity event, within the caller's transaction.
 /// Exhaustive over [`EventKind`] (no catch-all): condition + agent-liveness events carry no entity-row
 /// mutation here (conditions are handled by [`crate::condition`]; the run→entity binding by the seam).
-pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> Result<()> {
+///
+/// `now_ms` is the store clock at the time the event is materialized — the honest **creation time**
+/// stamped on a newly-created `bead`/`goal` row's `created_at` (the same instant the creation event is
+/// appended to the activity log); other events ignore it.
+pub fn apply_event(tx: &Connection, project: &ProjectId, now_ms: i64, event: &EventKind) -> Result<()> {
     match event {
         EventKind::ProjectCreated {
             project: p,
@@ -75,8 +79,8 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
             tx.execute(
                 "INSERT INTO goal
                    (id, project_id, name, branch, phase,
-                    involve_plan, involve_goal_review, involve_delivery)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    involve_plan, involve_goal_review, involve_delivery, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 params![
                     goal.as_str(),
                     p.as_str(),
@@ -85,7 +89,8 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
                     enc(phase)?,
                     involve.plan.as_ref().map(enc).transpose()?,
                     involve.goal_review.as_ref().map(enc).transpose()?,
-                    involve.delivery.as_ref().map(enc).transpose()?
+                    involve.delivery.as_ref().map(enc).transpose()?,
+                    now_ms
                 ],
             )?;
             // The authoritative goal-review round is born with the goal (round 0) — the goal-tier
@@ -106,8 +111,8 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
             tx.execute(
                 "INSERT INTO bead
                    (id, project_id, goal_id, title, description, acceptance_criteria,
-                    status, assignee, merged_sha, branch, worktree)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, NULL)",
+                    status, assignee, merged_sha, branch, worktree, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, NULL, NULL, ?8)",
                 params![
                     bead.as_str(),
                     p.as_str(),
@@ -115,7 +120,8 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
                     title,
                     description,
                     acceptance_criteria,
-                    enc(&DomainStatusKind::Pending)?
+                    enc(&DomainStatusKind::Pending)?,
+                    now_ms
                 ],
             )?;
             // The authoritative review row is born with the work item (round 0, pending/idle).
@@ -171,34 +177,24 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
             )?;
         }
         EventKind::BeadStatusSet { bead, status } => {
-            // Entering Reviewing from a non-Reviewing status is a new review round — the authoritative
-            // counter the §25 safety net reads (never recomputed from a projection).
-            if matches!(status, DomainStatusKind::Reviewing) {
-                let old: Option<String> = tx
-                    .query_row(
-                        "SELECT status FROM bead WHERE id = ?1",
-                        [bead.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                let was_reviewing = matches!(
-                    old.as_deref().map(dec::<DomainStatusKind>),
-                    Some(Ok(DomainStatusKind::Reviewing))
-                );
-                if !was_reviewing {
-                    tx.execute(
-                        "UPDATE bead_review SET round = round + 1 WHERE bead_id = ?1",
-                        [bead.as_str()],
-                    )?;
-                }
+            // The event carries the **round-bearing** `DomainStatus`; the authoritative
+            // `bead_review.round` is the round the seam already computed (entering Reviewing from
+            // non-Reviewing increments it — see [`status_with_round`]). Recording it here from the event
+            // keeps a single source of the increment rule (the seam), so column == event by construction.
+            let kind = status.kind();
+            if let DomainStatus::Reviewing { round } = status {
+                tx.execute(
+                    "UPDATE bead_review SET round = ?2 WHERE bead_id = ?1",
+                    params![bead.as_str(), *round as i64],
+                )?;
             }
             tx.execute(
                 "UPDATE bead SET status = ?2 WHERE id = ?1",
-                params![bead.as_str(), enc(status)?],
+                params![bead.as_str(), enc(&kind)?],
             )?;
             tx.execute(
                 "UPDATE bead_review SET domain_status = ?2 WHERE bead_id = ?1",
-                params![bead.as_str(), enc(status)?],
+                params![bead.as_str(), enc(&kind)?],
             )?;
         }
         // Conditions own their authoritative table + the Inbox projection (crate::condition);
@@ -215,9 +211,56 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, event: &EventKind) -> R
         | EventKind::AgentRunStateChanged { .. }
         | EventKind::AgentAwaitingInput { .. }
         | EventKind::AgentRespawned { .. }
-        | EventKind::AgentReaped { .. } => {}
+        | EventKind::AgentReaped { .. }
+        // The UI read-projection live deltas carry no entity-row mutation (cost is its own bounded
+        // context; the plan/verdict are edge-emitted alongside their folded consequences).
+        | EventKind::CostUpdated { .. }
+        | EventKind::PlanRevised { .. }
+        | EventKind::ReviewVerdictReached { .. } => {}
     }
     Ok(())
+}
+
+/// Lift a round-erased [`DomainStatusKind`] (carried by the `SetBeadStatus` command) to the
+/// round-bearing [`DomainStatus`] the `BeadStatusSet` event carries. For `Reviewing` the round rides
+/// from the authoritative `bead_review` column — **entering Reviewing from a non-Reviewing status is a
+/// new round** (`round + 1`), the §25 counter rule applied **once, here**; staying in Reviewing keeps
+/// the round. Every other status is its unit variant. The round is engine/store-owned, never
+/// caller-supplied (the command stays round-erased).
+pub fn status_with_round(
+    tx: &Connection,
+    bead: &str,
+    kind: DomainStatusKind,
+) -> Result<DomainStatus> {
+    if !matches!(kind, DomainStatusKind::Reviewing) {
+        return Ok(unit_status(kind));
+    }
+    let old: Option<String> = tx
+        .query_row("SELECT status FROM bead WHERE id = ?1", [bead], |r| r.get(0))
+        .optional()?;
+    let was_reviewing = matches!(
+        old.as_deref().map(dec::<DomainStatusKind>),
+        Some(Ok(DomainStatusKind::Reviewing))
+    );
+    let round = review_round(tx, bead)?.unwrap_or(0);
+    Ok(DomainStatus::Reviewing {
+        round: if was_reviewing { round } else { round + 1 },
+    })
+}
+
+/// Map a non-`Reviewing` [`DomainStatusKind`] to its unit [`DomainStatus`] (a `Reviewing` here would be
+/// a programming error — [`status_with_round`] handles the round-bearing case before reaching this).
+fn unit_status(kind: DomainStatusKind) -> DomainStatus {
+    match kind {
+        DomainStatusKind::Building => DomainStatus::Building,
+        DomainStatusKind::Reviewing => DomainStatus::Reviewing { round: 0 },
+        DomainStatusKind::Question => DomainStatus::Question,
+        DomainStatusKind::Blocked => DomainStatus::Blocked,
+        DomainStatusKind::Resolving => DomainStatus::Resolving,
+        DomainStatusKind::Pending => DomainStatus::Pending,
+        DomainStatusKind::Paused => DomainStatus::Paused,
+        DomainStatusKind::Done => DomainStatus::Done,
+    }
 }
 
 /// The authoritative review-round counter for a bead (read from its column, never a projection).
@@ -344,32 +387,78 @@ pub struct RepoLocation {
 /// A project's goals (read-model snapshot).
 pub fn goals(conn: &Connection, project: &str) -> Result<Vec<GoalView>> {
     let mut stmt = conn.prepare(
-        "SELECT id, project_id, name, branch, phase FROM goal WHERE project_id = ?1 ORDER BY id",
+        "SELECT g.id, g.project_id, g.name, g.branch, g.phase, g.created_at,
+                g.involve_plan, g.involve_goal_review, g.involve_delivery, gr.round,
+                (SELECT gate_kind FROM withheld_gate wg
+                 WHERE wg.project_id = g.project_id AND wg.on_kind = 'Goal' AND wg.on_id = g.id
+                 LIMIT 1) AS gate
+         FROM goal g JOIN goal_review gr ON gr.goal_id = g.id
+         WHERE g.project_id = ?1 ORDER BY g.id",
     )?;
-    let rows: Vec<(String, String, String, String, String)> = stmt
+    #[allow(clippy::type_complexity)]
+    let rows: Vec<(
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        Option<String>,
+    )> = stmt
         .query_map([project], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
+                r.get(9)?,
+                r.get(10)?,
+            ))
         })?
         .collect::<std::result::Result<_, _>>()?;
     rows.into_iter()
-        .map(|(id, p, name, branch, phase)| {
-            Ok(GoalView {
-                id: GoalId::new(id),
-                project: ProjectId::new(p),
-                name,
-                branch,
-                phase: dec::<LifecyclePhase>(&phase)?,
-            })
-        })
+        .map(
+            |(id, p, name, branch, phase, created_at, ip, igr, idl, round, gate)| {
+                Ok(GoalView {
+                    id: GoalId::new(id),
+                    project: ProjectId::new(p),
+                    name,
+                    branch,
+                    phase: dec::<LifecyclePhase>(&phase)?,
+                    created_at,
+                    review_round: round as u32,
+                    involve: InvolveOverrides {
+                        plan: ip.map(|s| dec::<InvolveChoice>(&s)).transpose()?,
+                        goal_review: igr.map(|s| dec::<InvolveChoice>(&s)).transpose()?,
+                        delivery: idl.map(|s| dec::<InvolveChoice>(&s)).transpose()?,
+                    },
+                    withheld_gate: gate.map(|s| dec::<GateKind>(&s)).transpose()?,
+                })
+            },
+        )
         .collect()
 }
 
-/// A goal's beads (read-model snapshot, carrying detail/status/assignee/provision/merge state).
+/// A goal's beads (read-model snapshot, carrying detail/round-bearing status/assignee/provision/merge
+/// state/age). The round rides from the authoritative `bead_review.round`; the in-flight merge state
+/// is the latest `merge_intent` row for the bead (the conflict-resolver surface).
 pub fn beads(conn: &Connection, goal: &str) -> Result<Vec<BeadView>> {
     let mut stmt = conn.prepare(
-        "SELECT id, goal_id, project_id, title, description, acceptance_criteria,
-                status, assignee, merged_sha, branch, worktree
-         FROM bead WHERE goal_id = ?1 ORDER BY id",
+        "SELECT b.id, b.goal_id, b.project_id, b.title, b.description, b.acceptance_criteria,
+                b.status, b.assignee, b.merged_sha, b.branch, b.worktree, b.created_at, br.round,
+                (SELECT state FROM merge_intent mi WHERE mi.bead_id = b.id
+                 ORDER BY created_at DESC LIMIT 1) AS merge_state
+         FROM bead b JOIN bead_review br ON br.bead_id = b.id
+         WHERE b.goal_id = ?1 ORDER BY b.id",
     )?;
     #[allow(clippy::type_complexity)]
     let rows: Vec<(
@@ -383,6 +472,9 @@ pub fn beads(conn: &Connection, goal: &str) -> Result<Vec<BeadView>> {
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
+        i64,
+        i64,
         Option<String>,
     )> = stmt
         .query_map([goal], |r| {
@@ -398,26 +490,44 @@ pub fn beads(conn: &Connection, goal: &str) -> Result<Vec<BeadView>> {
                 r.get(8)?,
                 r.get(9)?,
                 r.get(10)?,
+                r.get(11)?,
+                r.get(12)?,
+                r.get(13)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     rows.into_iter()
-        .map(
-            |(id, g, p, title, description, acceptance, status, assignee, merged, branch, wt)| {
-                Ok(BeadView {
-                    id: BeadId::new(id),
-                    goal: GoalId::new(g),
-                    project: ProjectId::new(p),
-                    title,
-                    description,
-                    acceptance_criteria: acceptance,
-                    status: dec::<DomainStatusKind>(&status)?,
-                    assignee: assignee.map(RunId::new),
-                    provision: provision_from_columns(branch, wt),
-                    merged: merged.is_some(),
-                })
-            },
-        )
+        .map(|row| {
+            let (id, g, p, title, description, acceptance, status, assignee, merged, branch, wt) =
+                (row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10);
+            let (created_at, round, merge_state) = (row.11, row.12, row.13);
+            // Lift the round-erased column to the round-bearing status (round from `bead_review`).
+            let status = match dec::<DomainStatusKind>(&status)? {
+                DomainStatusKind::Reviewing => DomainStatus::Reviewing {
+                    round: round as u32,
+                },
+                other => unit_status(other),
+            };
+            let merge = match merge_state.as_deref() {
+                Some("merging") => Some(MergeState::Merging),
+                Some("merged") => Some(MergeState::Settled),
+                _ => None,
+            };
+            Ok(BeadView {
+                id: BeadId::new(id),
+                goal: GoalId::new(g),
+                project: ProjectId::new(p),
+                title,
+                description,
+                acceptance_criteria: acceptance,
+                status,
+                assignee: assignee.map(RunId::new),
+                provision: provision_from_columns(branch, wt),
+                merged: merged.is_some(),
+                created_at,
+                merge,
+            })
+        })
         .collect()
 }
 

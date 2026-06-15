@@ -34,12 +34,27 @@ pub struct Appended {
 /// Append a typed domain event to the activity log (within the caller's transaction), assigning the
 /// per-project total order and the per-`(project, topic)` seq, and advancing the durable cursor. The
 /// log is append-only and retained in full; terminal bytes never enter it (events are typed only).
+/// Events not rooted in a command carry no provenance correlation.
 pub fn append(
     conn: &Connection,
     clock: &dyn Clock,
     project: &str,
     topic: &str,
     event: &EventKind,
+) -> Result<Appended> {
+    append_caused(conn, clock, project, topic, event, None)
+}
+
+/// As [`append`], but stamping the **War-Log provenance** `caused_by` `CorrelationId` (the command that
+/// rooted this event's cascade) on the row — a sibling metadata column **inert to replay** (not in the
+/// `event` JSON), so rebuild-equals-incremental holds. `None` for autonomous/liveness/agent-output.
+pub fn append_caused(
+    conn: &Connection,
+    clock: &dyn Clock,
+    project: &str,
+    topic: &str,
+    event: &EventKind,
+    caused_by: Option<&str>,
 ) -> Result<Appended> {
     let log_seq: i64 = conn.query_row(
         "SELECT COALESCE(MAX(log_seq), 0) + 1 FROM activity_log WHERE project_id = ?1",
@@ -53,9 +68,9 @@ pub fn append(
     )?;
     let json = serde_json::to_string(event)?;
     conn.execute(
-        "INSERT INTO activity_log (project_id, log_seq, topic, seq, event, ts)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![project, log_seq, topic, seq, json, clock.now_ms()],
+        "INSERT INTO activity_log (project_id, log_seq, topic, seq, event, ts, caused_by)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![project, log_seq, topic, seq, json, clock.now_ms(), caused_by],
     )?;
     // Advance the durable resume cursor synchronously (survives restart).
     conn.execute(

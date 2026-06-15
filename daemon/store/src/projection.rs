@@ -6,14 +6,16 @@
 
 use rusqlite::{params, Connection};
 
-use orc_protocol::domain::{Condition, ConditionId, ConditionKind, EventKind, Routing};
+use orc_protocol::domain::{Condition, ConditionCause, ConditionId, ConditionKind, EventKind, Routing};
 
 use crate::activity;
 use crate::enc::{dec, enc, entity_from_parts, entity_parts};
 use crate::Result;
 
-/// The Inbox projection version. Bump to force a rebuild from the log on the next boot.
-pub const INBOX_VERSION: i64 = 1;
+/// The Inbox projection version. Bump to force a rebuild from the log on the next boot. Bumped to 2
+/// for `add-ui-read-projections`: the projection now carries the condition `cause` (rebuilt from the
+/// `ConditionEmitted` log events) and admits `routing ∈ {Inbox, InboxNotice}`.
+pub const INBOX_VERSION: i64 = 2;
 const INBOX_NAME: &str = "inbox";
 
 /// One row of the live Inbox queue projection.
@@ -36,18 +38,20 @@ pub fn apply_event(tx: &Connection, project: &str, log_seq: i64, event: &EventKi
             kind,
             on,
             detail,
-            // The typed cause (3c) is persisted on the authoritative `condition` table and rebuilt into
-            // the engine's budget projection at hydration; the Inbox read-model column that surfaces it
-            // to the user is Phase-4 (Inbox rendering).
-            cause: _,
+            // The typed cause (3c) is carried on the Inbox row so the §12 row shows its budget identity
+            // (e.g. a `BudgetAlert`/`Escalation` with `cause = Budget`) — reproduced on rebuild from the
+            // `ConditionEmitted` log events (rebuild-equals-incremental holds).
+            cause,
         } => {
             let d = kind.descriptor();
-            if matches!(d.routing, Routing::Inbox) {
+            // The Inbox admits actionable rows (`Inbox`) AND non-pausing notices (`InboxNotice`);
+            // `Ambient` FYI conditions route to their node badge only (never the Inbox).
+            if matches!(d.routing, Routing::Inbox | Routing::InboxNotice) {
                 let (on_kind, on_id) = entity_parts(on);
                 tx.execute(
                     "INSERT OR REPLACE INTO inbox
-                       (condition_id, project_id, kind, on_kind, on_id, detail, needs_you, emitted_seq)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                       (condition_id, project_id, kind, on_kind, on_id, detail, cause, needs_you, emitted_seq)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                     params![
                         condition.as_str(),
                         project,
@@ -55,6 +59,7 @@ pub fn apply_event(tx: &Connection, project: &str, log_seq: i64, event: &EventKi
                         on_kind,
                         on_id,
                         detail,
+                        cause.as_ref().map(enc).transpose()?,
                         kind.needs_you() as i64,
                         log_seq
                     ],
@@ -88,7 +93,7 @@ pub fn apply_event(tx: &Connection, project: &str, log_seq: i64, event: &EventKi
 /// The live Inbox queue for a project, in emit order (the served read model; rendering is Phase 4).
 pub fn inbox(conn: &Connection, project: &str) -> Result<Vec<InboxItem>> {
     let mut stmt = conn.prepare(
-        "SELECT condition_id, kind, on_kind, on_id, detail, needs_you, emitted_seq
+        "SELECT condition_id, kind, on_kind, on_id, detail, cause, needs_you, emitted_seq
          FROM inbox WHERE project_id = ?1 ORDER BY emitted_seq",
     )?;
     let rows = stmt
@@ -99,23 +104,24 @@ pub fn inbox(conn: &Connection, project: &str) -> Result<Vec<InboxItem>> {
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<String>>(4)?,
-                r.get::<_, i64>(5)?,
+                r.get::<_, Option<String>>(5)?,
                 r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
             ))
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     rows.into_iter()
         .map(
-            |(cid, kind, on_kind, on_id, detail, needs_you, emitted_seq)| {
+            |(cid, kind, on_kind, on_id, detail, cause, needs_you, emitted_seq)| {
                 Ok(InboxItem {
                     condition: Condition {
                         id: ConditionId::new(cid),
                         kind: dec::<ConditionKind>(&kind)?,
                         on: entity_from_parts(&on_kind, &on_id)?,
                         detail,
-                        // The Inbox projection does not carry the typed cause yet (Phase-4 rendering);
-                        // the authoritative cause lives on the `condition` table + the engine projection.
-                        cause: None,
+                        // The typed cause survives the projection (reproduced on rebuild from the
+                        // `ConditionEmitted` log events) — the §12 Inbox row shows its budget identity.
+                        cause: cause.map(|c| dec::<ConditionCause>(&c)).transpose()?,
                     },
                     needs_you: needs_you != 0,
                     emitted_seq,
@@ -176,8 +182,47 @@ mod tests {
     use super::*;
     use crate::clock::FixedClock;
     use crate::{activity, migrate};
-    use orc_protocol::domain::{BeadId, ConditionId, EntityRef};
+    use orc_protocol::domain::{BeadId, ConditionCause, ConditionId, EntityRef};
     use rusqlite::Connection;
+
+    fn seed_project(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO project (id, workspace, name, autonomy, kind, repo_path, worktree_root)
+             VALUES ('p1', ?1, 'p', 'Yolo', 'real', '/tmp/repo', '/tmp/worktrees')",
+            [migrate::SYSTEM_WORKSPACE_ID],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_inbox_projection_carries_cause_through_a_rebuild() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate::run(&mut conn).unwrap();
+        seed_project(&conn);
+        let clock = FixedClock::at(1);
+        // A budget escalation carries its typed cause; the Inbox projection must surface it.
+        let ev = EventKind::ConditionEmitted {
+            condition: ConditionId::new("c1"),
+            kind: ConditionKind::Escalation,
+            on: EntityRef::Bead(BeadId::new("b1")),
+            detail: None,
+            cause: Some(ConditionCause::Budget),
+        };
+        let a = activity::append(&conn, &clock, "p1", "fleet", &ev).unwrap();
+        apply_event(&conn, "p1", a.log_seq, &ev).unwrap();
+        assert_eq!(
+            inbox(&conn, "p1").unwrap()[0].condition.cause,
+            Some(ConditionCause::Budget),
+            "the live projection carries the cause"
+        );
+        // Rebuild from the log: the cause is reproduced from the ConditionEmitted event.
+        rebuild_inbox(&mut conn).unwrap();
+        assert_eq!(
+            inbox(&conn, "p1").unwrap()[0].condition.cause,
+            Some(ConditionCause::Budget),
+            "rebuild reproduces the cause (rebuild == incremental)"
+        );
+    }
 
     #[test]
     fn a_stale_projection_version_rebuilds_on_boot() {

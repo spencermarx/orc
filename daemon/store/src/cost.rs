@@ -7,7 +7,7 @@
 
 use rusqlite::params;
 
-use orc_protocol::domain::{CostFigure, ProjectId, RunId, WorkspaceId};
+use orc_protocol::domain::{CostFigure, EntityRef, ProjectId, RunId, WorkspaceId};
 
 use crate::enc::enc;
 use crate::{Db, Result};
@@ -53,6 +53,76 @@ impl Db {
             |r| r.get(0),
         )?;
         Ok(spend)
+    }
+
+    /// The **honest rolled-up cost figure** for an entity scope (the `Cost{scope}` query) — summed over
+    /// the persisted `cost_turn` leaf for every run contributing to the scope (Run → its turns; Bead →
+    /// runs bound to it; Goal → runs bound to it **or** to its beads; Project → all its runs; Workspace
+    /// → all its projects' runs, windowed since `since_ms`). The availability is honest: `Unavailable`
+    /// when no Known/Estimated telemetry contributed (**never a fabricated `$0`**), `Estimated` if any
+    /// contributing turn was estimated, else `Known`. `since_ms` windows the workspace monthly meter
+    /// (`None` = all time, for the contained scopes).
+    pub fn cost_rollup_figure(&self, scope: &EntityRef, since_ms: Option<i64>) -> Result<CostFigure> {
+        // The per-scope row filter over `cost_turn ct` (joined to `run_binding rb` where the scope is
+        // an entity, not a run). `since_ms` windows the workspace monthly meter.
+        let (join, where_sql, id): (&str, String, String) = match scope {
+            EntityRef::Workspace(ws) => (
+                "JOIN run_binding rb ON rb.run = ct.run JOIN project p ON p.id = rb.project_id",
+                "p.workspace = ?1".to_owned(),
+                ws.to_string(),
+            ),
+            EntityRef::Project(p) => (
+                "JOIN run_binding rb ON rb.run = ct.run",
+                "rb.project_id = ?1".to_owned(),
+                p.to_string(),
+            ),
+            EntityRef::Goal(g) => (
+                "JOIN run_binding rb ON rb.run = ct.run",
+                "((rb.entity_kind = 'Goal' AND rb.entity_id = ?1)
+                  OR (rb.entity_kind = 'Bead' AND rb.entity_id IN
+                       (SELECT id FROM bead WHERE goal_id = ?1)))"
+                    .to_owned(),
+                g.to_string(),
+            ),
+            EntityRef::Bead(b) => (
+                "JOIN run_binding rb ON rb.run = ct.run",
+                "rb.entity_kind = 'Bead' AND rb.entity_id = ?1".to_owned(),
+                b.to_string(),
+            ),
+        };
+        let since_clause = if since_ms.is_some() {
+            " AND ct.at_ms >= ?2"
+        } else {
+            ""
+        };
+        let sql = format!(
+            "SELECT COALESCE(SUM(ct.cost_usd), 0.0), COALESCE(SUM(ct.tokens), 0),
+                    SUM(CASE WHEN ct.availability = 'Known' THEN 1 ELSE 0 END),
+                    SUM(CASE WHEN ct.availability = 'Estimated' THEN 1 ELSE 0 END)
+             FROM cost_turn ct {join} WHERE {where_sql}{since_clause}"
+        );
+        let map = |r: &rusqlite::Row| -> rusqlite::Result<(f64, i64, i64, i64)> {
+            Ok((r.get(0)?, r.get(1)?, r.get(2).unwrap_or(0), r.get(3).unwrap_or(0)))
+        };
+        let (cost, tokens, known, estimated): (f64, i64, i64, i64) = match since_ms {
+            Some(since) => self.conn.query_row(&sql, params![id, since], map)?,
+            None => self.conn.query_row(&sql, params![id], map)?,
+        };
+        let tokens = tokens.max(0) as u64;
+        Ok(if known == 0 && estimated == 0 {
+            // No machine-readable cost contributed — honestly Unavailable, never a fabricated $0.
+            CostFigure::Unavailable
+        } else if estimated > 0 {
+            CostFigure::Estimated {
+                cost_usd: cost,
+                tokens,
+            }
+        } else {
+            CostFigure::Known {
+                cost_usd: cost,
+                tokens,
+            }
+        })
     }
 
     /// The total spend (USD) rolled up for a workspace **since** `since_ms` (the monthly window for the

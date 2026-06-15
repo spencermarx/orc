@@ -60,6 +60,11 @@ const STEPS: &[Step] = &[
         name: "cost bounded context (persisted per-turn cost + the typed condition.cause)",
         up: step_7_cost_and_cause,
     },
+    Step {
+        version: 8,
+        name: "UI read-projections (created_at backfill + goal_outcome + caused_by + inbox.cause)",
+        up: step_8_ui_read_projections,
+    },
 ];
 
 /// Apply every pending step in order, each in its own transaction. Returns the version reached.
@@ -424,19 +429,157 @@ fn step_7_cost_and_cause(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Step 8 — the **UI read-projection surface** (`add-ui-read-projections`).
+///
+/// Adds the durable state the UI read-projections need, with no write-model data rewrite:
+/// - **`created_at`** on `bead` + `goal` — `NOT NULL`, **backfilled** for existing rows from each
+///   entity's first `activity_log` row timestamp (its honest creation time; the `BeadCreated`/
+///   `GoalCreated` event names the id, and `MIN(ts)` is therefore the creation). Following the v5
+///   precedent, a NULL would be a typed hole; new rows are stamped at creation by the write path. The
+///   `ALTER … NOT NULL DEFAULT 0` is the SQLite mechanism for a non-empty table; the backfill `UPDATE`
+///   immediately overwrites the placeholder with the honest creation time (the system project has no
+///   beads/goals, so nothing is left at the placeholder in practice).
+/// - The **`goal_outcome`** record (delivered/abandoned, merged flag, PR/merge id, completion
+///   timestamp, and a **point-in-time `final_cost` snapshot** — `NULL` iff spend was `Unavailable`),
+///   persisted in the delivery/abandon transaction and read by `GoalHistory{project}`.
+/// - A nullable **`caused_by` `CorrelationId`** column on `activity_log` — War-Log provenance written
+///   by the imperative-shell command cascade (never the pure fold, never inside the `EventKind` JSON,
+///   so it is inert to replay and rebuild-equals-incremental holds). Old rows carry NULL.
+/// - A **`cause` column on the `inbox` projection** — the projection rebuilds under the bumped
+///   `INBOX_VERSION` (`cause` is present on the `ConditionEmitted` log events).
+fn step_8_ui_read_projections(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "-- created_at on bead + goal (NOT NULL; backfilled from each entity's first activity_log ts).
+         ALTER TABLE bead ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+         ALTER TABLE goal ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+         UPDATE bead SET created_at = COALESCE(
+             (SELECT MIN(ts) FROM activity_log al
+              WHERE al.project_id = bead.project_id
+                AND al.event LIKE '%\"bead\":\"' || bead.id || '\"%'),
+             0);
+         UPDATE goal SET created_at = COALESCE(
+             (SELECT MIN(ts) FROM activity_log al
+              WHERE al.project_id = goal.project_id
+                AND al.event LIKE '%\"goal\":\"' || goal.id || '\"%'),
+             0);
+
+         -- The goal outcome record (delivery/abandon result + point-in-time final_cost snapshot),
+         -- persisted in the completion transaction and read by GoalHistory{project}.
+         CREATE TABLE goal_outcome (
+             goal_id    TEXT PRIMARY KEY REFERENCES goal(id),
+             project_id TEXT NOT NULL REFERENCES project(id),
+             result     TEXT NOT NULL,    -- GoalResult: 'Delivered' | 'Abandoned'
+             merged     INTEGER NOT NULL, -- 1 iff the goal branch ff-merged
+             pr_id      TEXT,             -- nullable PR / merge identifier
+             final_cost REAL,             -- nullable point-in-time spend snapshot (NULL = Unavailable)
+             at_ms      INTEGER NOT NULL  -- completion timestamp (store Clock ms)
+         );
+
+         -- War-Log provenance: the CorrelationId rooting a command's post-commit cascade (nullable —
+         -- old rows + autonomous/liveness/agent-output events carry NULL; inert to replay).
+         ALTER TABLE activity_log ADD COLUMN caused_by TEXT;
+
+         -- The run's harness identity (which CLI) — the Roster's G20 datum, recorded at spawn from v8
+         -- on and backfilled for existing bindings from each run's `AgentSpawned` activity-log event
+         -- (its only prior home). NULL only for a binding whose spawn event is absent.
+         ALTER TABLE run_binding ADD COLUMN harness TEXT;
+         UPDATE run_binding SET harness = (
+             SELECT json_extract(al.event, '$.harness') FROM activity_log al
+             WHERE json_extract(al.event, '$.event') = 'AgentSpawned'
+               AND json_extract(al.event, '$.run') = run_binding.run
+             LIMIT 1);
+
+         -- The inbox projection carries the condition cause (rebuilt under the bumped INBOX_VERSION).
+         ALTER TABLE inbox ADD COLUMN cause TEXT;",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn target_is_seven() {
-        assert_eq!(target_version(), 7);
+    fn target_is_eight() {
+        assert_eq!(target_version(), 8);
+    }
+
+    #[test]
+    fn v8_backfills_created_at_and_adds_the_ui_read_projection_columns() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Simulate an on-disk v7 database: steps 1..=7 applied (step 7 is NEVER edited).
+        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);")
+            .unwrap();
+        step_1_baseline(&conn).unwrap();
+        step_2_state_engine(&conn).unwrap();
+        step_3_live_execution_model(&conn).unwrap();
+        step_4_domain_signal_channel(&conn).unwrap();
+        step_5_goal_review_gate(&conn).unwrap();
+        step_6_run_binding_role(&conn).unwrap();
+        step_7_cost_and_cause(&conn).unwrap();
+        conn.execute_batch("INSERT INTO schema_migrations (version) VALUES (1),(2),(3),(4),(5),(6),(7);")
+            .unwrap();
+        // A v7-era goal + bead, each with a creation activity-log row (the honest creation time the
+        // backfill reads). The goal is created at ts=500, the bead at ts=900.
+        conn.execute(
+            "INSERT INTO goal (id, project_id, name, branch, phase)
+             VALUES ('g1', ?1, 'g', 'orc/goal/g', 'Build')",
+            [SYSTEM_PROJECT_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO bead (id, project_id, goal_id, title, status, description, acceptance_criteria)
+             VALUES ('b1', ?1, 'g1', 't', 'Pending', '', '')",
+            [SYSTEM_PROJECT_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO activity_log (project_id, log_seq, topic, seq, event, ts)
+             VALUES (?1, 1, 'fleet', 1, '{\"event\":\"GoalCreated\",\"goal\":\"g1\"}', 500)",
+            [SYSTEM_PROJECT_ID],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO activity_log (project_id, log_seq, topic, seq, event, ts)
+             VALUES (?1, 2, 'fleet', 2, '{\"event\":\"BeadCreated\",\"bead\":\"b1\",\"goal\":\"g1\"}', 900)",
+            [SYSTEM_PROJECT_ID],
+        )
+        .unwrap();
+
+        assert_eq!(run(&mut conn).unwrap(), 8);
+        // created_at is backfilled from each entity's first (MIN ts) activity-log row.
+        let goal_ts: i64 = conn
+            .query_row("SELECT created_at FROM goal WHERE id = 'g1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(goal_ts, 500, "goal created_at = its GoalCreated ts");
+        let bead_ts: i64 = conn
+            .query_row("SELECT created_at FROM bead WHERE id = 'b1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(bead_ts, 900, "bead created_at = its BeadCreated ts");
+        // The goal_outcome table + the caused_by / inbox.cause columns exist.
+        conn.execute(
+            "INSERT INTO goal_outcome (goal_id, project_id, result, merged, pr_id, final_cost, at_ms)
+             VALUES ('g1', ?1, 'Delivered', 1, 'PR#412', 12.5, 1000)",
+            [SYSTEM_PROJECT_ID],
+        )
+        .unwrap();
+        for (table, col) in [("activity_log", "caused_by"), ("inbox", "cause")] {
+            let has: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{col}'"),
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(has, 1, "{table}.{col} column exists");
+        }
+        // Idempotent: a re-run applies nothing and stays at v8.
+        assert_eq!(run(&mut conn).unwrap(), 8);
     }
 
     #[test]
     fn v7_adds_the_cost_turn_leaf_and_the_typed_condition_cause() {
         let mut conn = Connection::open_in_memory().unwrap();
-        assert_eq!(run(&mut conn).unwrap(), 7);
+        assert_eq!(run(&mut conn).unwrap(), 8);
         // The cost leaf is keyed by (run, turn_index) — the per-turn idempotency backstop.
         conn.execute(
             "INSERT INTO cost_turn (run, turn_index, availability, cost_usd, tokens, at_ms)
@@ -473,13 +616,13 @@ mod tests {
     fn fresh_db_migrates_straight_to_target() {
         let mut conn = Connection::open_in_memory().unwrap();
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 7);
+        assert_eq!(reached, 8);
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(v, 7);
+        assert_eq!(v, 8);
     }
 
     #[test]
@@ -576,7 +719,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 7);
+        assert_eq!(reached, 8);
         // The system project is typed; the v2 rows carry the new columns with sound defaults.
         let kind: String = conn
             .query_row(
@@ -602,7 +745,7 @@ mod tests {
             .unwrap();
         assert_eq!(involve, None, "NULL = the project config default");
         // Idempotent: a re-run applies nothing and stays at v3.
-        assert_eq!(run(&mut conn).unwrap(), 7);
+        assert_eq!(run(&mut conn).unwrap(), 8);
     }
 
     #[test]
@@ -621,7 +764,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 7);
+        assert_eq!(run(&mut conn).unwrap(), 8);
         // The pre-v4 binding carries the new rails with sound defaults: no bound round (not a
         // review run), no verdict produced.
         let (bound, produced): (Option<i64>, i64) = conn
@@ -652,7 +795,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 7);
+        assert_eq!(run(&mut conn).unwrap(), 8);
         // The pre-v5 goal carries a backfilled round-0 review row (NULL would be a typed hole).
         let round: i64 = conn
             .query_row(
@@ -679,7 +822,7 @@ mod tests {
             "a second gate on the same entity must be rejected"
         );
         // Idempotent: a re-run applies nothing and stays at v5.
-        assert_eq!(run(&mut conn).unwrap(), 7);
+        assert_eq!(run(&mut conn).unwrap(), 8);
     }
 
     #[test]
@@ -700,7 +843,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 7);
+        assert_eq!(run(&mut conn).unwrap(), 8);
         // The pre-v6 binding carries a NULL role (recorded from v6 on; the reconcile is conservative).
         let role: Option<String> = conn
             .query_row("SELECT role FROM run_binding WHERE run = 'r1'", [], |r| {
@@ -720,7 +863,7 @@ mod tests {
             .unwrap();
         assert_eq!(consumed, 0);
         // Idempotent: a re-run stays at v6.
-        assert_eq!(run(&mut conn).unwrap(), 7);
+        assert_eq!(run(&mut conn).unwrap(), 8);
     }
 
     #[test]
@@ -740,7 +883,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 7);
+        assert_eq!(reached, 8);
         // The v2 write-model tables now exist.
         for t in [
             "workspace",
