@@ -1,0 +1,96 @@
+/**
+ * Four-layer architecture boundaries (frontend-architecture-enforcement).
+ *
+ *   view ── (types only) ──▶ domain ◀── hooks ──▶ gateway ──▶ @orc/protocol
+ *
+ * Coarse, stable boundaries — independent of the layers' internal shape — so
+ * changes (2)–(3) populate the layers without re-authoring these rules. Made
+ * non-vacuous TODAY by the negative-fixture test (`tests/layer-boundaries.test.ts`),
+ * which runs this exact ruleset against intentionally-illegal fixtures and asserts
+ * the gate fires. The CLI gate (`depcruise src`) excludes `__fixtures__` so those
+ * deliberate violations don't fail the everyday lane.
+ */
+// NB: dependency-cruiser matches `to.path` against the RESOLVED file path, so
+// npm packages are matched by their `/node_modules/<pkg>/` segment (stable across
+// pnpm's `.pnpm/<pkg>@<ver>/node_modules/<pkg>/` layout), and the `@orc/protocol`
+// workspace package by its real `protocol/{index,bindings}` path. `@tanstack/*`
+// is matched as `(^|/)@tanstack/` so the rule fires on the bare specifier too —
+// i.e. it forbids the import even before TanStack is installed (it isn't yet).
+const forbidden = [
+  {
+    name: "no-react-in-domain",
+    comment: "domain/** is headless pure-TS — no React.",
+    severity: "error",
+    from: { path: "^src/domain" },
+    to: { path: "/node_modules/(react|react-dom)/" },
+  },
+  {
+    name: "no-tanstack-in-domain",
+    comment: "domain/** is headless pure-TS — no TanStack.",
+    severity: "error",
+    from: { path: "^src/domain" },
+    to: { path: "(^|/)@tanstack/" },
+  },
+  {
+    name: "no-gateway-in-domain",
+    comment: "domain/** must not depend on the gateway (one-way: gateway → domain).",
+    severity: "error",
+    from: { path: "^src/domain" },
+    to: { path: "^src/gateway" },
+  },
+  {
+    name: "no-gateway-in-view",
+    comment: "view/** never touches the gateway — data arrives via hooks/.",
+    severity: "error",
+    from: { path: "^src/view" },
+    to: { path: "^src/gateway" },
+  },
+  {
+    name: "no-tanstack-in-view",
+    comment: "view/** is presentational — no TanStack (that lives in hooks/).",
+    severity: "error",
+    from: { path: "^src/view" },
+    to: { path: "(^|/)@tanstack/" },
+  },
+  {
+    name: "view-imports-domain-types-only",
+    comment: "view/** may import domain *types* only — never domain logic (values).",
+    severity: "error",
+    from: { path: "^src/view" },
+    to: { path: "^src/domain", dependencyTypesNot: ["type-only"] },
+  },
+  {
+    name: "gateway-sole-protocol-value-importer",
+    // Dormant for production code TODAY (the `@orc/protocol` barrel is `export
+    // type *`, so there are no values to import). It ACTIVATES in change (2) when
+    // the gateway folds Snapshot+Delta and imports protocol value exports (e.g.
+    // `CONDITION_CAUSES`); the rule keeps the gateway the sole value importer.
+    // Proven live now via tests/layer-boundaries.test.ts (namespace-value fixture).
+    comment:
+      "@orc/protocol *values* may only be imported by gateway/** (type-only imports are allowed anywhere).",
+    severity: "error",
+    from: { path: "^src/", pathNot: "^src/gateway" },
+    to: {
+      path: "(node_modules/@orc/protocol|/protocol/(index\\.ts|bindings/))",
+      dependencyTypesNot: ["type-only"],
+    },
+  },
+];
+
+/** @type {import('dependency-cruiser').IConfiguration} */
+module.exports = {
+  forbidden,
+  options: {
+    doNotFollow: { path: "node_modules" },
+    // The everyday CLI lane skips the deliberate fixtures; the test runs the
+    // ruleset against them directly to prove the gate is live.
+    exclude: { path: "(/__fixtures__/|\\.test\\.ts$)" },
+    tsPreCompilationDeps: true,
+    tsConfig: { fileName: "tsconfig.json" },
+    enhancedResolveOptions: {
+      exportsFields: ["exports"],
+      conditionNames: ["import", "require", "node", "default", "types"],
+      extensions: [".ts", ".tsx", ".js", ".jsx"],
+    },
+  },
+};
