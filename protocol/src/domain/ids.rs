@@ -83,3 +83,13 @@ branded_id!(
     /// A command idempotency key — re-delivery of the same key applies the command once.
     IdempotencyKey
 );
+branded_id!(
+    /// A **War-Log provenance correlation** — minted from a `Command.id` at its cascade root and
+    /// echoed on every `Delta` the imperative-shell cascade appends, so the War Log attributes a
+    /// fan-out (gate-release → status → dispatch) to the action that caused it. Distinct from
+    /// [`IdempotencyKey`] (a `Duplicate` redelivery shares that, but not the correlation). It is
+    /// provenance only — **not** a UI reconciliation contract (read-your-writes is the synchronous
+    /// `CommandResult`), and it never enters an `EventKind` payload (a sibling `activity_log` column,
+    /// inert to replay → rebuild-equals-incremental holds).
+    CorrelationId
+);

@@ -32,15 +32,15 @@ pub use condition::{
     AutoResolveTrigger, Condition, ConditionCause, ConditionDescriptor, ConditionKind, NeedsYou,
     Routing, CONDITION_CAUSES, CONDITION_KINDS,
 };
-pub use cost::{BudgetConfig, CostFigure, CostFigureTag, CostObserved};
+pub use cost::{BudgetConfig, CostFigure, CostFigureTag, CostObserved, CostRollup};
 pub use entity::{
     AutonomyPosture, BeadProvision, Entity, InvolveChoice, InvolveOverrides, ProjectKind,
 };
 pub use event::{EventKind, EventTag};
 pub use gate::{GateKind, GATE_KINDS};
 pub use ids::{
-    AgentId, BeadId, CommandId, ConditionId, EventId, GoalId, IdempotencyKey, ProjectId, RunId,
-    WorkspaceId,
+    AgentId, BeadId, CommandId, ConditionId, CorrelationId, EventId, GoalId, IdempotencyKey,
+    ProjectId, RunId, WorkspaceId,
 };
 pub use liveness::{AwaitingKind, LivenessFact};
 pub use observation::{
@@ -58,4 +58,7 @@ pub use supervised_worker::{
     ReviewVerdictTag, SupervisedWorker, SupervisionTier, SupervisorDirective, WorkerSignal,
     WorkerSignalTag,
 };
-pub use view::{BeadView, GoalView, InboxEntry, ProjectView};
+pub use view::{
+    BeadView, ConditionHistoryEntry, DependencyEdge, GateMode, GoalHistoryEntry, GoalResult,
+    GoalView, InboxEntry, MergeState, ProjectConfigView, ProjectView, RosterEntry,
+};

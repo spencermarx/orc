@@ -12,6 +12,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+use super::agent::EntityRef;
 use super::ids::RunId;
 
 /// A run's cost figure for one observation — an **honest availability union** (never a `$0`/nullable
@@ -97,6 +98,25 @@ pub struct BudgetConfig {
     /// The per-project cap in USD. `None` = uncapped.
     pub project_cap_usd: Option<f64>,
     /// The alert threshold as a fraction of a cap (e.g. `0.8`). `None` = no alert.
+    pub alert_threshold: Option<f64>,
+}
+
+/// A **cost rollup** for one entity scope (the `Cost{scope}` query result) — the honest spend figure
+/// summed over the persisted `cost_turn` leaf for the scope, **plus the applicable cap + alert
+/// threshold**, so the meter renders "spend vs cap" in one read. The token totals ride inside `figure`
+/// (the [`CostFigure`] union retains both dollars and tokens) — never a separate fabricated `0`. The
+/// cap/threshold are read from the resolved [`BudgetConfig`] (config-sourced; reading only — editing is
+/// a Settings concern); `None` = uncapped / no alert. The near-static cap/threshold ride **this query
+/// result**, not the high-frequency `CostUpdated` stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct CostRollup {
+    /// The entity scope this rollup is for (Run → Bead → Goal → Project → Workspace).
+    pub scope: EntityRef,
+    /// The rolled-up spend — the honest availability union (summed dollars + tokens, or `Unavailable`).
+    pub figure: CostFigure,
+    /// The applicable cap in USD for this scope (the tighter applicable cap governs). `None` = uncapped.
+    pub cap: Option<f64>,
+    /// The soft alert threshold as a fraction of the cap (e.g. `0.8`). `None` = no alert.
     pub alert_threshold: Option<f64>,
 }
 

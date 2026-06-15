@@ -11,16 +11,24 @@ use ts_rs::TS;
 
 use super::agent::{AgentRole, EntityRef, Harness};
 use super::condition::{AutoResolveTrigger, ConditionCause, ConditionKind};
+use super::cost::CostFigure;
 use super::entity::{AutonomyPosture, InvolveOverrides};
 use super::gate::GateKind;
 use super::ids::{BeadId, ConditionId, GoalId, ProjectId, RunId, WorkspaceId};
 use super::liveness::AwaitingKind;
 use super::phase::LifecyclePhase;
+use super::plan::Plan;
+#[cfg(test)]
+use super::plan::PlanMode;
 use super::run_state::RunState;
-use super::status::DomainStatusKind;
+use super::status::DomainStatus;
+use super::supervised_worker::ReviewVerdict;
 
 /// An event payload. Internally tagged on `event` → a TS discriminated union.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+///
+/// Not `Eq`: the `CostUpdated` arm carries a [`CostFigure`] (real dollars), and `f64` is `PartialEq`
+/// but not `Eq` (NaN). Equality is still available via `PartialEq` (round-trip tests, fold assertions).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "event")]
 pub enum EventKind {
     /// The daemon finished booting (migrate → reconcile → resume) and is serving.
@@ -90,10 +98,11 @@ pub enum EventKind {
     BeadDependencyAdded { bead: BeadId, depends_on: BeadId },
     /// A bead's assignee (the run working it) was set or cleared.
     BeadAssigned { bead: BeadId, run: Option<RunId> },
-    /// A bead's domain status was set.
+    /// A bead's domain status was set, carrying the **round-bearing** `DomainStatus` (so
+    /// `Reviewing{round}` — "REVIEWING · R2" — survives to the wire; the round is engine-owned).
     BeadStatusSet {
         bead: BeadId,
-        status: DomainStatusKind,
+        status: DomainStatus,
     },
     /// A condition was emitted onto an entity (persisted open with its resolution key). `cause` is the
     /// typed reason (3c) — `Some(Budget)` for a budget `Escalation`, `None` where the kind is the reason.
@@ -115,6 +124,25 @@ pub enum EventKind {
     GateWithheld { kind: GateKind, on: EntityRef },
     /// A withheld gate was released on an entity (the generic `Approve` release).
     GateReleased { kind: GateKind, on: EntityRef },
+
+    // ── UI read-projection live deltas (add-ui-read-projections) ───────────────────────────────────
+    /// Spend rolled up for a scope changed — the **spend-only** cost meter delta, emitted on a bounded
+    /// low cadence (~10s, never per-token). Carries the rolled-up `CostFigure` (spend + tokens, honest
+    /// availability union); the near-static **cap/threshold ride the `Cost{scope}` query result**, not
+    /// this high-frequency stream. Emitted for project/goal/bead scope (workspace cost is query-only).
+    CostUpdated { scope: EntityRef, spend: CostFigure },
+    /// A goal's plan artifact was (re)written — emitted **after** the artifact write completes (so a
+    /// folding client never references an unreadable artifact), carrying the structured plan (the
+    /// client renders `plan.md` from it).
+    PlanRevised { goal: GoalId, plan: Plan },
+    /// A reviewer returned a verdict on an entity (bead dev-review or goal review) in round `round` —
+    /// the Session "Changes requested · round N" line. Lifts `ReviewVerdict` from a marker-only payload
+    /// to the wire (only its folded consequences crossed before).
+    ReviewVerdictReached {
+        on: EntityRef,
+        verdict: ReviewVerdict,
+        round: u32,
+    },
 }
 
 /// The unit discriminant of [`EventKind`], for exhaustiveness checks.
@@ -139,6 +167,9 @@ pub enum EventTag {
     ConditionResolved,
     GateWithheld,
     GateReleased,
+    CostUpdated,
+    PlanRevised,
+    ReviewVerdictReached,
 }
 
 impl EventKind {
@@ -164,12 +195,15 @@ impl EventKind {
             EventKind::ConditionResolved { .. } => EventTag::ConditionResolved,
             EventKind::GateWithheld { .. } => EventTag::GateWithheld,
             EventKind::GateReleased { .. } => EventTag::GateReleased,
+            EventKind::CostUpdated { .. } => EventTag::CostUpdated,
+            EventKind::PlanRevised { .. } => EventTag::PlanRevised,
+            EventKind::ReviewVerdictReached { .. } => EventTag::ReviewVerdictReached,
         }
     }
 }
 
 impl EventTag {
-    pub const ALL: [EventTag; 19] = [
+    pub const ALL: [EventTag; 22] = [
         EventTag::DaemonReady,
         EventTag::AgentSpawned,
         EventTag::AgentOutput,
@@ -189,6 +223,9 @@ impl EventTag {
         EventTag::ConditionResolved,
         EventTag::GateWithheld,
         EventTag::GateReleased,
+        EventTag::CostUpdated,
+        EventTag::PlanRevised,
+        EventTag::ReviewVerdictReached,
     ];
 }
 
@@ -266,7 +303,7 @@ mod tests {
             },
             EventKind::BeadStatusSet {
                 bead: BeadId::new("b1"),
-                status: DomainStatusKind::Done,
+                status: DomainStatus::Reviewing { round: 2 },
             },
             EventKind::ConditionEmitted {
                 condition: ConditionId::new("c1"),
@@ -286,6 +323,29 @@ mod tests {
             EventKind::GateReleased {
                 kind: GateKind::Delivery,
                 on: EntityRef::Goal(GoalId::new("g1")),
+            },
+            EventKind::CostUpdated {
+                scope: EntityRef::Project(ProjectId::new("p1")),
+                spend: CostFigure::Known {
+                    cost_usd: 4.2,
+                    tokens: 4200,
+                },
+            },
+            EventKind::PlanRevised {
+                goal: GoalId::new("g1"),
+                plan: Plan {
+                    version: 1,
+                    mode: PlanMode::Draft,
+                    beads: vec![],
+                    decision_points: vec![],
+                },
+            },
+            EventKind::ReviewVerdictReached {
+                on: EntityRef::Bead(BeadId::new("b1")),
+                verdict: ReviewVerdict::ChangesRequested {
+                    feedback: "add tests".into(),
+                },
+                round: 1,
             },
         ]
     }

@@ -4,9 +4,10 @@
 use orc_protocol::domain::{
     is_legal, legal_combinations, AgentCommandTag, AgentRole, AwaitingKind, CommandFamily,
     ConditionKind, DomainSignalTag, DomainStatus, DomainStatusKind, EntityCommandTag, EventTag,
-    FoundKind, GateKind, Harness, LifecyclePhase, ObservationSource, ReviewVerdictTag, RunState,
-    SupervisionTier, WorkerSignalTag, CONDITION_KINDS, GATE_KINDS, LIFECYCLE_PHASES,
+    FoundKind, GateKind, Harness, LifecyclePhase, ObservationSource, ReviewVerdictTag, Routing,
+    RunState, SupervisionTier, WorkerSignalTag, CONDITION_KINDS, GATE_KINDS, LIFECYCLE_PHASES,
 };
+use orc_protocol::wire::{QueryResultTag, QueryTag};
 
 #[test]
 fn all_arrays_are_complete() {
@@ -15,7 +16,7 @@ fn all_arrays_are_complete() {
     assert_eq!(DomainStatusKind::ALL.len(), 8);
     assert_eq!(AgentRole::ALL.len(), 8);
     assert_eq!(Harness::ALL.len(), 5);
-    assert_eq!(CONDITION_KINDS.len(), 9);
+    assert_eq!(CONDITION_KINDS.len(), 10);
     assert_eq!(GATE_KINDS.len(), 5);
     assert_eq!(GateKind::ALL.len(), 5);
     assert_eq!(LIFECYCLE_PHASES.len(), 8);
@@ -23,7 +24,10 @@ fn all_arrays_are_complete() {
     assert_eq!(CommandFamily::ALL.len(), 2);
     assert_eq!(EntityCommandTag::ALL.len(), 11);
     assert_eq!(AgentCommandTag::ALL.len(), 7);
-    assert_eq!(EventTag::ALL.len(), 19);
+    assert_eq!(EventTag::ALL.len(), 22);
+    assert_eq!(QueryTag::ALL.len(), 12);
+    assert_eq!(QueryResultTag::ALL.len(), 12);
+    assert_eq!(Routing::ALL.len(), 3);
     assert_eq!(AwaitingKind::ALL.len(), 4);
     assert_eq!(ObservationSource::ALL.len(), 2);
     assert_eq!(WorkerSignalTag::ALL.len(), 6);

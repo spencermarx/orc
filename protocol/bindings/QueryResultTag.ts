@@ -3,4 +3,4 @@
 /**
  * The unit discriminant of [`QueryResultKind`] (its first `*Tag` companion — Phase 2).
  */
-export type QueryResultTag = "DaemonStatus" | "Projects" | "Inbox" | "Goals" | "Beads";
+export type QueryResultTag = "DaemonStatus" | "Projects" | "Inbox" | "Goals" | "Beads" | "Cost" | "Plan" | "Roster" | "Dependencies" | "GoalHistory" | "ConditionHistory" | "ProjectConfig";

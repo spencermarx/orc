@@ -1,9 +1,14 @@
-//! The nine conditions, as **data-driven descriptors** (ADR-003).
+//! The ten conditions, as **data-driven descriptors** (ADR-003).
 //!
 //! Each condition carries its metadata — needs-you flag, auto-resolve trigger, KIND label, routing —
 //! in a single [`ConditionDescriptor`] consumed generically. Adding or adjusting a condition is a
 //! data change here, not edits scattered across emitter, projection, and UI code. `RESOLVED` is a
-//! log entry, never a condition (so it is not one of the nine).
+//! log entry, never a condition (so it is not one of the ten).
+//!
+//! `needs_you` (actionability) and `routing` (surface placement) are **orthogonal typed axes**, not a
+//! coincidentally-locked biconditional: an FYI condition may route to the Inbox as a non-pausing
+//! `InboxNotice` (the soft `BudgetAlert`) or stay `Ambient` (a node badge). The single total invariant
+//! is `needs_you == Yes ⟹ routing == Inbox` (an actionable condition must be in the actionable surface).
 
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -11,7 +16,7 @@ use ts_rs::TS;
 use super::agent::EntityRef;
 use super::ids::ConditionId;
 
-/// The nine condition kinds. Serializes as a TS string union.
+/// The ten condition kinds. Serializes as a TS string union.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 pub enum ConditionKind {
     /// A co-planning plan is ready for your review.
@@ -32,10 +37,13 @@ pub enum ConditionKind {
     Capacity,
     /// A goal completed (FYI/ack).
     GoalComplete,
+    /// Spend crossed the soft alert threshold (below the hard cap) — an FYI, **non-pausing** Inbox
+    /// notice (`cause = Budget`). Distinct from the pausing `Escalation{cause: Budget}` (the hard cap).
+    BudgetAlert,
 }
 
 /// Every condition kind, in declaration order.
-pub const CONDITION_KINDS: [ConditionKind; 9] = [
+pub const CONDITION_KINDS: [ConditionKind; 10] = [
     ConditionKind::PlanReview,
     ConditionKind::Question,
     ConditionKind::Blocked,
@@ -45,6 +53,7 @@ pub const CONDITION_KINDS: [ConditionKind; 9] = [
     ConditionKind::PlanInvalidated,
     ConditionKind::Capacity,
     ConditionKind::GoalComplete,
+    ConditionKind::BudgetAlert,
 ];
 
 /// Whether a condition demands your attention or is informational.
@@ -68,15 +77,33 @@ pub enum AutoResolveTrigger {
     Replanned,
     CapacityFreed,
     Acknowledged,
+    /// The scope left the budget **alerting band** (spend back `Within`, or climbed past the hard cap
+    /// where the pausing `Escalation` takes over) — resolves a soft `BudgetAlert`.
+    BudgetAlertCleared,
 }
 
-/// Where a condition surfaces.
+/// Where a condition surfaces — an axis **orthogonal to `needs_you`** (declared per descriptor), not
+/// derived from actionability. The single total invariant is `needs_you == Yes ⟹ routing == Inbox`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub enum Routing {
-    /// A triage row in the Inbox (and a node badge).
+    /// An actionable triage row in the Inbox (and a node badge) — counts toward "Needs you".
     Inbox,
-    /// A node badge only (ambient, acknowledge-only).
+    /// A **non-pausing** FYI notice in the Inbox (e.g. the soft `BudgetAlert`) — surfaced for triage
+    /// but does NOT count toward "Needs you" (the rollup stays `needs_you`-keyed).
+    InboxNotice,
+    /// A node badge only (ambient, acknowledge-only) — never in the Inbox.
     Ambient,
+}
+
+impl Routing {
+    /// Every routing surface, in declaration order (the exhaustiveness witness).
+    pub const ALL: [Routing; 3] = [Routing::Inbox, Routing::InboxNotice, Routing::Ambient];
+
+    /// Whether a condition with this routing appears in the Inbox surface (actionable rows **and**
+    /// non-pausing notices; `Ambient` does not).
+    pub const fn in_inbox(self) -> bool {
+        matches!(self, Routing::Inbox | Routing::InboxNotice)
+    }
 }
 
 /// The **typed reason** a condition was raised (3c) — the wire/store-safe projection of the engine's
@@ -132,7 +159,7 @@ impl ConditionKind {
         use AutoResolveTrigger as T;
         use ConditionKind as C;
         use NeedsYou::{Fyi, NeedsYou as Yes};
-        use Routing::{Ambient, Inbox};
+        use Routing::{Ambient, Inbox, InboxNotice};
         let (needs_you, auto_resolve_on, kind_label, routing) = match self {
             C::PlanReview => (Yes, T::PlanApproved, "PLAN_REVIEW", Inbox),
             C::Question => (Yes, T::AnswerProvided, "QUESTION", Inbox),
@@ -143,6 +170,9 @@ impl ConditionKind {
             C::PlanInvalidated => (Fyi, T::Replanned, "PLAN_INVALIDATED", Ambient),
             C::Capacity => (Fyi, T::CapacityFreed, "CAPACITY", Ambient),
             C::GoalComplete => (Fyi, T::Acknowledged, "GOAL_COMPLETE", Ambient),
+            // The soft budget alert: FYI (never counts toward needs-you) but surfaced as a non-pausing
+            // Inbox notice — the one FYI kind that declares `InboxNotice` (routing ⊥ needs_you).
+            C::BudgetAlert => (Fyi, T::BudgetAlertCleared, "BUDGET_ALERT", InboxNotice),
         };
         ConditionDescriptor {
             kind: self,
@@ -188,8 +218,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn there_are_exactly_nine_conditions() {
-        assert_eq!(CONDITION_KINDS.len(), 9);
+    fn there_are_exactly_ten_conditions() {
+        assert_eq!(CONDITION_KINDS.len(), 10);
     }
 
     #[test]
@@ -223,15 +253,44 @@ mod tests {
     }
 
     #[test]
-    fn needs_you_conditions_route_to_inbox_fyi_are_ambient() {
-        // Routing derives from the descriptor, not bespoke branching.
+    fn needs_you_implies_inbox_routing_one_directionally() {
+        // The single total invariant: an actionable condition MUST be in the actionable Inbox surface.
+        // The converse does NOT hold — an FYI may route to the Inbox as a non-pausing notice (routing
+        // ⊥ needs_you), replacing the deployed `Fyi ⇔ Ambient` biconditional.
         for c in CONDITION_KINDS {
             let d = c.descriptor();
-            match d.needs_you {
-                NeedsYou::NeedsYou => assert_eq!(d.routing, Routing::Inbox, "{c:?}"),
-                NeedsYou::Fyi => assert_eq!(d.routing, Routing::Ambient, "{c:?}"),
+            if matches!(d.needs_you, NeedsYou::NeedsYou) {
+                assert_eq!(d.routing, Routing::Inbox, "needs-you ⇒ Inbox for {c:?}");
             }
         }
+    }
+
+    #[test]
+    fn routing_is_pinned_per_descriptor() {
+        // The per-descriptor routing table — exhaustive over every kind, so a routing regression (e.g.
+        // accidentally making Capacity an InboxNotice) fails here. Only `BudgetAlert` among FYI kinds
+        // declares `InboxNotice`; the other FYI kinds stay `Ambient`.
+        use ConditionKind as C;
+        use Routing::{Ambient, Inbox, InboxNotice};
+        let expected = |c: ConditionKind| match c {
+            C::PlanReview
+            | C::Question
+            | C::Blocked
+            | C::GoalReview
+            | C::Delivery
+            | C::Escalation => Inbox,
+            C::BudgetAlert => InboxNotice,
+            C::PlanInvalidated | C::Capacity | C::GoalComplete => Ambient,
+        };
+        for c in CONDITION_KINDS {
+            assert_eq!(c.descriptor().routing, expected(c), "routing for {c:?}");
+        }
+        assert_eq!(Routing::ALL.len(), 3);
+        // An InboxNotice is in the Inbox surface but never counts toward needs-you.
+        assert!(Routing::InboxNotice.in_inbox());
+        assert!(Routing::Inbox.in_inbox());
+        assert!(!Routing::Ambient.in_inbox());
+        assert!(!C::BudgetAlert.needs_you(), "BudgetAlert is FYI");
     }
 
     #[test]

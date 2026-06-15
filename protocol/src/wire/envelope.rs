@@ -9,8 +9,9 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::domain::{
-    BeadView, CommandKind, EventKind, EventTag, GoalId, GoalView, IdempotencyKey, InboxEntry,
-    ProjectId, ProjectView,
+    BeadView, CommandKind, ConditionHistoryEntry, CorrelationId, CostRollup, DependencyEdge,
+    EntityRef, EventKind, EventTag, GoalHistoryEntry, GoalId, GoalView, IdempotencyKey, InboxEntry,
+    Plan, ProjectConfigView, ProjectId, ProjectView, RosterEntry,
 };
 use crate::wire::topic::{Seq, Topic};
 
@@ -29,7 +30,10 @@ pub enum ClientMessage {
 }
 
 /// A message from the daemon to a client.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+///
+/// Not `Eq`: it transitively carries real-valued cost (`EventKind::CostUpdated`, `QueryResultKind::Cost`)
+/// where `f64` is `PartialEq` but not `Eq`. `PartialEq` (round-trip tests) is retained.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "type", content = "data")]
 pub enum ServerMessage {
     /// The correlated result of a [`Command`].
@@ -40,6 +44,9 @@ pub enum ServerMessage {
     Snapshot(Snapshot),
     /// A subsequent delta on a topic, carrying the per-topic monotonic sequence.
     Delta(Delta),
+    /// A lagged subscriber must resync a `(project, topic)` pair (a broadcast was dropped on a full
+    /// per-connection buffer).
+    Resync(Resync),
     /// A protocol-level error.
     Error(WireError),
 }
@@ -94,6 +101,23 @@ pub enum QueryKind {
     Goals { project: ProjectId },
     /// A goal's beads (read-model snapshot).
     Beads { goal: GoalId },
+
+    // ── UI read-projection cold queries (add-ui-read-projections) ──────────────────────────────────
+    /// A cost rollup for any entity scope (spend + tokens + the applicable cap/threshold).
+    Cost { scope: EntityRef },
+    /// A goal's current structured plan, or absent (a valid pre-synthesis state).
+    Plan { goal: GoalId },
+    /// A goal's live runs (run/role/entity/state + harness identity).
+    Roster { goal: GoalId },
+    /// A goal's bead-dependency DAG edges.
+    Dependencies { goal: GoalId },
+    /// A project's delivered/abandoned goals + their outcome (the Goal History table).
+    GoalHistory { project: ProjectId },
+    /// A project's resolved conditions (the Inbox History tab).
+    ConditionHistory { project: ProjectId },
+    /// A project's resolved UI-relevant settings (budget caps + threshold, health timeouts/max-workers,
+    /// posture, gate modes — read-only).
+    ProjectConfig { project: ProjectId },
 }
 
 /// The unit discriminant of [`QueryKind`] (its first `*Tag` companion — Phase 2).
@@ -104,6 +128,13 @@ pub enum QueryTag {
     Inbox,
     Goals,
     Beads,
+    Cost,
+    Plan,
+    Roster,
+    Dependencies,
+    GoalHistory,
+    ConditionHistory,
+    ProjectConfig,
 }
 
 impl QueryKind {
@@ -115,29 +146,45 @@ impl QueryKind {
             QueryKind::Inbox { .. } => QueryTag::Inbox,
             QueryKind::Goals { .. } => QueryTag::Goals,
             QueryKind::Beads { .. } => QueryTag::Beads,
+            QueryKind::Cost { .. } => QueryTag::Cost,
+            QueryKind::Plan { .. } => QueryTag::Plan,
+            QueryKind::Roster { .. } => QueryTag::Roster,
+            QueryKind::Dependencies { .. } => QueryTag::Dependencies,
+            QueryKind::GoalHistory { .. } => QueryTag::GoalHistory,
+            QueryKind::ConditionHistory { .. } => QueryTag::ConditionHistory,
+            QueryKind::ProjectConfig { .. } => QueryTag::ProjectConfig,
         }
     }
 }
 
 impl QueryTag {
-    pub const ALL: [QueryTag; 5] = [
+    pub const ALL: [QueryTag; 12] = [
         QueryTag::DaemonStatus,
         QueryTag::Projects,
         QueryTag::Inbox,
         QueryTag::Goals,
         QueryTag::Beads,
+        QueryTag::Cost,
+        QueryTag::Plan,
+        QueryTag::Roster,
+        QueryTag::Dependencies,
+        QueryTag::GoalHistory,
+        QueryTag::ConditionHistory,
+        QueryTag::ProjectConfig,
     ];
 }
 
 /// The result of a [`Query`]. Internally tagged → a TS discriminated union.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct QueryResult {
     pub id: String,
     pub kind: QueryResultKind,
 }
 
 /// Query result payloads. Internally tagged → a TS discriminated union.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+///
+/// Not `Eq`: the `Cost`/`GoalHistory`/`ProjectConfig` arms carry real-valued cost/budget (`f64`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(tag = "query")]
 pub enum QueryResultKind {
     DaemonStatus {
@@ -158,6 +205,30 @@ pub enum QueryResultKind {
     Beads {
         beads: Vec<BeadView>,
     },
+
+    // ── UI read-projection cold-query results (add-ui-read-projections) ────────────────────────────
+    Cost {
+        rollup: CostRollup,
+    },
+    /// The goal's structured plan, or absent (a valid pre-synthesis state the UI handles).
+    Plan {
+        plan: Option<Plan>,
+    },
+    Roster {
+        entries: Vec<RosterEntry>,
+    },
+    Dependencies {
+        edges: Vec<DependencyEdge>,
+    },
+    GoalHistory {
+        goals: Vec<GoalHistoryEntry>,
+    },
+    ConditionHistory {
+        conditions: Vec<ConditionHistoryEntry>,
+    },
+    ProjectConfig {
+        config: ProjectConfigView,
+    },
 }
 
 /// The unit discriminant of [`QueryResultKind`] (its first `*Tag` companion — Phase 2).
@@ -168,6 +239,13 @@ pub enum QueryResultTag {
     Inbox,
     Goals,
     Beads,
+    Cost,
+    Plan,
+    Roster,
+    Dependencies,
+    GoalHistory,
+    ConditionHistory,
+    ProjectConfig,
 }
 
 impl QueryResultKind {
@@ -179,17 +257,31 @@ impl QueryResultKind {
             QueryResultKind::Inbox { .. } => QueryResultTag::Inbox,
             QueryResultKind::Goals { .. } => QueryResultTag::Goals,
             QueryResultKind::Beads { .. } => QueryResultTag::Beads,
+            QueryResultKind::Cost { .. } => QueryResultTag::Cost,
+            QueryResultKind::Plan { .. } => QueryResultTag::Plan,
+            QueryResultKind::Roster { .. } => QueryResultTag::Roster,
+            QueryResultKind::Dependencies { .. } => QueryResultTag::Dependencies,
+            QueryResultKind::GoalHistory { .. } => QueryResultTag::GoalHistory,
+            QueryResultKind::ConditionHistory { .. } => QueryResultTag::ConditionHistory,
+            QueryResultKind::ProjectConfig { .. } => QueryResultTag::ProjectConfig,
         }
     }
 }
 
 impl QueryResultTag {
-    pub const ALL: [QueryResultTag; 5] = [
+    pub const ALL: [QueryResultTag; 12] = [
         QueryResultTag::DaemonStatus,
         QueryResultTag::Projects,
         QueryResultTag::Inbox,
         QueryResultTag::Goals,
         QueryResultTag::Beads,
+        QueryResultTag::Cost,
+        QueryResultTag::Plan,
+        QueryResultTag::Roster,
+        QueryResultTag::Dependencies,
+        QueryResultTag::GoalHistory,
+        QueryResultTag::ConditionHistory,
+        QueryResultTag::ProjectConfig,
     ];
 }
 
@@ -220,12 +312,31 @@ pub struct Snapshot {
 
 /// A delta on a `(project, topic)` pair, carrying that pair's monotonic sequence. The project scope
 /// is what lets a multi-project client demux interleaved deltas (each pair its own sequence space).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct Delta {
     pub project: ProjectId,
     pub topic: Topic,
     pub seq: Seq,
     pub event: EventKind,
+    /// **War-Log provenance** — the `CorrelationId` rooting the command whose imperative-shell cascade
+    /// appended this event, so the client-folded War Log attributes a fan-out to its action. `None` for
+    /// events not rooted in a command (liveness, agent output, autonomous re-evaluation). It is
+    /// provenance, **not** a UI reconciliation contract: read-your-writes is the synchronous
+    /// `CommandResult{Applied|Rejected|Duplicate}`, never a "wait for the full `caused_by` set".
+    pub caused_by: Option<CorrelationId>,
+}
+
+/// A lag signal for one **`(project, topic)` pair** — the server dropped a broadcast on a full
+/// per-connection buffer (tracked per pair, not as one connection-wide bool). Per-topic semantics:
+/// for `Fleet` (durable) the client re-`Subscribe`s from `from` and the daemon replays via the
+/// activity log; for `AgentStream` (ephemeral, never persisted) the missed terminal bytes are gone —
+/// the client shows an honest "reconnected" seam, never a false-complete scrollback.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct Resync {
+    pub project: ProjectId,
+    pub topic: Topic,
+    /// The last cursor the server is confident the client received for this pair (resume from here).
+    pub from: Seq,
 }
 
 /// A protocol-level error. Internally tagged → a TS discriminated union.

@@ -19,8 +19,22 @@ const fromDaemon: ServerMessage[] = [
       topic: { topic: "AgentStream", run: "r1" },
       seq: 1,
       event: { event: "AgentOutput", run: "r1", chunk: "hi" },
+      caused_by: null,
     },
   },
+  // War-Log provenance: a command-rooted Fleet delta echoes its CorrelationId.
+  {
+    type: "Delta",
+    data: {
+      project: "p1",
+      topic: { topic: "Fleet" },
+      seq: 2,
+      event: { event: "AgentRespawned", run: "r1" },
+      caused_by: "corr-1",
+    },
+  },
+  // A lagged subscriber is told to resync the exact (project, topic) pair.
+  { type: "Resync", data: { project: "p1", topic: { topic: "Fleet" }, from: 3 } },
   { type: "Error", data: { error: "Unauthorized" } },
 ];
 
@@ -93,6 +107,8 @@ function handle(msg: ServerMessage): string {
       return String(msg.data.seq);
     case "Delta":
       return String(msg.data.seq);
+    case "Resync":
+      return String(msg.data.from);
     case "Error":
       return msg.data.error;
     default: {

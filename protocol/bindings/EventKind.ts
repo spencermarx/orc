@@ -7,19 +7,25 @@ import type { BeadId } from "./BeadId";
 import type { ConditionCause } from "./ConditionCause";
 import type { ConditionId } from "./ConditionId";
 import type { ConditionKind } from "./ConditionKind";
-import type { DomainStatusKind } from "./DomainStatusKind";
+import type { CostFigure } from "./CostFigure";
+import type { DomainStatus } from "./DomainStatus";
 import type { EntityRef } from "./EntityRef";
 import type { GateKind } from "./GateKind";
 import type { GoalId } from "./GoalId";
 import type { Harness } from "./Harness";
 import type { InvolveOverrides } from "./InvolveOverrides";
 import type { LifecyclePhase } from "./LifecyclePhase";
+import type { Plan } from "./Plan";
 import type { ProjectId } from "./ProjectId";
+import type { ReviewVerdict } from "./ReviewVerdict";
 import type { RunId } from "./RunId";
 import type { RunState } from "./RunState";
 import type { WorkspaceId } from "./WorkspaceId";
 
 /**
  * An event payload. Internally tagged on `event` → a TS discriminated union.
+ *
+ * Not `Eq`: the `CostUpdated` arm carries a [`CostFigure`] (real dollars), and `f64` is `PartialEq`
+ * but not `Eq` (NaN). Equality is still available via `PartialEq` (round-trip tests, fold assertions).
  */
-export type EventKind = { "event": "DaemonReady", version: string, } | { "event": "AgentSpawned", run: RunId, role: AgentRole, harness: Harness, } | { "event": "AgentOutput", run: RunId, chunk: string, } | { "event": "AgentRunStateChanged", run: RunId, run_state: RunState, } | { "event": "AgentAwaitingInput", run: RunId, kind: AwaitingKind, } | { "event": "AgentRespawned", run: RunId, } | { "event": "AgentReaped", run: RunId, } | { "event": "ProjectCreated", project: ProjectId, workspace: WorkspaceId, name: string, repo_path: string, worktree_root: string, default_branch: string, } | { "event": "ProjectConfigResolved", project: ProjectId, posture: AutonomyPosture, } | { "event": "GoalCreated", goal: GoalId, project: ProjectId, name: string, branch: string, phase: LifecyclePhase, involve: InvolveOverrides, } | { "event": "BeadCreated", bead: BeadId, goal: GoalId, project: ProjectId, title: string, description: string, acceptance_criteria: string, } | { "event": "GoalPhaseSet", goal: GoalId, phase: LifecyclePhase, } | { "event": "BeadDependencyAdded", bead: BeadId, depends_on: BeadId, } | { "event": "BeadAssigned", bead: BeadId, run: RunId | null, } | { "event": "BeadStatusSet", bead: BeadId, status: DomainStatusKind, } | { "event": "ConditionEmitted", condition: ConditionId, kind: ConditionKind, on: EntityRef, detail: string | null, cause: ConditionCause | null, } | { "event": "ConditionResolved", trigger: AutoResolveTrigger, on: EntityRef, } | { "event": "GateWithheld", kind: GateKind, on: EntityRef, } | { "event": "GateReleased", kind: GateKind, on: EntityRef, };
+export type EventKind = { "event": "DaemonReady", version: string, } | { "event": "AgentSpawned", run: RunId, role: AgentRole, harness: Harness, } | { "event": "AgentOutput", run: RunId, chunk: string, } | { "event": "AgentRunStateChanged", run: RunId, run_state: RunState, } | { "event": "AgentAwaitingInput", run: RunId, kind: AwaitingKind, } | { "event": "AgentRespawned", run: RunId, } | { "event": "AgentReaped", run: RunId, } | { "event": "ProjectCreated", project: ProjectId, workspace: WorkspaceId, name: string, repo_path: string, worktree_root: string, default_branch: string, } | { "event": "ProjectConfigResolved", project: ProjectId, posture: AutonomyPosture, } | { "event": "GoalCreated", goal: GoalId, project: ProjectId, name: string, branch: string, phase: LifecyclePhase, involve: InvolveOverrides, } | { "event": "BeadCreated", bead: BeadId, goal: GoalId, project: ProjectId, title: string, description: string, acceptance_criteria: string, } | { "event": "GoalPhaseSet", goal: GoalId, phase: LifecyclePhase, } | { "event": "BeadDependencyAdded", bead: BeadId, depends_on: BeadId, } | { "event": "BeadAssigned", bead: BeadId, run: RunId | null, } | { "event": "BeadStatusSet", bead: BeadId, status: DomainStatus, } | { "event": "ConditionEmitted", condition: ConditionId, kind: ConditionKind, on: EntityRef, detail: string | null, cause: ConditionCause | null, } | { "event": "ConditionResolved", trigger: AutoResolveTrigger, on: EntityRef, } | { "event": "GateWithheld", kind: GateKind, on: EntityRef, } | { "event": "GateReleased", kind: GateKind, on: EntityRef, } | { "event": "CostUpdated", scope: EntityRef, spend: CostFigure, } | { "event": "PlanRevised", goal: GoalId, plan: Plan, } | { "event": "ReviewVerdictReached", on: EntityRef, verdict: ReviewVerdict, round: number, };

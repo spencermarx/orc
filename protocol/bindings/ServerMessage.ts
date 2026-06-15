@@ -2,10 +2,14 @@
 import type { CommandResult } from "./CommandResult";
 import type { Delta } from "./Delta";
 import type { QueryResult } from "./QueryResult";
+import type { Resync } from "./Resync";
 import type { Snapshot } from "./Snapshot";
 import type { WireError } from "./WireError";
 
 /**
  * A message from the daemon to a client.
+ *
+ * Not `Eq`: it transitively carries real-valued cost (`EventKind::CostUpdated`, `QueryResultKind::Cost`)
+ * where `f64` is `PartialEq` but not `Eq`. `PartialEq` (round-trip tests) is retained.
  */
-export type ServerMessage = { "type": "CommandResult", "data": CommandResult } | { "type": "QueryResult", "data": QueryResult } | { "type": "Snapshot", "data": Snapshot } | { "type": "Delta", "data": Delta } | { "type": "Error", "data": WireError };
+export type ServerMessage = { "type": "CommandResult", "data": CommandResult } | { "type": "QueryResult", "data": QueryResult } | { "type": "Snapshot", "data": Snapshot } | { "type": "Delta", "data": Delta } | { "type": "Resync", "data": Resync } | { "type": "Error", "data": WireError };

@@ -3,4 +3,4 @@
 /**
  * The typed event that auto-resolves a condition (binds emit↔resolve).
  */
-export type AutoResolveTrigger = "PlanApproved" | "AnswerProvided" | "BlockerCleared" | "GoalReviewApproved" | "DeliveryConfirmed" | "EscalationHandled" | "Replanned" | "CapacityFreed" | "Acknowledged";
+export type AutoResolveTrigger = "PlanApproved" | "AnswerProvided" | "BlockerCleared" | "GoalReviewApproved" | "DeliveryConfirmed" | "EscalationHandled" | "Replanned" | "CapacityFreed" | "Acknowledged" | "BudgetAlertCleared";

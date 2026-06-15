@@ -138,6 +138,7 @@ fn server_messages() -> Vec<ServerMessage> {
                 run: RunId::new("r1"),
                 chunk: "hi".into(),
             },
+            caused_by: None,
         }),
         ServerMessage::Delta(Delta {
             project: ProjectId::new("p1"),
@@ -147,6 +148,7 @@ fn server_messages() -> Vec<ServerMessage> {
                 run: RunId::new("r1"),
                 run_state: RunState::Working,
             },
+            caused_by: None,
         }),
         ServerMessage::Delta(Delta {
             project: ProjectId::new("p1"),
@@ -156,6 +158,7 @@ fn server_messages() -> Vec<ServerMessage> {
                 run: RunId::new("r1"),
                 kind: AwaitingKind::Permission,
             },
+            caused_by: None,
         }),
         ServerMessage::Delta(Delta {
             project: ProjectId::new("p1"),
@@ -164,6 +167,7 @@ fn server_messages() -> Vec<ServerMessage> {
             event: EventKind::AgentRespawned {
                 run: RunId::new("r1"),
             },
+            caused_by: Some(orc_protocol::domain::CorrelationId::new("corr-1")),
         }),
         ServerMessage::Delta(Delta {
             project: ProjectId::new("p1"),
@@ -172,6 +176,12 @@ fn server_messages() -> Vec<ServerMessage> {
             event: EventKind::AgentReaped {
                 run: RunId::new("r1"),
             },
+            caused_by: None,
+        }),
+        ServerMessage::Resync(orc_protocol::wire::Resync {
+            project: ProjectId::new("p1"),
+            topic: Topic::Fleet,
+            from: Seq(3),
         }),
         ServerMessage::QueryResult(CommandResultId::query_inbox()),
         ServerMessage::Error(WireError::Unauthorized),

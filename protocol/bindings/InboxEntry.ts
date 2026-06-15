@@ -3,11 +3,12 @@ import type { Condition } from "./Condition";
 import type { EntityRef } from "./EntityRef";
 
 /**
- * A live Inbox item — a `Routing::Inbox` open condition surfaced for triage (read ≠ resolved).
+ * A live Inbox item — a `routing ∈ {Inbox, InboxNotice}` open condition surfaced for triage
+ * (read ≠ resolved). An `InboxNotice` (e.g. the soft `BudgetAlert`) carries `needs_you = false`.
  */
 export type InboxEntry = { condition: Condition, 
 /**
- * Whether it counts toward "Needs you".
+ * Whether it counts toward "Needs you" (an `InboxNotice` never does).
  */
 needs_you: boolean, 
 /**
