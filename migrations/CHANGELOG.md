@@ -34,6 +34,108 @@ the single source of truth — never describe a wire type that is not generated 
 
 ---
 
+## UI read-projection surface — the Phase-4 backend predecessor (`SCHEMA_VERSION` 7 → 8)
+
+The `add-ui-read-projections` change closes the 22 read-projection gaps the Phase-4 board found: every datum
+a UI surface renders gains a **cold-query source** and, where it mutates during a session, a **live Fleet
+delta**. One contiguous `Step{version: 8}` (steps 1–7 untouched). No write-model data rewrite.
+
+### SCHEMA MIGRATIONS (applied automatically on daemon boot)
+
+#### `bead` / `goal` — Backfilled (`created_at`)
+
+**What:** `created_at INTEGER NOT NULL` on both, **backfilled** for existing rows from each entity's first
+`activity_log` row timestamp (`MIN(ts)` of the row whose event names the id — its honest creation time);
+new rows are stamped by the write path at creation. **Why:** age ("3h ago") is unrepresentable without a
+creation timestamp; following the v5 precedent, a NULL would be a typed hole. **Power-loss:** `ALTER … NOT
+NULL DEFAULT 0` + an in-step backfill `UPDATE`; forward-only.
+
+#### `goal_outcome` — Additive (new table)
+
+**What:** `goal_outcome(goal_id PRIMARY KEY, project_id, result, merged, pr_id, final_cost, at_ms)` — the
+goal completion record persisted **in the delivery/abandon transaction**: the result (`Delivered |
+Abandoned`), the merged flag, the PR/merge id, a completion timestamp, and a **point-in-time `final_cost`
+snapshot** (NULL iff spend was `Unavailable`). **Why:** the Goal History table ("merged · PR#412", cost,
+when) had no source; `final_cost` is an explicit snapshot (a live `Cost{Goal}` MAY diverge if cost is
+re-ingested post-completion — History reports the snapshot). **Power-loss:** forward-only `CREATE`.
+
+#### `activity_log` — Additive (`caused_by`)
+
+**What:** `caused_by TEXT` (nullable `CorrelationId`) — **War-Log provenance**: the correlation minted from
+a command's `Command.id` at its cascade root, written by the imperative-shell post-commit re-feed under the
+connection lock so the resulting `Delta`s echo it. **Never** the dedup `idempotency_key` (a `Duplicate`
+redelivery shares that), **never** inside the `EventKind` JSON (a sibling column, inert to replay →
+rebuild-equals-incremental holds). Autonomous/liveness/agent-output events carry NULL. **Why:** the War Log
+attributes a fan-out (gate-release → status → dispatch) to the action that caused it; read-your-writes stays
+the synchronous `CommandResult`, not a per-delta contract. **Power-loss:** forward-only `ALTER`.
+
+#### `inbox` — Additive (`cause`) + projection rebuild (`INBOX_VERSION` 1 → 2)
+
+**What:** `cause TEXT` (nullable `ConditionCause`) on the Inbox projection; the projection **rebuilds** from
+the log under the bumped `INBOX_VERSION` (`cause` is present on the `ConditionEmitted` events, so
+rebuild-equals-incremental holds). The projection filter widens to admit `routing ∈ {Inbox, InboxNotice}`.
+**Why:** the deployed projection dropped `Condition.cause` to `None`; the §12 Inbox row must show its budget
+identity. **Power-loss:** projection rebuild is idempotent (deterministic fold over the durable log).
+
+### WIRE-PROTOCOL CHANGES (regenerated from the domain model via ts-rs)
+
+#### `ConditionKind` / `Routing` / `AutoResolveTrigger` — Breaking (10th kind + orthogonal routing)
+
+**What:** New `ConditionKind::BudgetAlert` (`CONDITION_KINDS` 9 → 10) — the soft budget alert as an **FYI,
+non-pausing** condition (`needs_you = false`, `cause = Budget`) with the matching 10th
+`AutoResolveTrigger::BudgetAlertCleared`. `Routing` becomes a **three-variant enum `Inbox | InboxNotice |
+Ambient`**, declared per descriptor and **orthogonal to `needs_you`** (the single total invariant is
+`needs_you == Yes ⟹ routing == Inbox`; the deployed `Fyi ⇔ Ambient` biconditional is replaced). `BudgetAlert`
+declares `InboxNotice`; `Capacity`/`PlanInvalidated`/`GoalComplete` keep `Ambient`. **Client impact:**
+additive readers ignore the new kind; the needs-you rollup stays `needs_you`-keyed (an `InboxNotice` never
+inflates the count). This replaces the deployed `tracing::info!` budget-alert stub.
+
+#### `DomainStatus` on `BeadView` / `BeadStatusSet` — Breaking (round-bearing, direct cutover)
+
+**What:** `BeadView.status` and the `BeadStatusSet` event carry the **round-bearing `DomainStatus`** (not the
+round-erased `DomainStatusKind`), so `Reviewing{round}` ("REVIEWING · R2") is representable; the erasure is
+**deleted**. **Client impact:** a client reading `BeadView.status`/`BeadStatusSet` now narrows on the tagged
+`DomainStatus` union. The `SetBeadStatus` command is unaffected (round is engine-owned).
+
+#### `QueryKind` / `QueryResultKind` — Compatible (new cold queries)
+
+**What:** `Cost{scope: EntityRef}` → `CostRollup` (the honest `CostFigure` union + tokens + the applicable
+cap/threshold); `Plan{goal}` → the structured `Plan` (or absent); `Roster{goal}` → `RosterEntry[]` (run,
+role, entity, run state, **harness identity**); `Dependencies{goal}` → edges; `GoalHistory{project}` →
+completed goals + outcome; `ConditionHistory{project}` → resolved conditions; `ProjectConfig{project}` → the
+resolved UI-relevant settings (budget caps + threshold, health timeouts/max-workers, posture, gate modes —
+read-only). Each with its companion `*Tag` + `ALL`. **Client impact:** additive.
+
+#### `EventKind` — Compatible (new live deltas)
+
+**What:** `CostUpdated{scope, spend, tokens}` (spend+tokens only, bounded ~10s cadence — the cap/threshold
+ride the query, not the stream; workspace cost is query-only); `PlanRevised{goal, plan}` (emitted **after**
+the artifact write); `ReviewVerdictReached{on, verdict, round}` (the Session verdict line). `GoalView` gains
+`created_at` + involve-overrides + gate state; `BeadView` gains `created_at` + the worktree path.
+
+#### `ServerMessage::Resync` / backpressure — Breaking (new variant) + Compatible
+
+**What:** A new `ServerMessage::Resync{project, topic, from}` names a lagged `(project, topic)` pair. The
+`Hub` lag flag is now tracked **per `(project, topic)`** (not one per-connection bool — direct cutover),
+consuming the deployed-but-unread `Hub::is_lagged`. Per-topic semantics: `Fleet` (durable) → re-`Subscribe`
+from cursor + daemon replays via `read_since`; `AgentStream` (ephemeral) → an honest "reconnected" seam (no
+replay; bytes are gone). `Delta` gains the optional `caused_by` provenance field (above). **Why:** a
+backpressure drop was **silent**; the client now deterministically recovers per pair. **Client impact:**
+handle `Resync` (re-subscribe for Fleet; surface a seam for AgentStream).
+
+### OPERATIONAL CHANGES
+
+#### The soft budget alert is now a real Inbox notice
+
+**What:** Crossing the alert threshold (below the hard cap) emits one **non-pausing** `BudgetAlert` FYI
+condition (`InboxNotice` routing) — emitted **at most once while open** and resolved via `BudgetAlertCleared`
+whenever the scope leaves the alerting band (spend `Within` **or** `Exceeded`, so a hard-cap crossing doesn't
+strand it — the pausing `Escalation` takes over). Dispatch never pauses on `BudgetAlert`. This replaces the
+deployed `tracing::info!(... "Inbox surfacing is Phase-4")` stub. **Action:** none — automatic from the
+existing `[budgets]` config.
+
+---
+
 ## Cost bounded context — persisted per-turn cost + the typed condition cause (`SCHEMA_VERSION` 6 → 7)
 
 The `add-rewrite-phase-3c-cost` change meters real agent-CLI spend, rolls it up the entity subtree, and
