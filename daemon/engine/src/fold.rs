@@ -229,7 +229,7 @@ impl GitOp {
 /// [`Self::HaltRequested`] (no input carries a domain `RunState`). The **orchestration** inputs ingest
 /// worker signals, Phase-2 activity events, review verdicts, git outcomes, the ready set, and a budget
 /// fact — all stamped with `now_ms` data so the fold stays pure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)] // not Eq: EventKind carries CostFigure (f64)
 pub enum EngineEvent {
     /// An agent run was launched.
     AgentSpawned {
@@ -377,7 +377,7 @@ pub enum EngineEvent {
 /// perform. Phase 3a adds [`Self::Domain`] (a deployed Phase-2 [`CommandKind`] applied via the command
 /// seam), [`Self::Git`] (a git-topology op), and [`Self::EvaluateReady`] (run the deployed ready query
 /// and feed back [`EngineEvent::Ready`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)] // not Eq: EventKind (via Publish) carries CostFigure (f64)
 pub enum EngineCommand {
     /// Publish a wire event to subscribers.
     Publish(EventKind),

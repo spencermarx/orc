@@ -202,18 +202,23 @@ pub fn activity(
             }
         }
         EventKind::BeadStatusSet { bead, status } => {
+            // The event now carries the **round-bearing** `DomainStatus`; the in-memory projection
+            // tracks the discriminant (`b.status`) + the round (`b.review_round`) separately.
+            let kind = status.kind();
             if let Some(b) = orch.beads.get_mut(&bead) {
                 // Entering Reviewing from a non-Reviewing status is a new review round — the same
-                // rule the store applies to the authoritative `bead_review` column, folded over the
-                // same ordered stream (a projection that agrees by construction).
-                if matches!(status, DomainStatusKind::Reviewing)
+                // increment rule the store applies to the authoritative `bead_review` column (and the
+                // seam stamps onto the event's round), folded over the same ordered stream: this
+                // projection and the store column agree by construction. The event's round value rides
+                // the WIRE (`BeadView`/`BeadStatusSet`); the fold re-derives its own counter.
+                if matches!(kind, DomainStatusKind::Reviewing)
                     && b.status != DomainStatusKind::Reviewing
                 {
                     b.review_round += 1;
                 }
-                b.status = status;
+                b.status = kind;
             }
-            if matches!(status, DomainStatusKind::Done) {
+            if matches!(kind, DomainStatusKind::Done) {
                 // A completed bead unblocks dependents (wave) and may complete its goal (review gate).
                 let mut cmds = vec![EngineCommand::EvaluateReady {
                     project: project.clone(),
@@ -269,7 +274,14 @@ pub fn activity(
         | EventKind::AgentRunStateChanged { .. }
         | EventKind::AgentAwaitingInput { .. }
         | EventKind::AgentRespawned { .. }
-        | EventKind::AgentReaped { .. } => vec![],
+        | EventKind::AgentReaped { .. }
+        // The UI read-projection live deltas (CostUpdated / PlanRevised / ReviewVerdictReached) are
+        // **edge-emitted** wire deltas, not folded inputs — they carry no orchestration read-model
+        // mutation (cost is its own bounded context; the plan/verdict consequences fold via their own
+        // events). They are no-ops here.
+        | EventKind::CostUpdated { .. }
+        | EventKind::PlanRevised { .. }
+        | EventKind::ReviewVerdictReached { .. } => vec![],
     }
 }
 
