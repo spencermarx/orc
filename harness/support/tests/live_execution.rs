@@ -17,8 +17,7 @@ use orc_harness::{fake_agent_bin, wait_until, GitFixture, TmuxFixture};
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutonomyPosture, BeadId, CommandKind, ConditionCause, ConditionKind,
     DomainStatusKind, EntityCommand, EntityRef, EventKind, GateKind, GoalId, Harness,
-    IdempotencyKey, LifecyclePhase, PersonaRef, Plan, PlanMode, PlannedBead, ProjectId,
-    WorkspaceId,
+    IdempotencyKey, LifecyclePhase, Plan, PlanMode, PlannedBead, ProjectId, WorkspaceId,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, Query, QueryKind, QueryResultKind, ServerMessage,
@@ -228,6 +227,66 @@ async fn create_hierarchy(
     (project, goal, bead)
 }
 
+/// Create project → goal at `phase` (NO bead — the co-planning rail decomposes the plan into beads),
+/// with the project's real `.orc/config` written before creation. At the rail-start phase
+/// (`Investigate`) this provisions the goal's Captain + Scout via the fold (no hand-launch). Returns
+/// the minted ids.
+async fn create_project_and_goal(
+    ws: &mut WsStream,
+    config: &str,
+    repo: &std::path::Path,
+    worktree_root: &std::path::Path,
+    phase: LifecyclePhase,
+) -> (ProjectId, GoalId) {
+    let orc_dir = repo.join(".orc");
+    std::fs::create_dir_all(&orc_dir).unwrap();
+    std::fs::write(orc_dir.join("config"), config).unwrap();
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = 1000 + SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let outcome = command(
+        ws,
+        &format!("create-project-{n}"),
+        CommandKind::Entity(EntityCommand::CreateProject {
+            workspace: WorkspaceId::new(SYSTEM_WORKSPACE_ID),
+            name: "live".into(),
+            repo_path: repo.to_string_lossy().into_owned(),
+            worktree_root: worktree_root.to_string_lossy().into_owned(),
+            default_branch: None,
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+    let project = await_delta(ws, |e| match e {
+        EventKind::ProjectCreated { project, .. } => Some(project.clone()),
+        _ => None,
+    })
+    .await;
+    await_delta(ws, |e| match e {
+        EventKind::ProjectConfigResolved { project: p, .. } if *p == project => Some(()),
+        _ => None,
+    })
+    .await;
+    let outcome = command(
+        ws,
+        &format!("create-goal-{n}"),
+        CommandKind::Entity(EntityCommand::CreateGoal {
+            project: project.clone(),
+            name: "g".into(),
+            branch: "orc/goal/g".into(),
+            phase,
+            involve: Default::default(),
+        }),
+    )
+    .await;
+    assert_eq!(outcome, CommandOutcome::Applied);
+    let goal = await_delta(ws, |e| match e {
+        EventKind::GoalCreated { goal, .. } => Some(goal.clone()),
+        _ => None,
+    })
+    .await;
+    (project, goal)
+}
+
 /// The worker script most tests use: the fake-agent draws its ready prompt, consumes the pasted
 /// brief (a real CLI awaits input — the write path's affirmative readiness gate keys on the drawn
 /// prompt), confirms it, then awaits the down-channel answer.
@@ -262,27 +321,28 @@ async fn set_script(name: &str, script: &str) -> tokio::sync::MutexGuard<'static
     set_scripts(name, script, None).await.0
 }
 
-/// As [`set_script`], also scripting the **board roster** (the default script) + the **Captain** role
-/// (`ORC_FAKE_SCRIPT_CAPTAIN`) — so a Plan-phase fleet behaves per role: members deliberate/idle, the
-/// Captain synthesizes (signals NeedsReview). The Captain var is cleared by [`set_scripts`] so it never
-/// leaks into a sibling test's boot window.
-async fn set_board_scripts(
+/// Script the fake fleet **per role** for a rail that spans phases — each `(ROLE, script)` sets
+/// `ORC_FAKE_SCRIPT_<ROLE>` (e.g. `SCOUT`, `BOARDMEMBER`, `CAPTAIN`, `ENGINEER`, `REVIEWER`), so a
+/// single daemon-spawned fleet behaves per role across Investigate → Plan → … → Deliver. Every
+/// role-scoped var this binary uses is cleared first so nothing leaks across a sibling test's boot
+/// window. Returns the env guard (held across the boot await, per the snapshot contract).
+async fn set_rail_scripts(
     name: &str,
-    member: &str,
-    captain: &str,
+    scripts: &[(&str, &str)],
 ) -> tokio::sync::MutexGuard<'static, ()> {
     let guard = SCRIPT_ENV.lock().await;
-    let member_path =
-        std::env::temp_dir().join(format!("orc-live-{}-{name}.json", std::process::id()));
-    std::fs::write(&member_path, member).unwrap();
-    std::env::set_var("ORC_FAKE_SCRIPT", &member_path);
-    let captain_path = std::env::temp_dir().join(format!(
-        "orc-live-{}-{name}-captain.json",
-        std::process::id()
-    ));
-    std::fs::write(&captain_path, captain).unwrap();
-    std::env::set_var("ORC_FAKE_SCRIPT_CAPTAIN", &captain_path);
-    std::env::remove_var("ORC_FAKE_SCRIPT_REVIEWER");
+    for role in ["SCOUT", "CAPTAIN", "BOARDMEMBER", "ENGINEER", "REVIEWER"] {
+        std::env::remove_var(format!("ORC_FAKE_SCRIPT_{role}"));
+    }
+    std::env::remove_var("ORC_FAKE_SCRIPT");
+    for (role, script) in scripts {
+        let path = std::env::temp_dir().join(format!(
+            "orc-live-{}-{name}-{role}.json",
+            std::process::id()
+        ));
+        std::fs::write(&path, script).unwrap();
+        std::env::set_var(format!("ORC_FAKE_SCRIPT_{role}"), &path);
+    }
     guard
 }
 
@@ -299,8 +359,11 @@ async fn set_scripts(
     let path = std::env::temp_dir().join(format!("orc-live-{}-{name}.json", std::process::id()));
     std::fs::write(&path, script).unwrap();
     std::env::set_var("ORC_FAKE_SCRIPT", &path);
-    // Clear the board Captain override so it never leaks from a board test into this boot window.
-    std::env::remove_var("ORC_FAKE_SCRIPT_CAPTAIN");
+    // Clear the rail's role-scoped overrides so a board/rail test never leaks them into this boot
+    // window (a role-scoped var wins over `ORC_FAKE_SCRIPT`).
+    for role in ["SCOUT", "CAPTAIN", "BOARDMEMBER", "ENGINEER"] {
+        std::env::remove_var(format!("ORC_FAKE_SCRIPT_{role}"));
+    }
     let reviewer_path = std::env::temp_dir().join(format!(
         "orc-live-{}-{name}-reviewer.json",
         std::process::id()
@@ -1648,15 +1711,37 @@ async fn a_budget_cap_circuit_breaks_dispatch_end_to_end() {
 
 /// A board member deliberates in its pane, then idles (the Captain reads its output).
 const BOARD_MEMBER_SCRIPT: &str = r#"[{"step":"output","text":"deliberating"},{"step":"idle"}]"#;
-/// The Captain has read the board + written plan.json; it signals the plan is ready (NeedsReview).
-const CAPTAIN_SYNTH_SCRIPT: &str = r#"[{"step":"signal","signal":{"type":"worker_signal","signal":"NeedsReview"}},{"step":"idle"}]"#;
+/// The Captain (provisioned at goal creation, inhabiting the goal) idles until the board-launch seam
+/// prompts its synthesis; on the prompt (it contains `plan.json`) it reads the board, "writes"
+/// plan.json (the test stages the file), and signals the plan is ready (NeedsReview).
+const CAPTAIN_SYNTH_SCRIPT: &str = r#"[
+    {"step":"await_keys","pattern":"plan.json"},
+    {"step":"signal","signal":{"type":"worker_signal","signal":"NeedsReview"}},
+    {"step":"idle"}
+]"#;
+/// A Scout investigates, then signals completion — the fold advances Investigate → Plan.
+const SCOUT_SCRIPT: &str = r#"[
+    {"step":"output","text":"investigating"},
+    {"step":"signal","signal":{"type":"worker_signal","signal":"Completed"}},
+    {"step":"idle"}
+]"#;
 
 #[tokio::test]
 async fn the_co_planning_board_presents_a_plan_gate_and_decomposes_on_approval() {
-    // Members deliberate; the Captain synthesizes (writes plan.json + signals); the present withholds a
-    // durable GateKind::Plan gate; approve-by-version decomposes the plan into real beads — the whole
-    // 3b state machine, end to end on real tmux + SQLite.
-    let script = set_board_scripts("board", BOARD_MEMBER_SCRIPT, CAPTAIN_SYNTH_SCRIPT).await;
+    // The rail provisions the Captain at goal creation (NO hand-launch): a goal created at the
+    // rail-start phase launches a Scout + the Captain; the Scout's completion advances Investigate →
+    // Plan; the board deliberates and the Captain (prompted by the board-launch seam) synthesizes
+    // (signals NeedsReview); the present withholds a durable GateKind::Plan gate; approve-by-version
+    // decomposes the plan into real beads — the whole 3b state machine, end to end on real tmux+SQLite.
+    let script = set_rail_scripts(
+        "board",
+        &[
+            ("SCOUT", SCOUT_SCRIPT),
+            ("BOARDMEMBER", BOARD_MEMBER_SCRIPT),
+            ("CAPTAIN", CAPTAIN_SYNTH_SCRIPT),
+        ],
+    )
+    .await;
     let fx = TmuxFixture::new();
     let dir = tempfile::tempdir().unwrap();
     let server = boot_with(&fx, dir.path(), true).await;
@@ -1665,32 +1750,20 @@ async fn the_co_planning_board_presents_a_plan_gate_and_decomposes_on_approval()
 
     let repo = GitFixture::new().unwrap();
     let worktrees = dir.path().join("worktrees");
-    let (project, goal, _bead) =
-        create_hierarchy(&mut ws, FAKE_CONFIG, repo.path(), &worktrees).await;
-
-    // Enter Plan → the board roster launches (the default five, capped to the worker cap).
-    let outcome = command(
+    // Interactive posture (FAKE_CONFIG) → the Plan present withholds the gate. Created at Investigate:
+    // the fold provisions the Captain + Scout (no hand-launch).
+    let (_project, goal) = create_project_and_goal(
         &mut ws,
-        "board-plan",
-        CommandKind::Entity(EntityCommand::SetGoalPhase {
-            project: project.clone(),
-            goal: goal.clone(),
-            phase: LifecyclePhase::Plan,
-        }),
+        FAKE_CONFIG,
+        repo.path(),
+        &worktrees,
+        LifecyclePhase::Investigate,
     )
     .await;
-    assert_eq!(outcome, CommandOutcome::Applied);
-    await_delta(&mut ws, |e| match e {
-        EventKind::AgentSpawned {
-            role: AgentRole::BoardMember,
-            ..
-        } => Some(()),
-        _ => None,
-    })
-    .await;
 
-    // The Captain has synthesized: write plan.json at the goal's stable path (what the edge reads when
-    // the Captain signals), then launch the Captain run that signals NeedsReview.
+    // Stage the Captain's synthesis output (plan.json) — the fake Captain cannot write files; the edge
+    // reads it when the Captain signals. Written now (before the Scout's completion drives the rail to
+    // Plan), so it is on disk by the time the Captain is prompted and signals.
     let plan = Plan {
         version: 0, // the fold overwrites to its authoritative version
         mode: PlanMode::Draft,
@@ -1710,20 +1783,17 @@ async fn the_co_planning_board_presents_a_plan_gate_and_decomposes_on_approval()
         serde_json::to_string(&plan).unwrap(),
     )
     .unwrap();
-    let outcome = command(
-        &mut ws,
-        "launch-captain",
-        CommandKind::AgentControl(AgentCommand::Launch {
-            harness: Harness::Fake,
-            role: AgentRole::Captain,
-            inhabits: EntityRef::Goal(goal.clone()),
-            label: "captain".into(),
-            persona: PersonaRef::Role(AgentRole::Captain),
-            kickoff: None,
-        }),
-    )
+
+    // The Scout's completion advances Investigate → Plan, the board roster launches, and the Captain
+    // (auto-provisioned, prompted by the board-launch seam) synthesizes.
+    await_delta(&mut ws, |e| match e {
+        EventKind::AgentSpawned {
+            role: AgentRole::BoardMember,
+            ..
+        } => Some(()),
+        _ => None,
+    })
     .await;
-    assert_eq!(outcome, CommandOutcome::Applied);
 
     // The present: a durable GateKind::Plan gate is withheld, surfacing PLAN_REVIEW.
     await_delta(&mut ws, |e| match e {
@@ -1776,6 +1846,132 @@ async fn the_co_planning_board_presents_a_plan_gate_and_decomposes_on_approval()
         acceptance, "A is done",
         "the decomposed bead carries the plan's real acceptance criteria"
     );
+
+    server.shutdown().await;
+}
+
+/// **The true golden path** (this change's milestone): a single `CreateGoal` runs the WHOLE rail
+/// autonomously from the **rail-start phase** — `Investigate → Plan → Decompose → Dispatch → … →
+/// Deliver` — with **no hand-launched Captain** and **no hardcoded downstream `phase:`**. The fold
+/// provisions the Captain + Scout at creation; the Scout's completion advances Investigate → Plan; the
+/// board deliberates and the auto-provisioned Captain synthesizes (prompted by the board-launch seam,
+/// its synthesis brief carrying the routed `bead_creation` hook); YOLO + involve-never proceeds to
+/// decompose + dispatch; the engineer works → dev review → Approved → ff-merge → Done; and delivery,
+/// driven by the **Captain** run (`goal.run`, bound by role), completes the goal. Real tmux+git+SQLite.
+#[tokio::test]
+async fn a_single_create_goal_runs_the_whole_rail_with_a_self_provisioned_captain() {
+    let script = set_rail_scripts(
+        "golden",
+        &[
+            ("SCOUT", SCOUT_SCRIPT),
+            ("BOARDMEMBER", BOARD_MEMBER_SCRIPT),
+            ("CAPTAIN", CAPTAIN_SYNTH_SCRIPT),
+            ("ENGINEER", NEEDS_REVIEW_SCRIPT),
+            ("REVIEWER", APPROVED_REVIEWER_SCRIPT),
+        ],
+    )
+    .await;
+    let fx = TmuxFixture::new();
+    let dir = tempfile::tempdir().unwrap();
+    let server = boot_with(&fx, dir.path(), true).await;
+    drop(script);
+    let mut ws = connect(&server).await;
+
+    let repo = GitFixture::new().unwrap();
+    let worktrees = dir.path().join("worktrees");
+    // YOLO + every involve gate opted out → the rail self-drives with zero human input. The
+    // `bead_creation` hook routes to the Captain's synthesis brief (its only consumer).
+    let golden_config = concat!(
+        "posture = \"yolo\"\n",
+        "[defaults]\nagent_cmd = \"fake\"\n",
+        "[planning.goal]\n",
+        "bead_creation_instructions = \"one bead per endpoint\"\n",
+        "when_to_involve_user_in_plan = \"never\"\n",
+        "[delivery.goal]\n",
+        "on_completion_instructions = \"announce completion to the user\"\n",
+        "when_to_involve_user_in_delivery = \"never\"\n",
+    );
+    // Created at the rail-start phase — the fold provisions the Captain + Scout (NO hand-launch).
+    let (_project, goal) = create_project_and_goal(
+        &mut ws,
+        golden_config,
+        repo.path(),
+        &worktrees,
+        LifecyclePhase::Investigate,
+    )
+    .await;
+
+    // Stage the Captain's synthesis output (the fake Captain cannot write files; the edge reads it).
+    let plan = Plan {
+        version: 0,
+        mode: PlanMode::Draft,
+        beads: vec![PlannedBead {
+            key: "a".into(),
+            title: "decomposed bead A".into(),
+            description: "do A".into(),
+            acceptance_criteria: "A is done".into(),
+            depends_on: vec![],
+        }],
+        decision_points: vec![],
+    };
+    let plan_dir = repo.path().join(".orc").join("goals").join(goal.as_str());
+    std::fs::create_dir_all(&plan_dir).unwrap();
+    std::fs::write(
+        plan_dir.join("plan.json"),
+        serde_json::to_string(&plan).unwrap(),
+    )
+    .unwrap();
+
+    // Investigate → Plan: the Scout's completion advances the rail (NO hardcoded phase).
+    await_delta(&mut ws, |e| match e {
+        EventKind::GoalPhaseSet { goal: g, phase } if *g == goal => {
+            (*phase == LifecyclePhase::Plan).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    // The routed `bead_creation` hook reaches the Captain's synthesis brief (its only consumer).
+    assert!(
+        wait_until(|| pane_contains(&fx, "one bead per endpoint"), DEADLINE),
+        "the bead_creation hook reaches the Captain's synthesis brief"
+    );
+
+    // The board synthesizes + YOLO decomposes the plan into a real bead (authored from plan.json).
+    let bead = await_delta(&mut ws, |e| match e {
+        EventKind::BeadCreated { bead, title, .. } if title == "decomposed bead A" => {
+            Some(bead.clone())
+        }
+        _ => None,
+    })
+    .await;
+
+    // Dispatch → the engineer spawns on the decomposed bead, works → NeedsReview → reviewer Approved
+    // → ff-merge → Done — the rail self-driven from Plan with no hardcoded phase.
+    await_delta(&mut ws, |e| match e {
+        EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
+            (*status == DomainStatusKind::Done).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    // All beads Done → Deliver (no goal review configured); delivery is driven by the **Captain** run
+    // (goal.run bound by role at synthesis) and completes the goal: GOAL_COMPLETE.
+    await_delta(&mut ws, |e| match e {
+        EventKind::GoalPhaseSet { goal: g, phase } if *g == goal => {
+            (*phase == LifecyclePhase::Deliver).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    await_delta(&mut ws, |e| match e {
+        EventKind::ConditionEmitted {
+            kind: ConditionKind::GoalComplete,
+            ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
 
     server.shutdown().await;
 }

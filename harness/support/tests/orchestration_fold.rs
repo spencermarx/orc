@@ -136,6 +136,7 @@ fn seeded(config: OrchestrationConfig, phase: LifecyclePhase, beads: &[&str]) ->
 fn worker_on_bead(b: &str, signal: WorkerSignal) -> EngineEvent {
     EngineEvent::Worker {
         run: RunId::new(format!("run-{b}")),
+        role: AgentRole::Engineer,
         on: EntityRef::Bead(bead(b)),
         signal,
         now_ms: 0,
@@ -365,6 +366,7 @@ fn a_goal_signals_up_to_its_project_orchestrator_like_a_bead_to_its_captain() {
     let s = seeded(cfg(), LifecyclePhase::Build, &[]);
     let goal_worker = |signal| EngineEvent::Worker {
         run: RunId::new("captain-run"),
+        role: AgentRole::Captain,
         on: EntityRef::Goal(gid()),
         signal,
         now_ms: 0,

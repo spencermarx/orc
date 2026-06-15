@@ -12,7 +12,8 @@
 use orc_engine::{orchestration, OrchestrationConfig, OrchestrationState};
 use orc_protocol::domain::{
     AgentRole, ConditionKind, DomainStatusKind, EntityCommand, EntityRef, EventKind, GateKind,
-    Harness, IdempotencyKey, InvolveOverrides, LifecyclePhase, ProjectId, RunId, WorkspaceId,
+    Harness, IdempotencyKey, InvolveOverrides, LifecyclePhase, ProjectId, RunId, WorkerSignal,
+    WorkspaceId,
 };
 use orc_store::{Db, FixedClock, SYSTEM_WORKSPACE_ID};
 
@@ -219,6 +220,48 @@ fn hydration_equals_the_live_fold() {
     assert_eq!(
         live, rebuilt,
         "the hydrated state must equal the pre-restart fold state (rebuild == live)"
+    );
+}
+
+#[test]
+fn hydration_plus_reconcile_restores_a_live_captain_run() {
+    // The Captain (the only agent of the captain↔project tier) inhabits the goal and its `goal.run`
+    // (the run `execute_delivery` drives) is set in the live fold when it signals (role==Captain).
+    // That run is NOT a durable goal column — hydration restores everything else; the **fleet
+    // reconcile** restores the live Captain's run (set_goal_run). The rebuild (hydrate + reconcile)
+    // must equal the pre-restart live fold — the equivalence property, now covering a live Captain.
+    let config = OrchestrationConfig {
+        harness: Harness::Fake,
+        ..OrchestrationConfig::default()
+    };
+    let (mut live, db, project) = run_scenario(config.clone());
+    let goal = db.goals(&project).unwrap()[0].id.clone();
+    // A live Captain signals on the goal → the live fold binds goal.run by role (C1).
+    let captain = RunId::new("run-captain");
+    orchestration::worker(
+        &mut live,
+        captain.clone(),
+        AgentRole::Captain,
+        EntityRef::Goal(goal.clone()),
+        WorkerSignal::Working,
+        0,
+    );
+    assert_eq!(
+        live.goal_run(&goal),
+        Some(captain.clone()),
+        "the live fold binds goal.run to the Captain"
+    );
+
+    // The rebuild: hydrate from the durable record (goal.run is not durable → None), THEN the fleet
+    // reconcile restores the live Captain's run, exactly as the deployed boot slot does.
+    let mut rebuilt = OrchestrationState::default();
+    rebuilt.configure(project.clone(), config);
+    rebuilt.hydrate(db.hydrate_orchestration().unwrap());
+    rebuilt.set_goal_run(&goal, captain);
+
+    assert_eq!(
+        live, rebuilt,
+        "hydration + the fleet reconcile's Captain restore == the live fold (with a live Captain)"
     );
 }
 
