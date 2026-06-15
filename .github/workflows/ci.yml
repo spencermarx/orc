@@ -95,9 +95,13 @@ jobs:
           node-version-file: ".node-version"
           cache: pnpm
       - run: pnpm install --frozen-lockfile
+      # Frontend foundation gates: build → lint (tsc types → anti-slop eslint →
+      # dep-cruiser layer boundaries) → test (token-parity, lint-fires, layer
+      # negative fixtures) → perf budget (design-system layer size ceiling).
       - run: pnpm -r run build
       - run: pnpm -r run lint
       - run: pnpm -r run test
+      - run: pnpm --filter @orc/app run perf:size
 
   # ── Lane 5: end-to-end (Playwright on the localhost web build) — GATING ─────
   e2e:
