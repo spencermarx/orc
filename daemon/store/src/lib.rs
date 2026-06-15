@@ -117,6 +117,13 @@ impl Db {
         Ok(db)
     }
 
+    /// The store's injected wall-clock now, in epoch milliseconds — the single time source the cost
+    /// monthly-window floor reads (clock-as-data; the edge passes this to `orc_cost`, never an ambient
+    /// `SystemTime::now`).
+    pub fn clock_now_ms(&self) -> i64 {
+        self.clock.now_ms()
+    }
+
     /// Apply pending versioned migration steps in order (idempotent), reaching [`SCHEMA_VERSION`].
     pub fn migrate(&mut self) -> Result<()> {
         let reached = migrate::run(&mut self.conn)?;

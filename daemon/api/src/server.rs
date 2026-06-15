@@ -25,8 +25,11 @@ use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp, Hydration};
+use orc_engine::{
+    fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp, Hook, Hydration,
+};
 use orc_protocol::domain::{
     AgentCommand, AgentObservation, AgentRole, BeadId, CommandKind, ConditionKind, DomainSignal,
     EntityCommand, EntityRef, EventKind, GateKind, GoalId, Harness, IdempotencyKey, LifecyclePhase,
@@ -158,6 +161,10 @@ struct Inner {
     /// Each project's resolved **budget slice** (3c) — read by the cost-ingest evaluation to govern
     /// spend against the per-project + workspace caps. Default (uncapped) until config resolution.
     budgets: HashMap<ProjectId, orc_protocol::domain::BudgetConfig>,
+    /// Each project's resolved **routed-hooks slice** — the opaque NL hooks with no fold reader,
+    /// routed verbatim by their edge consumer (`bead_creation` → the Captain's synthesis brief at
+    /// board launch). Seeded with the rest of its config so the slice is never resolved-and-discarded.
+    hooks: HashMap<ProjectId, crate::config::RoutedHooks>,
 }
 
 struct AppState<H: AgentHost> {
@@ -172,6 +179,8 @@ pub struct RunningServer {
     pub addr: SocketAddr,
     shutdown: oneshot::Sender<()>,
     join: JoinHandle<()>,
+    /// Cancels the low-frequency budget re-evaluation watchdog at shutdown.
+    watchdog: CancellationToken,
 }
 
 impl RunningServer {
@@ -181,6 +190,7 @@ impl RunningServer {
     }
 
     pub async fn shutdown(self) {
+        self.watchdog.cancel();
         let _ = self.shutdown.send(());
         let _ = self.join.await;
     }
@@ -225,6 +235,7 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
             launch_configs: HashMap::new(),
             rosters: HashMap::new(),
             budgets: HashMap::new(),
+            hooks: HashMap::new(),
         }),
     });
 
@@ -239,6 +250,12 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
     hydrate_orchestration_at_boot(&state, &reconciled).await;
     resume_after_boot(&state, &reconciled).await;
     evaluate_ready_at_boot(&state).await;
+
+    // The low-frequency budget re-evaluation watchdog: a month roll (or a raised cap) un-pauses an
+    // idle fleet with no new spend (3c). Spawned with a clone of the state Arc before the router
+    // consumes it; cancelled at shutdown.
+    let watchdog = CancellationToken::new();
+    tokio::spawn(budget_watchdog(state.clone(), watchdog.clone()));
 
     let app = Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -260,7 +277,29 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
         addr,
         shutdown,
         join,
+        watchdog,
     })
+}
+
+/// The budget re-evaluation **watchdog** — the production cadence for [`reevaluate_budgets`]: a
+/// low-frequency wall-clock tick (no new runtime primitive — the same `tokio::time::interval` the
+/// per-pane supervisor uses) that sweeps open budget escalations so a **month roll or a raised cap
+/// un-pauses an idle fleet** without waiting for the next spend event. The re-evaluation *logic* is
+/// the directly-callable `reevaluate_budgets` (tests drive it under a `FixedClock`); this is only the
+/// timer. Runs until the server cancels it at shutdown.
+async fn budget_watchdog<H: AgentHost>(state: Arc<AppState<H>>, cancel: CancellationToken) {
+    let mut ticker = tokio::time::interval(Duration::from_secs(30));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            _ = ticker.tick() => {
+                let mut inner = state.inner.lock().await;
+                let now_ms = inner.db.clock_now_ms().max(0) as u64;
+                reevaluate_budgets(&state, &mut inner, now_ms);
+            }
+        }
+    }
 }
 
 /// The boot **reconcile** of the cross-system merge journal: for every real project (the typed
@@ -531,6 +570,9 @@ fn resolve_project_config(inner: &mut Inner, project: &ProjectId) {
             inner.rosters.insert(project.clone(), resolved.roster);
             // The budget slice (3c) — read by the cost-ingest evaluation to govern spend.
             inner.budgets.insert(project.clone(), resolved.budget);
+            // The routed-hooks slice — read when the board launches to seed the Captain's synthesis
+            // brief with the `bead_creation` hook (no longer resolved-and-discarded).
+            inner.hooks.insert(project.clone(), resolved.hooks);
             let event = EventKind::ProjectConfigResolved {
                 project: project.clone(),
                 posture,
@@ -1307,11 +1349,17 @@ fn govern_budget<H: AgentHost>(
         budgets.alert_threshold,
         now_ms,
     );
-    // The workspace monthly cap (root-tier; the same for every project in the workspace). The window
-    // is all-time for now — a wall-clock monthly reset rides the clock-as-data source (a follow-up).
+    // The workspace monthly cap (root-tier; the same for every project in the workspace), evaluated
+    // over a **wall-clock month window**: only spend since the start of the current UTC calendar month
+    // (the floor derived from the store's injected `Clock`, passed to `orc_cost` as data) counts —
+    // prior-month spend does not, so a month roll lowers effective spend with no new telemetry.
     if budgets.workspace_monthly_cap_usd.is_some() {
         if let Some(workspace) = project_workspace(inner, project) {
-            let ws_spend = inner.db.workspace_spend_usd(&workspace, 0).unwrap_or(0.0);
+            let since_ms = orc_cost::utc_month_floor_ms(inner.db.clock_now_ms());
+            let ws_spend = inner
+                .db
+                .workspace_spend_usd(&workspace, since_ms)
+                .unwrap_or(0.0);
             govern_scope(
                 state,
                 inner,
@@ -1371,6 +1419,27 @@ fn govern_scope<H: AgentHost>(
     }
 }
 
+/// The **budget re-evaluation pass** (3c) — a directly-callable sweep that recomputes every project's
+/// spend against its caps (the workspace cap over the **current UTC month**, floored from the store
+/// `Clock`) and, via `govern_scope`, emits `BudgetCleared` for any scope whose open budget escalation
+/// is now under cap — so a **month roll or a raised cap un-pauses an idle fleet** with no new
+/// telemetry (the gap a spend-only trigger leaves open). Idempotent: `govern_scope` acts only on a
+/// transition (reusing the open-escalation `paused` guard), so repeated passes over an unchanged state
+/// emit nothing. The production cadence is the watchdog tick ([`budget_watchdog`]); tests call this
+/// **directly** after advancing a `FixedClock` (never awaiting the tokio interval — no sleeps).
+fn reevaluate_budgets<H: AgentHost>(state: &Arc<AppState<H>>, inner: &mut Inner, now_ms: u64) {
+    let projects: Vec<ProjectId> = inner
+        .db
+        .projects()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.id)
+        .collect();
+    for project in projects {
+        govern_budget(state, inner, &project, now_ms);
+    }
+}
+
 /// A project's workspace (for the workspace-cap rollup) — read from the durable project record.
 fn project_workspace(
     inner: &Inner,
@@ -1396,6 +1465,56 @@ fn goal_plan_dir(inner: &Inner, goal: &GoalId) -> Option<PathBuf> {
         .flatten()?;
     let loc = inner.db.project_git(&project).ok().flatten()?;
     Some(loc.repo_path.join(".orc").join("goals").join(goal.as_str()))
+}
+
+/// The Scout's investigation findings for a goal (G5) — the durable `investigation.md` artifact the
+/// Investigate Scout records at the goal's stable path, read back to **seed the board's planning
+/// input** (the investigation becomes the board's context). `None` until/unless the Scout wrote one
+/// (the board then plans from the goal seed alone). Read verbatim — never parsed.
+fn read_goal_investigation(inner: &Inner, goal: &GoalId) -> Option<String> {
+    let path = goal_plan_dir(inner, goal)?.join("investigation.md");
+    let text = std::fs::read_to_string(path).ok()?;
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// The goal's live **Captain** run (the only agent of the captain↔project tier), found by its durable
+/// binding (`role=Captain`, inhabiting the goal) — the run the board-launch seam prompts to synthesize
+/// and the run `execute_delivery` later drives.
+fn captain_for_goal(inner: &Inner, goal: &GoalId) -> Option<RunId> {
+    let on = EntityRef::Goal(goal.clone());
+    inner
+        .panes
+        .keys()
+        .find(|run| {
+            matches!(
+                inner.db.run_binding(run),
+                Ok(Some(b)) if b.role == Some(AgentRole::Captain) && b.entity == on
+            )
+        })
+        .cloned()
+}
+
+/// The Captain's **synthesis brief** — instructs the goal's Captain to read the board's deliberation
+/// and the scout's investigation context, then author `plan.json` (each bead's description **and
+/// acceptance criteria**) and signal completion. The routed `bead_creation` hook (verbatim, unparsed)
+/// supplies the project's bead-authoring guidance — its only consumer (`lifecycle-engine`), so a
+/// configured hook reaches the agent that authors the plan rather than being resolved-and-dropped.
+fn captain_synthesis_brief(investigation: Option<&str>, bead_creation: Option<&Hook>) -> String {
+    let mut out = String::from(
+        "The Architecture Board is deliberating on this goal in their panes. Read their positions, \
+         synthesize one plan, and write it to `plan.json` at the goal's plan directory — each bead \
+         carrying a real description and acceptance criteria — then signal completion so the plan is \
+         presented.",
+    );
+    if let Some(ctx) = investigation {
+        out.push_str("\n\n## Investigation context (from the Scout)\n");
+        out.push_str(ctx);
+    }
+    if let Some(hook) = bead_creation {
+        out.push_str("\n\n## How to author the plan's beads\n");
+        out.push_str(hook.text());
+    }
+    out
 }
 
 /// `PlanArtifact`: write `plan.json` (the value) + `plan.md` (a deterministic `render(value)` — no
@@ -1567,9 +1686,18 @@ fn launch_roster<H: AgentHost>(
             format!("Critique this pasted plan from your discipline (do not re-author it):\n{seed}")
         }
     };
+    // G5 — the scout's findings seed the board's planning input (the investigation becomes the
+    // board's context); absent when no scout investigation was recorded (the board plans from the
+    // seed alone).
+    let investigation = read_goal_investigation(inner, goal);
+    let investigation_framing = investigation
+        .as_deref()
+        .map(|ctx| format!("\n\n## Investigation context (from the Scout)\n{ctx}"))
+        .unwrap_or_default();
     for member in roster.iter().take(k) {
         let kickoff = format!(
-            "You are **{}** on the Architecture Board for this goal.\n\nGoal: {seed}\n\n{seed_framing}\n\n\
+            "You are **{}** on the Architecture Board for this goal.\n\nGoal: {seed}\n\n{seed_framing}\
+             {investigation_framing}\n\n\
              Deliberate from your discipline, post your position and one structured critique of the \
              others, then stop — the Captain reads the board's output and synthesizes the plan.",
             member.name
@@ -1620,6 +1748,18 @@ fn launch_roster<H: AgentHost>(
         },
         now_ms,
     );
+    // Prompt the goal's **Captain** (provisioned at goal creation, inhabiting the goal) to synthesize:
+    // it reads the board's deliberation + the scout's investigation context and authors `plan.json`
+    // via the routed `bead_creation` hook (the hook's only consumer — `lifecycle-engine`). The
+    // Captain's completion signal then crosses into the fold as `PlanSynthesized` (the present). If no
+    // Captain is live (e.g. it died and continuity has not yet relaunched it), the board still
+    // deliberates and the next synthesis prompt rides the relaunch.
+    if let Some(captain) = captain_for_goal(inner, goal) {
+        let bead_creation = inner.hooks.get(&project).and_then(|h| h.bead_creation.clone());
+        let brief = captain_synthesis_brief(investigation.as_deref(), bead_creation.as_ref());
+        let key = fresh_key();
+        let _ = deliver_prompt(state, inner, key.as_str(), &captain, &brief);
+    }
 }
 
 /// `ReapBoard`: orphan-free teardown of a goal's live board members at the present (and on restart).
@@ -1914,6 +2054,17 @@ fn produce_domain_signal<H: AgentHost>(
     let Ok(Some(on)) = inner.db.run_entity(run_id) else {
         return; // an unbound run has no entity to fold against
     };
+    // The **role** that inhabits the entity (from the run's durable binding) — it disambiguates the
+    // four roles that fold through the goal tier (Scout/board/reviewer/Captain): the goal's `run` binds
+    // only for the Captain, and the Scout's completion advances Investigate → Plan. A NULL role
+    // (pre-v6 binding) is left conservative — `Engineer` neither binds the goal nor advances the rail.
+    let role = inner
+        .db
+        .run_binding(run_id)
+        .ok()
+        .flatten()
+        .and_then(|b| b.role)
+        .unwrap_or(AgentRole::Engineer);
     match signal {
         DomainSignal::Worker(signal) => {
             // 3b — the co-planning **present**: when the Captain (the goal-orchestrator agent
@@ -1924,12 +2075,13 @@ fn produce_domain_signal<H: AgentHost>(
             if let (EntityRef::Goal(goal), WorkerSignal::NeedsReview | WorkerSignal::Completed) =
                 (&on, &signal)
             {
-                let is_captain = matches!(
-                    inner.db.run_binding(run_id),
-                    Ok(Some(b)) if b.role == Some(AgentRole::Captain)
-                );
                 let in_plan = inner.engine.orch.goal_phase(goal) == Some(LifecyclePhase::Plan);
-                if is_captain && in_plan {
+                if role == AgentRole::Captain && in_plan {
+                    // Bind the goal's authoritative run to this Captain (C1, by role) — the synthesis
+                    // signal is edge-intercepted here and never folds through `goal_signal`, so this is
+                    // where the live Captain's `goal.run` is bound, so `execute_delivery` later drives
+                    // it. (Continuity's reconcile rebinds it on restart.)
+                    inner.engine.orch.set_goal_run(goal, run_id.clone());
                     present_synthesized_plan(state, inner, project, goal, now_ms);
                     return;
                 }
@@ -1940,6 +2092,7 @@ fn produce_domain_signal<H: AgentHost>(
                 project,
                 EngineEvent::Worker {
                     run: run_id.clone(),
+                    role,
                     on,
                     signal,
                     now_ms,
@@ -2063,7 +2216,7 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
         for (turn_index, figure) in costs.iter().enumerate() {
             if inner
                 .db
-                .insert_cost_turn(&run_id, turn_index as u32, figure, now_ms as i64)
+                .insert_cost_turn(&run_id, turn_index as u32, figure)
                 .unwrap_or(false)
             {
                 newly_ingested = true;
@@ -2112,5 +2265,186 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
             }
             break;
         }
+    }
+}
+
+#[cfg(test)]
+mod budget_reeval_tests {
+    //! The **budget re-evaluation pass** (3c, G3) under a virtualized clock — the directly-callable
+    //! logic, called after advancing a `FixedClock` (no tokio interval, no sleeps). Real store/cost; a
+    //! stub host (the pass touches no panes — it folds spend verdicts into conditions only).
+
+    use super::*;
+    use orc_protocol::domain::{CostFigure, WorkspaceId};
+    use orc_store::FixedClock;
+
+    /// A no-op [`AgentHost`] — the budget re-eval pass emits no launches/respawns/reaps (it folds
+    /// `BudgetExceeded`/`BudgetCleared` into conditions), so every method returns a benign default.
+    struct StubHost;
+    impl AgentHost for StubHost {
+        fn launch(&self, _: &LaunchRequest) -> Result<String> {
+            Ok("pane-stub".into())
+        }
+        fn observe(&self, _: &str) -> Result<Option<AgentObservation>> {
+            Ok(None)
+        }
+        fn liveness(&self, _: &str) -> Result<LivenessFact> {
+            Ok(LivenessFact::Heartbeat)
+        }
+        fn domain_signals(&self, _: &str) -> Result<Vec<DomainSignal>> {
+            Ok(vec![])
+        }
+        fn costs(&self, _: &str) -> Result<Vec<CostFigure>> {
+            Ok(vec![])
+        }
+        fn capture(&self, _: &str) -> Result<String> {
+            Ok(String::new())
+        }
+        fn is_alive(&self, _: &str) -> Result<bool> {
+            Ok(true)
+        }
+        fn send_prompt(&self, _: &str, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn answer_prompt(&self, _: &str, _: &PromptAnswer) -> Result<()> {
+            Ok(())
+        }
+        fn respawn(&self, _: &str, _: &LaunchKnobs) -> Result<String> {
+            Ok("pane-stub".into())
+        }
+        fn reap(&self, _: &str) -> Result<()> {
+            Ok(())
+        }
+        fn reconcile(&self) -> Result<Vec<ReconciledAgent>> {
+            Ok(vec![])
+        }
+    }
+
+    /// A state over a `FixedClock`-backed in-memory store, with one project in `ws` that has accrued
+    /// `spend_usd` this (virtual) month and a workspace monthly cap of `cap`. Returns the state, the
+    /// project, and the clock (to advance across a month boundary).
+    fn state_with_spend(
+        spend_usd: f64,
+        cap: f64,
+    ) -> (Arc<AppState<StubHost>>, ProjectId, WorkspaceId, FixedClock) {
+        let clock = FixedClock::at(1_750_000_000_000); // an arbitrary in-month instant
+        let mut db = Db::open_in_memory_with_clock(Box::new(clock.clone())).unwrap();
+        let ws = WorkspaceId::new("ws-system");
+        let project = ProjectId::new(SYSTEM_PROJECT_ID);
+        // Bind a run to the project and accrue this-month spend (stamped from the FixedClock).
+        let run = RunId::new("r-budget");
+        db.apply_spawn(
+            &IdempotencyKey::new("k-spawn"),
+            &run,
+            &EntityRef::Project(project.clone()),
+            AgentRole::Engineer,
+            Harness::Fake,
+        )
+        .unwrap();
+        db.insert_cost_turn(
+            &run,
+            0,
+            &CostFigure::Known {
+                cost_usd: spend_usd,
+                tokens: 100,
+            },
+        )
+        .unwrap();
+        let mut budgets = HashMap::new();
+        budgets.insert(
+            project.clone(),
+            orc_protocol::domain::BudgetConfig {
+                workspace_monthly_cap_usd: Some(cap),
+                project_cap_usd: None,
+                alert_threshold: None,
+            },
+        );
+        let state = Arc::new(AppState {
+            auth: AuthConfig::new("t".to_owned()),
+            host: StubHost,
+            version: "test".into(),
+            inner: Mutex::new(Inner {
+                db,
+                engine: EngineState::default(),
+                panes: HashMap::new(),
+                hub: Hub::new(),
+                output_seq: HashMap::new(),
+                config_root: None,
+                launch_configs: HashMap::new(),
+                rosters: HashMap::new(),
+                budgets,
+                hooks: HashMap::new(),
+            }),
+        });
+        (state, project, ws, clock)
+    }
+
+    #[tokio::test]
+    async fn a_month_roll_un_pauses_an_idle_fleet_with_no_new_spend() {
+        // Spend over the workspace cap this month → the circuit-breaker pauses the workspace scope.
+        let (state, project, ws, clock) = state_with_spend(150.0, 100.0);
+        let on = EntityRef::Workspace(ws.clone());
+        {
+            let mut inner = state.inner.lock().await;
+            govern_budget(&state, &mut inner, &project, 0);
+            assert!(
+                inner.engine.orch.budget_scope_open(&on),
+                "over-cap this month opens the budget escalation"
+            );
+        }
+        // Roll past the UTC month boundary with NO new telemetry; the re-eval pass recomputes
+        // current-month spend (now 0, the prior turn is last month) under the cap and clears it.
+        clock.advance(40 * 86_400_000);
+        {
+            let mut inner = state.inner.lock().await;
+            reevaluate_budgets(&state, &mut inner, 0);
+            assert!(
+                !inner.engine.orch.budget_scope_open(&on),
+                "a month roll un-pauses the idle fleet with no new spend"
+            );
+            // Idempotent: a second pass over the now-clear scope emits nothing / changes nothing.
+            reevaluate_budgets(&state, &mut inner, 0);
+            assert!(!inner.engine.orch.budget_scope_open(&on));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_raised_cap_un_pauses_on_the_next_pass() {
+        let (state, project, ws, _clock) = state_with_spend(150.0, 100.0);
+        let on = EntityRef::Workspace(ws.clone());
+        {
+            let mut inner = state.inner.lock().await;
+            govern_budget(&state, &mut inner, &project, 0);
+            assert!(inner.engine.orch.budget_scope_open(&on));
+            // Raise the cap above the (same-month) spend; the next pass clears the pause — no month
+            // roll, no new spend.
+            inner.budgets.get_mut(&project).unwrap().workspace_monthly_cap_usd = Some(500.0);
+            reevaluate_budgets(&state, &mut inner, 0);
+            assert!(
+                !inner.engine.orch.budget_scope_open(&on),
+                "a raised cap un-pauses on the next re-evaluation pass"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_pass_is_idempotent_when_nothing_is_paused_or_still_over() {
+        // Under cap from the start: no escalation opens, and the pass is a no-op.
+        let (state, _project, ws, _clock) = state_with_spend(10.0, 100.0);
+        let on = EntityRef::Workspace(ws.clone());
+        let mut inner = state.inner.lock().await;
+        reevaluate_budgets(&state, &mut inner, 0);
+        assert!(!inner.engine.orch.budget_scope_open(&on));
+        // Still-over: the escalation stays open (no spurious clear).
+        let (state2, project2, ws2, _c2) = state_with_spend(150.0, 100.0);
+        let on2 = EntityRef::Workspace(ws2);
+        let mut inner2 = state2.inner.lock().await;
+        govern_budget(&state2, &mut inner2, &project2, 0);
+        assert!(inner2.engine.orch.budget_scope_open(&on2));
+        reevaluate_budgets(&state2, &mut inner2, 0);
+        assert!(
+            inner2.engine.orch.budget_scope_open(&on2),
+            "still over cap → the pause stays (no spurious BudgetCleared)"
+        );
     }
 }

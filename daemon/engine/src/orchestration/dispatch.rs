@@ -12,10 +12,12 @@ use crate::fold::{EngineCommand, GitOp};
 use super::{config_for, emit_condition, launch, withhold, OrchestrationState};
 
 /// The **unified** count of active runs against a project (3b): engineers-on-beads PLUS live
-/// co-planning board members inhabiting this project's goals — so a deliberating board counts against
-/// the same per-project worker cap, and the cap-subset behaviour has a real mechanism. A bead is
-/// active while dispatched/assigned OR holding a withheld dispatch gate and not yet Done (a withheld
-/// gate holds its slot, so re-evaluation neither double-withholds nor over-launches).
+/// co-planning board members PLUS each goal's live **Captain** inhabiting this project's goals — so a
+/// deliberating board and the goal-orchestrator Captain count against the same per-project worker cap
+/// (G1: "cap-counted like any run; one Captain per active goal is the intended topology"), and the
+/// cap-subset behaviour has a real mechanism. A bead is active while dispatched/assigned OR holding a
+/// withheld dispatch gate and not yet Done (a withheld gate holds its slot, so re-evaluation neither
+/// double-withholds nor over-launches). A goal's Captain counts once its run is bound (`goal.run`).
 pub(crate) fn active_runs(orch: &OrchestrationState, project: &ProjectId) -> usize {
     let bead_active = orch
         .beads
@@ -30,13 +32,14 @@ pub(crate) fn active_runs(orch: &OrchestrationState, project: &ProjectId) -> usi
                         .is_some())
         })
         .count();
-    let board_active: usize = orch
+    let goal_runs: usize = orch
         .goals
         .values()
         .filter(|g| g.project == *project)
-        .map(|g| g.board_members_live)
+        // board members deliberating + the Captain (bound run) inhabiting the goal.
+        .map(|g| g.board_members_live + usize::from(g.run.is_some()))
         .sum();
-    bead_active + board_active
+    bead_active + goal_runs
 }
 
 /// Dispatch the deployed `ready` set under **this project's** worker cap (read from its resolved

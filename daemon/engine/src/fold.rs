@@ -181,7 +181,15 @@ pub use orc_protocol::domain::ReviewVerdict;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitOp {
     /// Provision the goal's branch off the project's `default_branch` (emitted at goal creation).
-    CreateGoalBranch { project: ProjectId, goal: GoalId },
+    /// Carries the routed **`branching`** NL hook (verbatim, unparsed — `None` = built-in naming):
+    /// the fold routes the project's branch-naming guidance to the store-side naming seam, which
+    /// records it as the goal branch's description (the hook's only consumer — a future naming agent
+    /// reads it; today it is delivered, never dropped).
+    CreateGoalBranch {
+        project: ProjectId,
+        goal: GoalId,
+        branching: Option<String>,
+    },
     /// Provision the bead's worktree + branch off the goal branch (emitted at dispatch, before the
     /// engineer's launch — the recorded identity becomes the launch cwd).
     CreateBeadWorktree {
@@ -239,10 +247,14 @@ pub enum EngineEvent {
     HaltRequested { run: RunId },
 
     // ── Phase 3a: orchestration inputs ───────────────────────────────────────────────────────────
-    /// A worker's [`WorkerSignal`] (the keystone ingestion), with the entity it inhabits (resolved by
-    /// the shell from the run binding) — the carrier is its own first-class channel, never liveness.
+    /// A worker's [`WorkerSignal`] (the keystone ingestion), with the entity it inhabits **and the
+    /// role** that inhabits it (both resolved by the shell from the run binding) — the carrier is its
+    /// own first-class channel, never liveness. The role disambiguates the goal-inhabitants that all
+    /// fold through `goal_signal` (Scout/board/reviewer/Captain): the goal's authoritative `run` binds
+    /// **only** for the `Captain`, and the **Scout's** completion advances Investigate → Plan.
     Worker {
         run: RunId,
+        role: AgentRole,
         on: EntityRef,
         signal: WorkerSignal,
         now_ms: u64,
@@ -425,10 +437,11 @@ pub fn fold(state: &EngineState, event: EngineEvent) -> (EngineState, Vec<Engine
         // Orchestration inputs fold over the orchestration state (pure; emits Phase-2 commands).
         EngineEvent::Worker {
             run,
+            role,
             on,
             signal,
             now_ms,
-        } => orchestration::worker(&mut next.orch, run, on, signal, now_ms),
+        } => orchestration::worker(&mut next.orch, run, role, on, signal, now_ms),
         EngineEvent::Reviewed {
             run,
             on,

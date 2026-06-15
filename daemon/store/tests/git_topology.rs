@@ -121,7 +121,7 @@ fn make_project_goal_bead(db: &mut Db) -> (ProjectId, GoalId, BeadId) {
 fn a_bead_branches_off_the_goal_branch_in_its_own_worktree() {
     let (dir, path) = repo();
     let git = GitTopology::open(&path);
-    git.create_goal_branch("goal/g", "main").unwrap();
+    git.create_goal_branch("goal/g", "main", None).unwrap();
     let wt = dir.path().join("wt-bead");
     git.create_bead_worktree("bead/1", "goal/g", &wt).unwrap();
     // The branch exists and the worktree is a real checkout off the goal branch.
@@ -139,7 +139,7 @@ fn a_bead_branches_off_the_goal_branch_in_its_own_worktree() {
 fn an_approved_bead_fast_forward_merges_into_the_goal_branch() {
     let (dir, path) = repo();
     let git = GitTopology::open(&path);
-    git.create_goal_branch("goal/g", "main").unwrap();
+    git.create_goal_branch("goal/g", "main", None).unwrap();
     let wt = dir.path().join("wt-bead");
     git.create_bead_worktree("bead/1", "goal/g", &wt).unwrap();
     std::fs::write(wt.join("a.txt"), "a\n").unwrap();
@@ -161,7 +161,7 @@ fn an_approved_bead_fast_forward_merges_into_the_goal_branch() {
 fn concurrent_approved_beads_merge_one_at_a_time_consistently() {
     let (dir, path) = repo();
     let git = Arc::new(GitTopology::open(&path));
-    git.create_goal_branch("goal/g", "main").unwrap();
+    git.create_goal_branch("goal/g", "main", None).unwrap();
     // Bead A off the goal; bead B stacked off A — both are fast-forwardable in sequence.
     let wta = dir.path().join("wt-a");
     git.create_bead_worktree("bead/a", "goal/g", &wta).unwrap();
@@ -192,7 +192,7 @@ fn concurrent_approved_beads_merge_one_at_a_time_consistently() {
 fn a_non_fast_forward_fails_fast_and_is_not_force_merged() {
     let (dir, path) = repo();
     let git = GitTopology::open(&path);
-    git.create_goal_branch("goal/g", "main").unwrap();
+    git.create_goal_branch("goal/g", "main", None).unwrap();
     // Bead diverges from a goal that independently advanced.
     let wtbead = dir.path().join("wt-bead");
     git.create_bead_worktree("bead/1", "goal/g", &wtbead)
@@ -219,7 +219,7 @@ fn a_non_fast_forward_fails_fast_and_is_not_force_merged() {
 fn detect_conflict_flags_conflicting_edits() {
     let (dir, path) = repo();
     let git = GitTopology::open(&path);
-    git.create_goal_branch("goal/g", "main").unwrap();
+    git.create_goal_branch("goal/g", "main", None).unwrap();
     // Two branches edit the SAME file differently → a true conflict.
     let wta = dir.path().join("wt-a");
     git.create_bead_worktree("bead/a", "goal/g", &wta).unwrap();
@@ -242,7 +242,7 @@ fn a_crash_between_git_merge_and_db_write_reconciles_on_boot() {
     let git = GitTopology::open(&path);
     let mut db = db();
     let (project, _goal, bead) = make_project_goal_bead(&mut db);
-    git.create_goal_branch("goal/g", "main").unwrap();
+    git.create_goal_branch("goal/g", "main", None).unwrap();
     let wt = dir.path().join("wt-bead");
     git.create_bead_worktree("bead/1", "goal/g", &wt).unwrap();
     std::fs::write(wt.join("a.txt"), "a\n").unwrap();
@@ -272,7 +272,7 @@ fn reconcilable_merge_records_the_bead_done_half() {
     let git = GitTopology::open(&path);
     let mut db = db();
     let (project, _goal, bead) = make_project_goal_bead(&mut db);
-    git.create_goal_branch("goal/g", "main").unwrap();
+    git.create_goal_branch("goal/g", "main", None).unwrap();
     let wt = dir.path().join("wt-bead");
     git.create_bead_worktree("bead/1", "goal/g", &wt).unwrap();
     std::fs::write(wt.join("a.txt"), "a\n").unwrap();
@@ -300,7 +300,7 @@ fn never_merges_to_main_unasked() {
     let (dir, path) = repo();
     let git = GitTopology::open(&path);
     let main_before = git.branch_tip("main").unwrap();
-    git.create_goal_branch("goal/g", "main").unwrap();
+    git.create_goal_branch("goal/g", "main", None).unwrap();
     let wt = dir.path().join("wt-bead");
     git.create_bead_worktree("bead/1", "goal/g", &wt).unwrap();
     std::fs::write(wt.join("a.txt"), "a\n").unwrap();
@@ -398,7 +398,8 @@ fn provision(
             loc,
             &GitOp::CreateGoalBranch {
                 project: p.clone(),
-                goal: g.clone()
+                goal: g.clone(),
+                branching: None,
             }
         )
         .unwrap(),

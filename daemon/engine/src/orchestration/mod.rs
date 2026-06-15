@@ -243,6 +243,11 @@ impl OrchestrationState {
     pub fn goal_phase(&self, goal: &GoalId) -> Option<LifecyclePhase> {
         self.goals.get(goal).map(|g| g.phase)
     }
+    /// A goal's bound run — the **Captain** (`execute_delivery`'s recipient), bound by role. For
+    /// assertions/inspection.
+    pub fn goal_run(&self, goal: &GoalId) -> Option<RunId> {
+        self.goals.get(goal).and_then(|g| g.run.clone())
+    }
     /// A goal's human name — its **planning input/seed** (3b): the edge delivers it to the board
     /// members at launch and auto-detects the Draft/Extend/Critique mode from it.
     pub fn goal_name(&self, goal: &GoalId) -> Option<String> {
@@ -662,14 +667,21 @@ pub(crate) fn compose_brief(bead: &BeadOrch, goal: &str, config: &OrchestrationC
     out
 }
 
-/// The reviewer's brief — the routed `review_instructions` (`None` = the built-in reviewer persona).
+/// The dev reviewer's brief — the routed `review_instructions` (`None` = the built-in reviewer
+/// persona) plus the routed `dev_review_judgment` hook (how the orchestrator judges the reviewer's
+/// pass/fail output), the dev-tier mirror of [`goal_review_brief`]. Routed verbatim — never parsed.
 pub(crate) fn review_brief(config: &OrchestrationConfig) -> String {
-    match &config.dev_review {
+    let mut out = match &config.dev_review {
         Some(instructions) => format!("## Review instructions\n{}", instructions.text()),
         None => {
             "Review the diff for correctness, tests, conventions, edge cases, and scope.".to_owned()
         }
+    };
+    if let Some(judgment) = &config.dev_review_judgment {
+        out.push_str("\n\n## How to determine if the review passed\n");
+        out.push_str(judgment.text());
     }
+    out
 }
 
 /// The goal reviewer's **kickoff** brief — the routed `goal_review` instructions (the goal-tier
@@ -686,6 +698,17 @@ pub(crate) fn goal_review_brief(config: &OrchestrationConfig) -> String {
         out.push_str(judgment.text());
     }
     out
+}
+
+/// The Investigate Scout's **kickoff** brief — the built-in investigation instructions (the Scout
+/// reads the codebase + goal context the orchestrator does not read itself, records its findings, and
+/// signals completion to advance Investigate → Plan). Never `None` (a real scout with no kickoff would
+/// park at its prompt). The scout findings become the board's planning context (seeded at the edge).
+pub(crate) fn scout_brief() -> String {
+    "Investigate this goal's context and the relevant codebase (the orchestrator does not read code \
+     itself). Record your findings as the investigation context for the planning board, then signal \
+     completion."
+        .to_owned()
 }
 
 pub(crate) fn feedback_brief(feedback: &str) -> String {

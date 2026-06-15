@@ -46,7 +46,6 @@ struct RawConfig {
     branching: Option<RawBranching>,
     worktree: Option<RawWorktree>,
     delivery: Option<RawDelivery>,
-    tickets: Option<RawTickets>,
     budgets: Option<RawBudgets>,
     board: Option<RawBoard>,
 }
@@ -69,9 +68,9 @@ struct RawDefaults {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawApproval {
-    /// `"ask"` | `"auto"`.
+    /// `"ask"` | `"auto"`. There is no `ask_before_reviewing`: dev review is always-on (the two
+    /// binary gates are dispatch + merge), so a review gate has no behavioral consumer.
     ask_before_dispatching: Option<String>,
-    ask_before_reviewing: Option<String>,
     ask_before_merging: Option<String>,
 }
 
@@ -165,13 +164,6 @@ struct RawDeliveryGoal {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawTickets {
-    /// NL hook: how to keep external trackers in sync over the lifecycle.
-    strategy: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct RawBudgets {
     /// **Workspace-scope** (root tier ONLY): the workspace's monthly spend cap in USD.
     workspace_monthly_cap_usd: Option<f64>,
@@ -223,19 +215,18 @@ pub struct BoardMember {
     pub persona: String,
 }
 
-/// The **opaque NL hooks with no fold reader** — routed verbatim by their owning consumers (the
-/// captain's bead decomposition, the dev-review judgment, the tickets sync), never parsed. The
-/// fold-routed hooks (branching, worktree-setup, assignment, dev/goal review instructions + the
-/// goal-review judgment/feedback the M2 gate routes, delivery) live on the fold's
-/// `OrchestrationConfig` slice instead.
+/// The **opaque NL hooks with no fold reader** — routed verbatim by their owning edge consumer, never
+/// parsed. The fold-routed hooks (branching, worktree-setup, assignment, dev/goal review instructions,
+/// the dev/goal-review judgment, goal-review feedback, and delivery) live on the fold's
+/// `OrchestrationConfig` slice instead. Only `bead_creation` has no fold reader: the **Captain**
+/// authors the plan's beads from it at synthesis (the edge delivers it into the Captain's synthesis
+/// brief — `lifecycle-engine`). The `tickets` hook is deleted (v1 has no ticketing capability), and
+/// `dev_review_judgment` moved to `OrchestrationConfig` (the dev-tier mirror of the goal tier).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RoutedHooks {
-    /// How to map plan artifacts onto beads (`[planning.goal] bead_creation_instructions`).
+    /// How to author the plan's beads (acceptance criteria included) from `plan.json`
+    /// (`[planning.goal] bead_creation_instructions`) — routed into the Captain's synthesis brief.
     pub bead_creation: Option<Hook>,
-    /// How the orchestrator judges a dev reviewer's output (`[review.dev] how_to_determine_if_review_passed`).
-    pub dev_review_judgment: Option<Hook>,
-    /// How to keep external trackers in sync (`[tickets] strategy`).
-    pub tickets: Option<Hook>,
 }
 
 /// The **one resolved document** a three-tier resolution produces — sliced per consumer.
@@ -379,13 +370,6 @@ fn merge(tiers: &[Tier]) -> Result<ResolvedConfig, ConfigError> {
             Some((s, tier)) => parse_gate(&s, "approval.ask_before_dispatching", &tier)?,
             None => Gate::Ask,
         },
-        review: match nearest!(approval
-            .as_ref()
-            .and_then(|a| a.ask_before_reviewing.as_ref()))
-        {
-            Some((s, tier)) => parse_gate(&s, "approval.ask_before_reviewing", &tier)?,
-            None => Gate::Auto,
-        },
         merge: match nearest!(approval
             .as_ref()
             .and_then(|a| a.ask_before_merging.as_ref()))
@@ -427,6 +411,12 @@ fn merge(tiers: &[Tier]) -> Result<ResolvedConfig, ConfigError> {
         .as_ref()
         .and_then(|r| r.dev.as_ref())
         .and_then(|d| d.review_instructions.as_ref())));
+    // The dev-review judgment hook is **fold-routed** (the dev-tier mirror of `goal_review_judgment`):
+    // it rides the dev reviewer's kickoff brief via `review_brief`.
+    let dev_review_judgment = hook(nearest!(review
+        .as_ref()
+        .and_then(|r| r.dev.as_ref())
+        .and_then(|d| d.how_to_determine_if_review_passed.as_ref())));
     let goal_review = hook(nearest!(review
         .as_ref()
         .and_then(|r| r.goal.as_ref())
@@ -476,6 +466,7 @@ fn merge(tiers: &[Tier]) -> Result<ResolvedConfig, ConfigError> {
         worktree_setup,
         assignment_brief,
         dev_review,
+        dev_review_judgment,
         goal_review,
         goal_review_judgment,
         goal_review_feedback,
@@ -526,11 +517,6 @@ fn merge(tiers: &[Tier]) -> Result<ResolvedConfig, ConfigError> {
             .as_ref()
             .and_then(|p| p.goal.as_ref())
             .and_then(|g| g.bead_creation_instructions.as_ref()))),
-        dev_review_judgment: hook(nearest!(review
-            .as_ref()
-            .and_then(|r| r.dev.as_ref())
-            .and_then(|d| d.how_to_determine_if_review_passed.as_ref()))),
-        tickets: hook(nearest!(tickets.as_ref().and_then(|t| t.strategy.as_ref()))),
     };
 
     Ok(ResolvedConfig {
@@ -765,7 +751,6 @@ mod tests {
                 "[worktree]\nsetup_instructions = \"pnpm install\"\n",
                 "[delivery.goal]\non_completion_instructions = \"open a PR\"\n",
                 "when_to_involve_user_in_delivery = \"never\"\n",
-                "[tickets]\nstrategy = \"sync JIRA\"\n",
                 "[budgets]\nproject_cap_usd = 25.0\nalert_threshold = 0.8\n",
                 "[board]\nroster = [{ name = \"Ada\", persona = \"architect\" }]\n",
             ),
@@ -799,7 +784,11 @@ mod tests {
         );
         assert_eq!(o.involve_in_plan, InvolveGate::Never);
         assert_eq!(o.involve_in_delivery, InvolveGate::Never);
-        // The goal-review judgment/feedback hooks are fold-routed (M2 owns these readers).
+        // The dev/goal-review judgment + goal-review feedback hooks are fold-routed.
+        assert_eq!(
+            o.dev_review_judgment.as_ref().map(|h| h.text()),
+            Some("no should-fix left")
+        );
         assert_eq!(
             o.goal_review_feedback.as_ref().map(|h| h.text()),
             Some("corrective beads")
@@ -825,18 +814,10 @@ mod tests {
             }]
         );
 
-        // The routed-only hooks (no fold reader).
+        // The routed-only hook (no fold reader) — bead_creation reaches the Captain's synthesis brief.
         assert_eq!(
             r.hooks.bead_creation.as_ref().map(|h| h.text()),
             Some("one bead per endpoint")
-        );
-        assert_eq!(
-            r.hooks.dev_review_judgment.as_ref().map(|h| h.text()),
-            Some("no should-fix left")
-        );
-        assert_eq!(
-            r.hooks.tickets.as_ref().map(|h| h.text()),
-            Some("sync JIRA")
         );
     }
 }

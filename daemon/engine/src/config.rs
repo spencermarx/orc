@@ -12,8 +12,9 @@
 //! an optional hook is `Option<Hook>` (`None` = skip / use the built-in), an involvement gate is
 //! [`InvolveGate`] — never an empty string the fold tests for control flow.
 //!
-//! Defaults mirror v1 (`v1-2-domain-config.md` §3): dispatch=ask, review=auto, merge=ask; review
-//! rounds = 3; worker cap = 3; involve-me = always; goal review skipped; delivery manual.
+//! Defaults mirror v1 (`v1-2-domain-config.md` §3): dispatch=ask, merge=ask (dev review is
+//! always-on — no review gate); review rounds = 3; worker cap = 3; involve-me = always; goal review
+//! skipped; delivery manual.
 
 use orc_protocol::domain::{AutonomyPosture, Harness};
 
@@ -52,21 +53,21 @@ pub enum Gate {
     Auto,
 }
 
-/// The binary gates wrapping the dispatch, review, and merge transitions (`[approval]` in v1). The
-/// review gate (`ask_before_reviewing`, default auto) governs whether spawning a reviewer pauses.
+/// The two binary human-judgment gates wrapping the **dispatch** and **merge** transitions
+/// (`[approval]` in v1). There is no `review` gate: **dev review is always-on** (the review loop runs
+/// unconditionally), so a `review` gate mode would be a parsed knob with no behavioral consumer — it
+/// is deleted end-to-end (direct cutover, no dead config).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ApprovalGates {
     pub dispatch: Gate,
-    pub review: Gate,
     pub merge: Gate,
 }
 
 impl Default for ApprovalGates {
-    /// v1 defaults: dispatch=ask, review=auto, merge=ask.
+    /// v1 defaults: dispatch=ask, merge=ask.
     fn default() -> Self {
         Self {
             dispatch: Gate::Ask,
-            review: Gate::Auto,
             merge: Gate::Ask,
         }
     }
@@ -139,6 +140,11 @@ pub struct OrchestrationConfig {
     /// How to review a bead (`[review.dev] review_instructions`) — routed to the reviewer. Dev
     /// review is always-on; `None` = the built-in reviewer persona.
     pub dev_review: Option<Hook>,
+    /// How the orchestrator judges a dev reviewer's output
+    /// (`[review.dev] how_to_determine_if_review_passed`) — routed into the dev reviewer's kickoff
+    /// brief alongside `dev_review` (the dev-tier mirror of `goal_review_judgment`). `None` = the
+    /// built-in judgment.
+    pub dev_review_judgment: Option<Hook>,
     /// How to review the whole goal (`[review.goal] review_instructions`) — **`None` = skip** goal
     /// review (the typed value, never an empty string).
     pub goal_review: Option<Hook>,
@@ -176,6 +182,7 @@ impl Default for OrchestrationConfig {
             worktree_setup: None,
             assignment_brief: None,
             dev_review: None,
+            dev_review_judgment: None,
             goal_review: None,
             goal_review_judgment: None,
             goal_review_feedback: None,
@@ -212,7 +219,6 @@ mod tests {
         let c = OrchestrationConfig::default();
         assert_eq!(c.posture, AutonomyPosture::Interactive);
         assert_eq!(c.gates.dispatch, Gate::Ask);
-        assert_eq!(c.gates.review, Gate::Auto);
         assert_eq!(c.gates.merge, Gate::Ask);
         assert_eq!(c.max_workers, 3);
         assert_eq!(c.max_review_rounds, 3);

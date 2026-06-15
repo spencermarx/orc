@@ -20,6 +20,7 @@ use super::{
 pub fn worker(
     orch: &mut OrchestrationState,
     run: RunId,
+    role: AgentRole,
     on: EntityRef,
     signal: WorkerSignal,
     _now_ms: u64,
@@ -27,7 +28,8 @@ pub fn worker(
     match on.clone() {
         EntityRef::Bead(bead) => bead_signal(orch, run, bead, signal),
         // A captain is a supervised worker of its project orchestrator, folded by the SAME machinery.
-        EntityRef::Goal(goal) => goal_signal(orch, run, goal, signal),
+        // The role disambiguates the four roles that inhabit a goal (Scout/board/reviewer/Captain).
+        EntityRef::Goal(goal) => goal_signal(orch, run, role, goal, signal),
         // Workspace/Project-level workers (e.g. the project orchestrator) only surface conditions.
         EntityRef::Workspace(_) | EntityRef::Project(_) => other_signal(orch, on, signal),
     }
@@ -119,20 +121,35 @@ fn bead_signal(
 fn goal_signal(
     orch: &mut OrchestrationState,
     run: RunId,
+    role: AgentRole,
     goal: GoalId,
     signal: WorkerSignal,
 ) -> Vec<EngineCommand> {
     let Some(g) = orch.goals.get_mut(&goal) else {
         return vec![];
     };
-    // Learn the captain's run from its signals (the recipient of the routed delivery pipeline).
-    g.run = Some(run);
+    // C1 — bind the goal's authoritative run **only for the Captain** (the run `execute_delivery`
+    // drives). Four roles inhabit a goal (Scout/board/reviewer/Captain) and all fold here; a
+    // Scout/board-member/reviewer signal MUST NOT rebind `goal.run`, or once a Captain exists a later
+    // Scout/reviewer signal would clobber it and delivery would drive a dead run.
+    if role == AgentRole::Captain {
+        g.run = Some(run);
+    }
+    let phase = g.phase;
     let project = g.project.clone();
     let on = EntityRef::Goal(goal.clone());
     match signal {
         WorkerSignal::Working => vec![],
-        // The goal reports done upward — the project orchestrator surfaces completion (FYI).
+        // The goal reports done upward.
         WorkerSignal::NeedsReview | WorkerSignal::Completed => {
+            // G5 — the **Scout** completing its investigation advances Investigate → Plan (the board
+            // then deliberates; the scout findings seed its planning input at the edge). Only the
+            // Scout's completion drives this arm — every other goal-inhabitant's completion is the
+            // goal-done FYI below.
+            if role == AgentRole::Scout && phase == LifecyclePhase::Investigate {
+                return vec![set_goal_phase(&project, &goal, LifecyclePhase::Plan)];
+            }
+            // The goal reports done upward — the project orchestrator surfaces completion (FYI).
             if !orch.is_open(&project, ConditionKind::GoalComplete, &on) {
                 vec![emit_condition(
                     &project,
@@ -240,9 +257,9 @@ fn found(
 
 /// Enter the always-on dev review: move the bead to Reviewing (the store increments the authoritative
 /// round) and launch an ephemeral reviewer whose **kickoff brief** carries the routed
-/// `review_instructions` (delivered readiness-gated right after the spawn — without it a real
-/// reviewer would park at its prompt forever). The review gate (`ask_before_reviewing`, default
-/// auto) does not block the always-on dev review.
+/// `review_instructions` + the `dev_review_judgment` hook (delivered readiness-gated right after the
+/// spawn — without it a real reviewer would park at its prompt forever). Dev review is **always-on**
+/// (there is no review gate — the two binary gates are dispatch + merge).
 fn enter_dev_review(
     orch: &OrchestrationState,
     project: &ProjectId,

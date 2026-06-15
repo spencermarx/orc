@@ -11,8 +11,8 @@ use crate::phase_action::{InvolveMoment, LaunchSpec, PhaseAction};
 
 use super::delivery::{deliver, maybe_complete_goal};
 use super::{
-    compose_brief, config_for, goal_review_brief, involve_for_moment, launch, send_prompt,
-    set_bead_status, withhold, BeadOrch, GoalOrch, OrchestrationState, ProjectOrch,
+    compose_brief, config_for, goal_review_brief, involve_for_moment, launch, scout_brief,
+    send_prompt, set_bead_status, withhold, BeadOrch, GoalOrch, OrchestrationState, ProjectOrch,
 };
 
 /// Fold one Phase-2 activity event into the orchestration read model, emitting the follow-on policy
@@ -80,11 +80,47 @@ pub fn activity(
             );
             // Provision the goal branch off the project's default branch on the LIVE path (the
             // shell executes against the real repo; never for a system project — the shell keys
-            // off the typed class discriminant).
-            vec![EngineCommand::Git(GitOp::CreateGoalBranch {
-                project: p,
-                goal,
-            })]
+            // off the typed class discriminant), then provision the goal's **Captain** — the only
+            // agent of the captain↔project tier (the fold itself is the deterministic project/root
+            // orchestrator). The Captain inhabits the goal for its whole lifecycle on the one live
+            // launch path (bound via `run_binding.role=Captain`, cap-counted, continuity-reconciled);
+            // it synthesizes the board's plan during Plan and is the run `execute_delivery` drives.
+            // Without it the board has no one to synthesize and `execute_delivery` finds `g.run=None`.
+            // No kickoff at creation — the Captain idles until the board-launch seam prompts its
+            // synthesis (the edge, which holds the run identity + the routed `bead_creation` hook).
+            let config = config_for(orch, &p);
+            let harness = config.harness;
+            // Route the branch-naming hook to the naming seam (verbatim, unparsed — the engine never
+            // parses a hook); `None` = built-in naming. The store records it as the goal branch's
+            // description (G4 — no dead config: the resolved `branching` hook now reaches a consumer).
+            let branching = config.branching.as_ref().map(|h| h.text().to_owned());
+            let mut cmds = vec![EngineCommand::Git(GitOp::CreateGoalBranch {
+                project: p.clone(),
+                goal: goal.clone(),
+                branching,
+            })];
+            // The rail starts in production: a real `CreateGoal` enters at the rail-start phase
+            // (Investigate) and the fold drives it forward end to end with no pre-seeded downstream
+            // `phase:`. At the rail start the fold provisions the goal's **Captain** (the only agent of
+            // the captain↔project tier — the fold itself is the deterministic project/root
+            // orchestrator) inhabiting the goal for its whole lifecycle on the one live launch path
+            // (bound via `run_binding.role=Captain`, cap-uncounted but fleet-supervised,
+            // continuity-reconciled), and fires the rail-start phase's on-entry action (launch the
+            // Scout). Without the Captain the board has no one to synthesize and `execute_delivery`
+            // finds `g.run=None`. (A goal created directly at a downstream phase — a test/seed shortcut
+            // that does not exercise the captain tier — provisions neither; it drives its on-entry
+            // action via the `GoalPhaseSet` it sets, exactly as today.)
+            if phase == LifecyclePhase::Investigate {
+                cmds.push(launch(
+                    harness,
+                    AgentRole::Captain,
+                    EntityRef::Goal(goal.clone()),
+                    format!("captain for goal {}", goal.as_str()),
+                    None,
+                ));
+                cmds.extend(on_enter_phase(orch, goal, phase));
+            }
+            cmds
         }
         EventKind::BeadCreated {
             bead,
@@ -266,6 +302,9 @@ pub(crate) fn on_enter_phase(
             // on-entry ephemerals (the Investigate Scout) carry no kickoff.
             let kickoff = match role {
                 AgentRole::Reviewer => Some(goal_review_brief(&config)),
+                // The Investigate Scout receives the built-in investigation brief (without a kickoff a
+                // real scout would park); its findings seed the board's planning context (G5).
+                AgentRole::Scout => Some(scout_brief()),
                 _ => None,
             };
             cmds.push(launch(

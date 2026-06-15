@@ -92,13 +92,37 @@ impl GitTopology {
         }
     }
 
-    /// Create a goal branch off `base` (the project's main/default branch).
+    /// Create a goal branch off `base` (the project's main/default branch). `naming_guidance` is the
+    /// routed `branching` NL hook (verbatim, unparsed): when present it is recorded as the branch's
+    /// **description** (`branch.<name>.description`) — the naming seam's delivery of the hook, read
+    /// back via `goal_branch_description` (a future naming agent consumes it; never dropped).
     pub fn create_goal_branch(
         &self,
         goal_branch: &str,
         base: &str,
+        naming_guidance: Option<&str>,
     ) -> std::result::Result<(), GitError> {
-        self.git(&["branch", goal_branch, base]).map(|_| ())
+        self.git(&["branch", goal_branch, base])?;
+        if let Some(guidance) = naming_guidance {
+            self.git(&[
+                "config",
+                &format!("branch.{goal_branch}.description"),
+                guidance,
+            ])?;
+        }
+        Ok(())
+    }
+
+    /// A goal branch's recorded description (the delivered `branching` naming guidance), or `None`.
+    pub fn goal_branch_description(
+        &self,
+        goal_branch: &str,
+    ) -> std::result::Result<Option<String>, GitError> {
+        match self.git(&["config", &format!("branch.{goal_branch}.description")]) {
+            Ok(desc) if !desc.trim().is_empty() => Ok(Some(desc.trim().to_owned())),
+            // `git config` exits non-zero when the key is unset — that is "no description", not an error.
+            _ => Ok(None),
+        }
     }
 
     /// Create a bead branch off the goal branch in its own dedicated worktree.
@@ -425,12 +449,14 @@ pub fn execute_git_op(
     op: &GitOp,
 ) -> Result<Option<GitFeedback>> {
     match op {
-        GitOp::CreateGoalBranch { goal, .. } => {
+        GitOp::CreateGoalBranch {
+            goal, branching, ..
+        } => {
             let branch = require_goal_branch(db, goal)?;
             if git.branch_tip(&branch).is_ok() {
                 return Ok(None); // already provisioned (crash-window replay / idempotent re-entry)
             }
-            git.create_goal_branch(&branch, &loc.default_branch)?;
+            git.create_goal_branch(&branch, &loc.default_branch, branching.as_deref())?;
             Ok(None)
         }
         GitOp::CreateBeadWorktree { goal, bead, .. } => {
