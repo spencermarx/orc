@@ -14,14 +14,15 @@ competing source.
 | [005](ADR-005-lifecycle-phases-as-data.md) | Lifecycle phases as data | **Accepted** | `domain-model` → `lifecycle-engine` (Phase 3a, generic rail) |
 | [006](ADR-006-liveness-facts-vs-health-policy.md) | Supervision liveness-facts vs engine health-policy | **Accepted** | `agent-test-harness` |
 | [007](ADR-007-cost-bounded-context.md) | Cost as a bounded context | **Accepted** | `cost` + `dispatch` (Phase 3c — realized: the `Run→…→Workspace` rollup + budget-pause-as-condition) |
-| [008](ADR-008-anti-slop-typed-primitives.md) | Anti-slop as enforceable typed primitives | Proposed | design system (Phase 4) |
-| [009](ADR-009-shared-core-two-shells.md) | Shared core + two responsive shells | Proposed | shell (Phase 4) |
+| [008](ADR-008-anti-slop-typed-primitives.md) | Anti-slop as enforceable typed primitives | **Accepted** | `frontend-architecture-enforcement` (Phase 4 ch.1 — lint tier + cva vocab live, CI-gated; typed-primitive/visual-regression components extend in ch.3) |
+| [009](ADR-009-shared-core-two-shells.md) | Shared core + two responsive shells | Proposed | shell (Phase 4 ch.4) |
 | [010](ADR-010-backend-language-rust.md) | Backend language = Rust | **Accepted** | `workspace-foundation` |
 | [011](ADR-011-wire-resume-monotonic-sequence.md) | Wire reconnect/resume + monotonic sequence | **Accepted** | `wire-protocol` (per-`(project, topic)` end to end since `add-restart-and-resume-continuity`) |
-| [012](ADR-012-layered-react-storybook-first.md) | Layered React + Storybook-first | Proposed | app (Phase 4) |
+| [012](ADR-012-layered-react-storybook-first.md) | Layered React + Storybook-first | Proposed | `frontend-architecture-enforcement` (Phase 4 ch.1 — four-layer dep-cruiser boundaries live, fixture-proven; Storybook-first + populated layers in ch.2–3) |
 | [013](ADR-013-per-harness-strategies-tmux-lifecycle.md) | Per-harness state strategies + tmux lifecycle | **Accepted** | `agent-test-harness` |
 | [014](ADR-014-direct-cutover-no-v1-survivors.md) | Direct-cutover + no-v1-survivors gate | **Accepted** | `clean-slate-cutover` |
 | [015](ADR-015-co-planning-board-state-machine.md) | The co-planning Architecture Board state machine | **Accepted** | `co-planning-board` (Phase 3b) |
+| [016](ADR-016-two-tier-design-tokens.md) | Two-tier dark-only design tokens (structural green-discipline) | **Accepted** | `design-tokens` (Phase 4 ch.1 — hand-port, parity-gated; light theme Phase 8) |
 
 Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
 their specs are implemented and verified (see the change `tasks.md` §7). Phase 2 accepted ADR-001 and
@@ -52,3 +53,15 @@ the goal — the boot slot **hydrates** the orchestration fold from the durable 
 with the live fleet before any signal is consumed (realization note on **ADR-006**), and completed the
 per-`(project, topic)` WS resume end to end (**ADR-011**). Definition of done: the orchestrator
 survives a mid-goal restart with nothing stranded and nothing double-applied.
+
+**Phase 4 (frontend) opened** with the archived
+[`add-design-system-foundation`](../../openspec/changes/archive/2026-06-15-add-design-system-foundation/proposal.md)
+change (change 1 of 4: tokens + enforcement → Domain+gateways → primitives+Storybook → shell). It
+landed two new capabilities ([`design-tokens`](../../openspec/specs/design-tokens/spec.md),
+[`frontend-architecture-enforcement`](../../openspec/specs/frontend-architecture-enforcement/spec.md)),
+**accepting ADR-016** (two-tier hand-ported dark-only `@theme`, parity-gated; light → Phase 8) and
+**ADR-008** (anti-slop's lint tier + `cva` vocabulary seed are CI-live; typed-primitive/visual-regression
+components extend in change 3), and **seeded ADR-012** (the four-layer `dependency-cruiser` boundaries
+are live and fixture-proven — Storybook-first verification follows with the primitives, so it stays
+*Proposed*). The full deferral ledger lives in
+[`docs/frontend/anti-slop-register.md`](../frontend/anti-slop-register.md).
