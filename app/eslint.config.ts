@@ -1,0 +1,84 @@
+// ESLint flat config (TypeScript) — the lint-tier of the anti-slop constitution
+// (frontend-architecture-enforcement) plus the table-stakes React baseline.
+// Loaded via ESLint's native TS-config support (jiti).
+//
+// Gates that FAIL CI (run with --max-warnings=0):
+//   • anti-slop/*          — no-raw-color, green-discipline, no-glow,
+//                            no-oversized-type, no-mono-everything, no-emoji
+//   • react-hooks/*        — rules-of-hooks + exhaustive-deps (load-bearing for
+//                            the view/hooks separation)
+//   • jsx-a11y/*           — lint-tier accessibility (axe/RTL is change 3)
+//   • @typescript-eslint/* — the recommended TS baseline
+
+import js from "@eslint/js";
+import tseslint from "typescript-eslint";
+import reactHooks from "eslint-plugin-react-hooks";
+import jsxA11y from "eslint-plugin-jsx-a11y";
+import globals from "globals";
+
+import antiSlop from "./eslint-rules/anti-slop";
+
+export default tseslint.config(
+  {
+    ignores: ["dist/**", "node_modules/**", "coverage/**", "**/__fixtures__/**"],
+  },
+
+  js.configs.recommended,
+  ...tseslint.configs.recommended,
+
+  // Tooling / config files run on Node (dependency-cruiser config, build scripts).
+  {
+    files: ["**/*.{js,cjs,mjs}"],
+    languageOptions: { globals: { ...globals.node } },
+  },
+  {
+    files: ["**/*.cjs"],
+    languageOptions: { sourceType: "commonjs" },
+  },
+
+  // TypeScript baseline tweaks (the project compiles under strict tsc).
+  {
+    files: ["**/*.{ts,tsx}"],
+    languageOptions: {
+      globals: { ...globals.browser },
+    },
+    rules: {
+      // TS already enforces symbol resolution.
+      "no-undef": "off",
+      "@typescript-eslint/no-unused-vars": [
+        "error",
+        { argsIgnorePattern: "^_", varsIgnorePattern: "^_", caughtErrorsIgnorePattern: "^_" },
+      ],
+    },
+  },
+
+  // The lint-tier anti-slop rules — scoped to product source (not tooling).
+  {
+    files: ["src/**/*.{ts,tsx}"],
+    plugins: { "anti-slop": antiSlop },
+    rules: {
+      "anti-slop/no-raw-color": "error",
+      "anti-slop/green-discipline": "error",
+      "anti-slop/no-glow": "error",
+      "anti-slop/no-oversized-type": "error",
+      "anti-slop/no-mono-everything": "error",
+      "anti-slop/no-emoji": "error",
+    },
+  },
+
+  // React baseline — rules-of-hooks + exhaustive-deps as errors.
+  {
+    files: ["src/**/*.{ts,tsx}"],
+    plugins: { "react-hooks": reactHooks },
+    rules: {
+      "react-hooks/rules-of-hooks": "error",
+      "react-hooks/exhaustive-deps": "error",
+    },
+  },
+
+  // Lint-tier accessibility on the rendered surfaces.
+  {
+    ...jsxA11y.flatConfigs.recommended,
+    files: ["src/**/*.tsx"],
+  },
+);
