@@ -11,10 +11,11 @@ const fromDaemon: ServerMessage[] = [
   { type: "CommandResult", data: { id: "c1", outcome: { outcome: "Applied" } } },
   { type: "CommandResult", data: { id: "c2", outcome: { outcome: "Duplicate" } } },
   { type: "QueryResult", data: { id: "q1", kind: { query: "DaemonStatus", version: "0.0.0", agents: 1 } } },
-  { type: "Snapshot", data: { topic: { topic: "Fleet" }, seq: 0 } },
+  { type: "Snapshot", data: { project: "p1", topic: { topic: "Fleet" }, seq: 0 } },
   {
     type: "Delta",
     data: {
+      project: "p1",
       topic: { topic: "AgentStream", run: "r1" },
       seq: 1,
       event: { event: "AgentOutput", run: "r1", chunk: "hi" },
@@ -39,7 +40,12 @@ const toDaemon: ClientMessage[] = [
     data: {
       id: "c2",
       idempotency_key: "k2",
-      kind: { family: "AgentControl", command: "Approve", on: { entity: "Bead", id: "b1" } },
+      kind: {
+        family: "AgentControl",
+        command: "Approve",
+        on: { entity: "Bead", id: "b1" },
+        plan_version: null,
+      },
     },
   },
   {
@@ -72,8 +78,8 @@ const toDaemon: ClientMessage[] = [
     },
   },
   { type: "Query", data: { id: "q1", kind: { query: "DaemonStatus" } } },
-  { type: "Subscribe", data: { topic: { topic: "AgentStream", run: "r1" }, from: 7 } },
-  { type: "Unsubscribe", data: { topic: { topic: "Fleet" } } },
+  { type: "Subscribe", data: { project: "p1", topic: { topic: "AgentStream", run: "r1" }, from: 7 } },
+  { type: "Unsubscribe", data: { project: "p1", topic: { topic: "Fleet" } } },
 ];
 
 // Exhaustive narrowing with a `never` default — no catch-all arm.
