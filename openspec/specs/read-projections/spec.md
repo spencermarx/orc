@@ -4,15 +4,30 @@
 TBD - created by archiving change add-rewrite-phase-2-state-engine. Update Purpose after archive.
 ## Requirements
 ### Requirement: Projections are deterministic folds over a totally-ordered log
-Each read model SHALL be a **deterministic fold** over the activity log in its **single total order** (the
-per-project monotonic `log_seq`, across all topics), materialized by the store. The fold logic SHALL be
-pure (the engine stays zero-I/O; the store applies it). A projection spanning topics (e.g. the Inbox)
-SHALL fold that same total order, so its result is well-defined regardless of arrival interleaving.
+Read projections SHALL remain deterministic folds over the per-project totally-ordered activity log, and the
+**Views they project SHALL carry every field the UI renders** — no datum a surface needs may be erased on the
+way to the View. Specifically:
+- `BeadView` and the `BeadStatusSet` projection SHALL carry the **round-bearing `DomainStatus`** (not the
+  round-erased `DomainStatusKind`), so "Reviewing · round N" is representable. This view/projection shape is
+  **owned here**; `review-loop` references it for the review semantics and `wire-protocol` for the envelope.
+- `BeadView` SHALL carry the **worktree path** (the authoritative record on the bead) and **per-bead age**
+  (from `created_at`); `GoalView` SHALL carry **`created_at`** (age) and the goal's **involve-overrides + gate
+  state** (the columns exist).
+- The **Inbox projection SHALL carry `Condition.cause`** (presently dropped to `None` though persisted).
 
-#### Scenario: A cross-topic read model is the deterministic fold of the total order
-- **WHEN** the activity log holds events across multiple topics
-- **THEN** the read model is the deterministic fold of those events in the single total order, independent
-  of the order they arrived in
+#### Scenario: A reviewing bead projects its round, worktree, and age
+- **WHEN** a bead is in review round 2
+- **THEN** `BeadView.status = DomainStatus::Reviewing{round: 2}`, and `BeadView` carries the worktree path and
+  `created_at` so the card footer ("worktree · age · cost") renders
+
+#### Scenario: An Inbox row carries its typed cause
+- **WHEN** a budget condition is in the Inbox
+- **THEN** the projected `InboxEntry`'s condition carries its `cause` (no longer dropped to `None`)
+
+#### Scenario: A merge/conflict state is queryable for the conflict-resolver surface
+- **WHEN** beads diverge and a conflict-resolver is engaged
+- **THEN** the merge/conflict state (from the deployed `merge_intent`) is projected so the conflict-resolver
+  card/pane renders its state (conflicting / resolving / settled), not just the run stream
 
 ### Requirement: Rebuild equals incremental fold
 A full rebuild of any projection from the activity log — **replayed in the total order** — SHALL **equal**
@@ -29,4 +44,49 @@ Each projection SHALL carry a **version**; bumping the version SHALL trigger a r
 #### Scenario: A version bump rebuilds
 - **WHEN** a projection's version is increased
 - **THEN** the daemon rebuilds that projection from the activity log on boot
+
+### Requirement: Every UI datum has a cold-query source and a live-delta source
+The read surface SHALL guarantee that **every datum a UI surface renders is reachable by a cold query**, and
+**every datum that mutates during a session also has a live Fleet `EventKind` delta** — so a surface hydrates
+from a query and stays current by folding deltas, and the client never invents or mis-derives data the daemon
+must own. A surface that can only be hydrated (never folded) or a session-mutating datum with no delta is a
+defect this requirement forbids.
+
+#### Scenario: A surface hydrates cold then folds deltas
+- **WHEN** the UI opens a surface (e.g. the cost meter, the co-planning board, the bead roster)
+- **THEN** a single query returns the current value, and subsequent changes arrive as Fleet deltas the client
+  folds onto it — with no datum left sourceless
+
+### Requirement: Cold queries for cost, plan, roster, dependencies, history, and project config
+The query surface SHALL add the read paths the UI needs cold, each returning a typed result projected from the
+existing write/read model or resolved config (companion `*Tag` + `ALL`, generated via `ts-rs`):
+- **`Cost{scope: EntityRef}`** → a `CostRollup` (see `cost`) for any entity level.
+- **`Plan{goal}`** → the goal's current structured `Plan`, or **absent** (a valid pre-synthesis state the UI
+  handles) — read from the deployed plan artifact.
+- **`Roster{goal}`** → the goal's live runs as `RosterEntry` rows carrying **run, role, inhabited entity, run
+  state, and the run's harness identity** (which CLI — `Claude|Codex|Gemini|OpenCode|Fake`), projected from
+  `run_binding`.
+- **`Dependencies{goal}`** → the goal's bead-dependency edges, projected from `bead_dependency`.
+- **`GoalHistory{project}`** → delivered/abandoned goals with their outcome (see `state-store`).
+- **`ConditionHistory{project}`** → resolved conditions (the Inbox History tab).
+- **`ProjectConfig{project}`** → the resolved, UI-relevant per-project settings: the **budget caps + alert
+  threshold** (read-only here; editing is a Phase-5 Settings concern), the **lifecycle health settings**
+  (stall/restart timeouts, max-workers), posture, and gate modes — projected from the resolved config, never
+  re-stored.
+
+#### Scenario: The co-planning board and the dependency graph hydrate cold
+- **WHEN** the UI opens a goal's board and dependency graph
+- **THEN** `Plan{goal}` returns the structured plan (or absent), `Roster{goal}` returns the board members with
+  their roles, states, and harnesses, and `Dependencies{goal}` returns the DAG edges — none requiring a prior
+  Fleet subscription to populate
+
+#### Scenario: The Usage and Lifecycle settings surfaces read their values
+- **WHEN** the UI opens the Usage page or the Lifecycle settings page
+- **THEN** `ProjectConfig{project}` returns the budget caps + threshold and the health timeouts/max-workers,
+  and `Cost{scope}` returns spend — so the meter renders "spend vs cap" and the settings show current values
+
+#### Scenario: The Inbox History and Goal History tabs have a source
+- **WHEN** the UI opens the Inbox History tab or a project's Goal History table
+- **THEN** `ConditionHistory{project}` returns resolved conditions and `GoalHistory{project}` returns
+  completed goals with result/PR/cost/timestamp
 

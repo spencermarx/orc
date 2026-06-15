@@ -4,25 +4,29 @@
 TBD - created by archiving change add-rewrite-phase-3a-orchestration-core. Update Purpose after archive.
 ## Requirements
 ### Requirement: Orchestrator-judged review via the parametric protocol
-A worker's `WorkerSignal::NeedsReview` SHALL be judged by the **orchestrator** (the engine policy), not by
-the reviewer, using the deployed `WorkerSignal`/`SupervisorDirective` protocol. **Dev review is
-always-on**; **goal review is opt-in** (its NL hook empty = skip).
+Review SHALL remain orchestrator-judged via the parametric protocol, and the reviewer's **verdict SHALL reach
+the wire** as a `ReviewVerdictReached` Fleet event carrying the `ReviewVerdict` (`Approved |
+ChangesRequested{feedback}`) and the round, so the Session surface renders the verdict line. Today
+`ReviewVerdict` is an internal marker payload that never crosses the wire; this requirement projects it as a
+typed delta (the `EventKind` arm + companion `*Tag`/`ALL` + `ts-rs` regen are owned by `wire-protocol`).
 
-#### Scenario: The orchestrator, not the reviewer, decides the verdict
-- **WHEN** an engineer signals `NeedsReview` and a reviewer reports its findings
-- **THEN** the orchestrator decides `ApproveReview` or `RequestChanges` (the reviewer does not gate the merge)
+#### Scenario: A changes-requested verdict reaches the Session
+- **WHEN** a reviewer returns `ChangesRequested{feedback}` in round 1
+- **THEN** a `ReviewVerdictReached` delta carries the verdict + round, and the Session renders the verdict line
+  with the feedback
 
 ### Requirement: Bounded review rounds then escalate, idempotently
-`RequestChanges` SHALL increment the **authoritative** review-round counter (the Phase-2 `bead_review`
-column) and return feedback to the worker; `ApproveReview` SHALL ff-merge (Phase-2) and `SetBeadStatus
-(Done)`; reaching the **max rounds** SHALL `EmitCondition(ESCALATION)`. The single-escalation guarantee
-SHALL derive from the authoritative round column + the deployed condition-resolution-key idempotency — no
-bespoke dedupe state.
+Review rounds SHALL remain bounded (then escalate idempotently), and the **current round SHALL no longer be
+erased before it reaches the UI**: the review round is a datum the operator sees ("REVIEWING · R2"). The
+authoritative round columns (`bead_review.round`, `goal_review.round`) already exist and are read in the
+review fold; this requirement removes the erasure so the round is projected. (The concrete view/wire shape —
+`BeadView.status` becoming the round-bearing `DomainStatus`, and the goal review round on `GoalView` — is
+owned by `read-projections` / `wire-protocol`; this requirement owns the semantic that the round is
+surfaced, not the field layout.)
 
-#### Scenario: Max rounds escalates exactly once
-- **WHEN** review rounds reach the configured maximum without approval
-- **THEN** the engine emits an `ESCALATION` condition exactly once (the count read from the authoritative
-  column; re-emit suppressed by the deployed condition idempotency), and does not request another round
+#### Scenario: A bead in round 2 surfaces its round
+- **WHEN** a bead is in review round 2
+- **THEN** the round is carried through to the projection (no erasure) and the UI can render "REVIEWING · R2"
 
 ### Requirement: Directives are delivered to the worker and reset its state
 A `SupervisorDirective` SHALL be **delivered to the worker** and reset its state so the loop closes:

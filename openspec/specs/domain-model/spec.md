@@ -4,16 +4,16 @@
 TBD - created by archiving change add-rewrite-phase-0-foundation. Update Purpose after archive.
 ## Requirements
 ### Requirement: Single source-of-truth domain model
-A single typed domain model SHALL define the core types of the system — the node/entity hierarchy
-(Workspace → Project → Goal/Captain → Bead, plus ephemeral Scout / Board / Reviewer / Conflict-resolver
-agents), run-states, domain statuses, the nine condition kinds with their payloads, the eight lifecycle
-phases, and the command and event kinds — and SHALL be the sole source from which the wire-protocol types
-are generated. No wire type SHALL be hand-authored independently of this model.
+The domain model SHALL remain the single source of truth from which the wire protocol is generated, now
+carrying **ten condition kinds** with their payloads (the soft-budget `BudgetAlert` FYI kind is added — see
+`condition-lifecycle`), with the wire types regenerated from it via `ts-rs` under the drift gate. Every other
+invariant of this requirement is unchanged; only the condition-kind count moves 9 → 10 (with its companion
+`*Tag` + `ALL` and the matching `AutoResolveTrigger`).
 
-#### Scenario: Wire types are generated, not hand-written
-- **WHEN** the wire types are regenerated from the domain model
-- **THEN** the generated output matches the committed `protocol/` types exactly
-- **AND** any hand edit to a generated wire type is detected by the drift gate and fails CI
+#### Scenario: The tenth condition kind is part of the source model
+- **WHEN** the domain model and the generated wire types are inspected
+- **THEN** `ConditionKind` carries ten kinds (including `BudgetAlert`) with a complete companion tag set, and
+  the wire types are regenerated from the model with no drift
 
 ### Requirement: Illegal states are unrepresentable
 The domain model SHALL use discriminated unions with exhaustive matching (no catch-all default), and the
@@ -29,14 +29,20 @@ either unrepresentable in the type system or rejected by a validating constructo
 - **THEN** every exhaustive `match` over that union fails to compile until the new variant is handled
 
 ### Requirement: Data-driven conditions and phases
-The nine conditions SHALL be expressed as data-driven descriptors carrying their metadata (needs-you flag,
-auto-resolve trigger, KIND label, routing), and the eight lifecycle phases SHALL be a configurable data
-structure — so that adding or adjusting a condition or phase is a data change, not edits scattered across
-emitter, projection, and UI code.
+Conditions and lifecycle phases SHALL remain expressed as **data-driven descriptors**, not scattered
+conditionals: the **ten conditions** SHALL each be a descriptor declaring its `needs_you`, routing, and
+auto-resolve trigger, and the phases a descriptor list. `needs_you` (actionability) and **`routing`
+(surface placement) SHALL be orthogonal typed axes** — `Routing` is a **three-variant enum
+`Inbox | InboxNotice | Ambient`** declared per descriptor, with the single total invariant
+`needs_you == Yes ⟹ routing == Inbox` (not a biconditional). Adding `BudgetAlert` SHALL be a new descriptor
+(`needs_you = Fyi`, `routing = InboxNotice`, `BudgetAlertCleared` trigger) — a data addition, not a new code
+branch — and the exhaustiveness tests over the descriptor table SHALL advance to ten.
 
-#### Scenario: Adding a condition is data-only
-- **WHEN** a new condition descriptor is added to the model
-- **THEN** routing, the needs-you rollup, and the KIND label derive from the descriptor without bespoke per-condition branching
+#### Scenario: BudgetAlert is added as a descriptor, not a branch
+- **WHEN** the soft budget alert is introduced
+- **THEN** it appears as one more entry in the condition-descriptor table (declaring its needs-you/routing/
+  auto-resolve), the exhaustive match over `ConditionKind` compiles with the tenth arm, and no bespoke
+  conditional is added outside the descriptor model
 
 ### Requirement: Parametric supervised-worker protocol
 The supervision protocol between an engineer and its captain SHALL be the same parametric definition as the
