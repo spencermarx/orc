@@ -33,8 +33,26 @@ The data-driven discipline absorbs the last two backend changes with **no new ma
 - **3c** adds a typed **`ConditionCause`** — the wire/store projection of the engine's `SafetyTrigger`
   (the engine type never leaks into `protocol`), threaded through `Condition`/`EmitCondition`/the v7
   `condition.cause` column — so a condition records *why* it was raised (the budget circuit-breaker
-  keys on `Escalation{cause:Budget}`). `CONDITION_KINDS` **stays 9** — the cause is a separate typed
-  projection, not a 10th kind. See [ADR-007](ADR-007-cost-bounded-context.md).
+  keys on `Escalation{cause:Budget}`). As of 3c `CONDITION_KINDS` stayed **9** — the cause is a
+  separate typed projection, not a 10th kind. See [ADR-007](ADR-007-cost-bounded-context.md).
+
+## Extension (Phase 4 — the 10th kind + routing as an orthogonal axis — `add-ui-read-projections`)
+The data-driven descriptor absorbs the Phase-4 read-projection surface with two changes, both data,
+not new branching (see the MODIFIED [`domain-model`](../../openspec/specs/domain-model/spec.md) and
+[`condition-lifecycle`](../../openspec/specs/condition-lifecycle/spec.md) specs):
+- **`CONDITION_KINDS` 9 → 10:** the soft budget alert becomes a real **`BudgetAlert`** descriptor
+  (`needs_you = Fyi`, `cause = Budget`, the 10th `AutoResolveTrigger::BudgetAlertCleared`) — a
+  non-pausing FYI condition, distinct from the pausing `Escalation{cause:Budget}` (the dispatch
+  circuit-breaker keys only on `Escalation`). This supersedes the 3c "stayed 9" note above (the cause
+  remains a projection; the *surfacing* of the soft alert is now its own kind).
+- **`routing` becomes orthogonal to `needs_you`:** `Routing` is now a three-variant enum
+  `Inbox | InboxNotice | Ambient` declared per descriptor, with the single total invariant
+  `needs_you == Yes ⟹ routing == Inbox` (the deployed `Fyi ⇔ Ambient` biconditional is replaced). Only
+  `BudgetAlert` declares `InboxNotice` (a non-pausing Inbox notice that never inflates the needs-you
+  rollup); `Capacity`/`PlanInvalidated`/`GoalComplete` stay `Ambient`. The exhaustiveness tests advance
+  to ten (`exactly_six_conditions_need_you` stays six — `BudgetAlert` is FYI). A known modeling smell
+  (the `AutoResolveTrigger`-per-kind 1:1 pairing) is logged for a future consolidation, not refactored
+  here.
 
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

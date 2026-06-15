@@ -62,5 +62,28 @@ budget scope now under cap — so a **month roll or a raised cap un-pauses an id
 telemetry**, the gap a spend-only trigger leaves open. Idempotent (reuses the open-escalation `paused`
 guard). `GATE_KINDS` stays 5 — a budget pause is still a condition, never a gate.
 
+## Realization (Phase 4 — cost reaches the read surface + the soft alert becomes a real condition — `add-ui-read-projections`)
+The cost context gains its **UI read/query/event surface** without growing new persistence (see the
+ADDED/MODIFIED [`cost`](../../openspec/specs/cost/spec.md) requirements):
+- **`Cost{scope: EntityRef}` query → `CostRollup`:** the honest `CostFigure` availability union + the
+  applicable **cap + alert threshold** (from the resolved `BudgetConfig`) in one read, so the meter
+  renders "spend vs cap". Computed by `SUM`ing the persisted `cost_turn` leaf up the entity chain
+  (Run → Bead → Goal → Project → Workspace) — **no new cost tables**; `Unavailable` when no
+  Known/Estimated telemetry contributed (never a fabricated `$0`).
+- **`CostUpdated{scope, spend}` Fleet delta** at a bounded **~10s cadence (never per-token)**, carrying
+  the spend figure (dollars + tokens) only — the near-static cap/threshold ride the query result, not
+  the high-frequency stream. Emitted for project/goal/bead scope; **workspace cost is cross-project and
+  query-only**.
+- **The soft budget alert is now a real `BudgetAlert` FYI condition**, not the deployed
+  `tracing::info!(... "Inbox surfacing is Phase-4")` stub: a **non-pausing** Inbox notice (`cause =
+  Budget`, `InboxNotice` routing) emitted **at most once while open** when spend enters the alerting
+  band, and resolved via `BudgetAlertCleared` whenever the scope is **not alerting — spend `Within` OR
+  `Exceeded`** (so a hard-cap crossing never strands it; the pausing `Escalation` takes over).
+  `CONDITION_KINDS` moves **9 → 10** (the "stays 9" notes above are superseded — modeling the soft
+  alert's surfacing as the 10th kind is this change's decision). See [ADR-003](ADR-003-conditions-as-data.md).
+- A point-in-time **`final_cost` snapshot** is persisted in the v8 `goal_outcome` record at goal
+  completion (a live `Cost{Goal}` MAY later diverge if cost is re-ingested post-completion — Goal
+  History reports the snapshot).
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

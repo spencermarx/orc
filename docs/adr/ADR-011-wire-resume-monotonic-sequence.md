@@ -26,5 +26,25 @@ cast at the wire edge is a recorded v1 decision (4B deltas/pair). See the MODIFI
 [`wire-protocol`](../../openspec/specs/wire-protocol/spec.md) requirement "Subscriptions with monotonic
 resume".
 
+## Realization (Phase 4 — the lag signal + War-Log provenance — `add-ui-read-projections`)
+Two additions close the deployed silent-drop gap and give the War Log attribution (see the MODIFIED
+[`wire-protocol`](../../openspec/specs/wire-protocol/spec.md)):
+- **`Resync{project, topic, from}` per `(project, topic)`:** a backpressure drop is no longer silent.
+  The `Hub` lag flag is tracked **per pair** (not a lossy connection-wide bool that any successful send
+  resets), recording the **pre-gap cursor** at the moment of the first drop; once the connection can
+  write again it emits a `Resync` naming the exact dropped pair. Per-topic semantics: **`Fleet`**
+  (durable) → the client re-`Subscribe`s from `from` and the daemon replays via the activity log;
+  **`AgentStream`** (ephemeral, never persisted) → an honest "reconnected" seam, never a false-complete
+  scrollback. This consumes the deployed-but-unread `Hub::is_lagged` signal; client-side `Seq`
+  gap-detection stays a complementary backstop.
+- **`Delta.caused_by` — War-Log provenance, not a reconciliation contract** (board D1): a distinct
+  `CorrelationId` minted from `Command.id` at the cascade root (**not** the dedup `idempotency_key`,
+  which a `Duplicate` redelivery shares), stamped on the `activity_log` row by the imperative-shell
+  post-commit re-feed **under the connection lock** (never the pure fold, never inside the `EventKind`
+  JSON — a sibling column, inert to replay → rebuild-equals-incremental holds) and echoed on the
+  `Delta`. Read-your-writes stays the synchronous `CommandResult{Applied|Rejected|Duplicate}`, **not** a
+  "wait for the full `caused_by` set" (no honest terminator). Autonomous/liveness/agent-output events
+  carry `null`.
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

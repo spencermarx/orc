@@ -25,5 +25,19 @@ rebase, the merge-intent journal, reconcile) reads the **record**, never recompu
 record-reality discipline as the merge journal. Schema evolution stayed a versioned step
 (`SCHEMA_VERSION` 2 → 3; the project table rebuilt to add the typed `kind` CHECKs).
 
+## Realization (Phase 4 — the read model extended to every UI datum — `add-ui-read-projections`)
+The CQRS-lite read side is **extended, not replaced**, under one principle: **every datum a UI surface
+renders has a cold-query source AND, where it mutates during a session, a live Fleet-delta source** — a
+surface hydrates from a query and stays current by folding deltas (see the ADDED
+[`read-projections`](../../openspec/specs/read-projections/spec.md) requirements). The write model and
+orchestration are untouched. Concretely (v7 → v8, a versioned step, no data rewrite): new cold queries
+(`Cost`/`Plan`/`Roster`/`Dependencies`/`GoalHistory`/`ConditionHistory`/`ProjectConfig`); new live
+deltas (`CostUpdated`/`PlanRevised`/`ReviewVerdictReached`); view enrichments (round-bearing
+`DomainStatus`, `created_at`, the bead worktree path, goal involve-overrides + gate state, merge state,
+the Inbox `cause`); a durable **`goal_outcome`** record (the only new write-model state) backing Goal
+History; and a `caused_by` provenance column on `activity_log` (War-Log attribution, **inert to replay**
+— a sibling metadata column, so rebuild-equals-incremental still holds; full event sourcing remains the
+additive upgrade adopted only when a named trigger forces it). See [ADR-011](ADR-011-wire-resume-monotonic-sequence.md).
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.
