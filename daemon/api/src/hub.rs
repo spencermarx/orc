@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 
 use orc_protocol::domain::ProjectId;
-use orc_protocol::wire::{Delta, Seq, Topic};
+use orc_protocol::wire::{Delta, Resync, Seq, Topic};
 use tokio::sync::mpsc;
 
 /// An opaque per-connection client id.
@@ -23,8 +23,13 @@ struct Client {
     /// would let two projects' interleaved deltas overwrite each other's resume point (the deployed
     /// bug this change fixes; direct cutover from the scalar).
     cursors: HashMap<(ProjectId, Topic), Seq>,
-    /// Set when a `try_send` overflows the bounded buffer; cleared on resume.
-    lagged: bool,
+    /// The `(project, topic)` pairs whose broadcast was dropped on a full buffer, each mapped to the
+    /// **resume cursor at the moment of the first drop** (the last seq the client is confident it
+    /// received for that pair) — so a `Resync{project, topic, from}` names the actually-dropped pair
+    /// and replays from the pre-gap point, not from the post-recovery cursor. Tracked **per pair**
+    /// (not a single connection-wide bool — a lossy scalar that any successful send would reset),
+    /// consuming the deployed-but-unread lag signal. Drained by [`Hub::take_resyncs`].
+    lagged: HashMap<(ProjectId, Topic), Seq>,
 }
 
 /// Fans out deltas to all connected clients with per-client bounded buffers.
@@ -49,7 +54,7 @@ impl Hub {
             Client {
                 tx,
                 cursors: HashMap::new(),
-                lagged: false,
+                lagged: HashMap::new(),
             },
         );
         (ClientId(id), rx)
@@ -65,11 +70,13 @@ impl Hub {
             match client.tx.try_send(delta.clone()) {
                 Ok(()) => {
                     client.cursors.insert(key.clone(), delta.seq);
-                    client.lagged = false;
                 }
                 Err(mpsc::error::TrySendError::Full(_)) => {
-                    // Backpressure: throttle this client; it will resume from its per-pair cursor.
-                    client.lagged = true;
+                    // Backpressure: drop for this pair and record the lag at the **pre-gap** cursor
+                    // (the last seq the client received for the pair), so a `Resync` replays the gap.
+                    // The first drop for a pair sets the resume point; later drops keep it.
+                    let from = client.cursors.get(&key).copied().unwrap_or(Seq::ZERO);
+                    client.lagged.entry(key.clone()).or_insert(from);
                 }
                 Err(mpsc::error::TrySendError::Closed(_)) => closed.push(*id),
             }
@@ -79,8 +86,32 @@ impl Hub {
         }
     }
 
+    /// Whether any `(project, topic)` pair is lagged for this client (the deployed lag signal, now per
+    /// pair). A drained client (its lag surfaced as `Resync`) is no longer lagged.
     pub fn is_lagged(&self, id: ClientId) -> bool {
-        self.clients.get(&id.0).map(|c| c.lagged).unwrap_or(false)
+        self.clients
+            .get(&id.0)
+            .map(|c| !c.lagged.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Drain the client's lagged pairs into `Resync` messages (each naming the dropped `(project,
+    /// topic)` and the pre-gap `from` cursor to resume from), clearing the lag. The connection task
+    /// sends these on the socket once it can write again — Fleet replays from the cursor; AgentStream
+    /// surfaces an honest "reconnected" seam (the ephemeral bytes are gone).
+    pub fn take_resyncs(&mut self, id: ClientId) -> Vec<Resync> {
+        let Some(client) = self.clients.get_mut(&id.0) else {
+            return Vec::new();
+        };
+        client
+            .lagged
+            .drain()
+            .map(|((project, topic), from)| Resync {
+                project,
+                topic,
+                from,
+            })
+            .collect()
     }
 
     /// The client's resume cursor for one `(project, topic)` pair (the last seq it buffered there).
@@ -109,6 +140,7 @@ mod tests {
                 run: RunId::new("r1"),
                 chunk: format!("d{seq}"),
             },
+            caused_by: None,
         }
     }
 
@@ -150,6 +182,18 @@ mod tests {
             "slow client should be marked lagged for cursor resume"
         );
         assert!(!hub.is_lagged(fast), "fast client keeps up");
+
+        // The lag surfaces as a per-pair `Resync` naming the dropped `(project, topic)` and the
+        // pre-gap resume cursor (the last seq the slow client actually buffered, ≤ its buffer size).
+        let resyncs = hub.take_resyncs(slow);
+        assert_eq!(resyncs.len(), 1, "one dropped (project, topic) pair");
+        let r = &resyncs[0];
+        assert_eq!(r.project, ProjectId::new("p1"));
+        assert_eq!(r.topic, Topic::Fleet);
+        assert!(r.from.value() <= 2, "resume from the pre-gap cursor");
+        // Draining clears the lag; the fast client had nothing to resync.
+        assert!(!hub.is_lagged(slow), "drained → no longer lagged");
+        assert!(hub.take_resyncs(fast).is_empty());
     }
 
     #[tokio::test]

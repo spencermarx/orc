@@ -28,13 +28,15 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use orc_engine::{
-    fold, EngineCommand, EngineEvent, EngineState, FleetState, GitOp, Hook, Hydration,
+    fold, EngineCommand, EngineEvent, EngineState, FleetState, Gate, GitOp, Hook, Hydration,
+    OrchestrationConfig,
 };
 use orc_protocol::domain::{
-    AgentCommand, AgentObservation, AgentRole, BeadId, CommandKind, ConditionKind, DomainSignal,
-    EntityCommand, EntityRef, EventKind, GateKind, GoalId, Harness, IdempotencyKey, LifecyclePhase,
-    LivenessFact, PersonaRef, Plan, PlanMode, ProjectId, PromptAnswer, RunId, RunState,
-    WorkerSignal,
+    AgentCommand, AgentObservation, AgentRole, AutoResolveTrigger, BeadId, CommandKind,
+    ConditionCause, ConditionKind, CorrelationId, CostFigure, CostRollup, DomainSignal,
+    EntityCommand, EntityRef, EventKind, GateKind, GateMode, GoalId, GoalResult, Harness,
+    IdempotencyKey, LifecyclePhase, LivenessFact, PersonaRef, Plan, PlanMode, ProjectConfigView,
+    ProjectId, PromptAnswer, RosterEntry, RunId, RunState, WorkerSignal,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
@@ -161,6 +163,14 @@ struct Inner {
     /// Each project's resolved **budget slice** (3c) — read by the cost-ingest evaluation to govern
     /// spend against the per-project + workspace caps. Default (uncapped) until config resolution.
     budgets: HashMap<ProjectId, orc_protocol::domain::BudgetConfig>,
+    /// Each project's resolved **orchestration slice** — retained (not just handed to the fold) so the
+    /// read-only `ProjectConfig{project}` query can surface posture/gates/caps/rounds to the §28
+    /// settings surface. Editing stays a Phase-5 Settings + config-write concern.
+    orch_configs: HashMap<ProjectId, OrchestrationConfig>,
+    /// The last wall-clock ms a `CostUpdated` delta was emitted **per project** — the bounded ~10s
+    /// cost-meter cadence (never per-token; a contained ingest moves the project meter at most once per
+    /// window).
+    last_cost_emit_ms: HashMap<ProjectId, u64>,
     /// Each project's resolved **routed-hooks slice** — the opaque NL hooks with no fold reader,
     /// routed verbatim by their edge consumer (`bead_creation` → the Captain's synthesis brief at
     /// board launch). Seeded with the rest of its config so the slice is never resolved-and-discarded.
@@ -235,6 +245,8 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
             launch_configs: HashMap::new(),
             rosters: HashMap::new(),
             budgets: HashMap::new(),
+            orch_configs: HashMap::new(),
+            last_cost_emit_ms: HashMap::new(),
             hooks: HashMap::new(),
         }),
     });
@@ -559,6 +571,11 @@ fn resolve_project_config(inner: &mut Inner, project: &ProjectId) {
     match crate::config::resolve(&orc_dir, inner.config_root.as_deref()) {
         Ok(resolved) => {
             let posture = resolved.orchestration.posture;
+            // Retain the resolved orchestration slice for the read-only `ProjectConfig` query before
+            // handing it to the fold (the fold treats it as data; the query reads it back).
+            inner
+                .orch_configs
+                .insert(project.clone(), resolved.orchestration.clone());
             inner
                 .engine
                 .orch
@@ -639,9 +656,9 @@ async fn ws_handler<H: AgentHost>(
 }
 
 async fn handle_socket<H: AgentHost>(socket: WebSocket, state: Arc<AppState<H>>) {
-    let mut rx = {
+    let (client_id, mut rx) = {
         let mut inner = state.inner.lock().await;
-        inner.hub.connect(256).1
+        inner.hub.connect(256)
     };
     let (mut sink, mut stream) = socket.split();
     // The per-connection replay watermark, keyed by **(topic, project)** — every (project, topic)
@@ -663,6 +680,11 @@ async fn handle_socket<H: AgentHost>(socket: WebSocket, state: Arc<AppState<H>>)
                             if send(&mut sink, ServerMessage::Delta(delta)).await.is_err() {
                                 break;
                             }
+                        }
+                        // Now that we can write again, surface any backpressure drops as `Resync` for
+                        // the exact `(project, topic)` pairs that lagged (closing the silent-drop gap).
+                        if flush_resyncs(&state, &mut sink, client_id).await.is_err() {
+                            break;
                         }
                     }
                     None => break,
@@ -689,6 +711,24 @@ type Sink = futures_util::stream::SplitSink<WebSocket, Message>;
 async fn send(sink: &mut Sink, msg: ServerMessage) -> Result<(), axum::Error> {
     let text = serde_json::to_string(&msg).expect("serialize ServerMessage");
     sink.send(Message::Text(text)).await
+}
+
+/// Drain this connection's lagged `(project, topic)` pairs and send a `Resync` for each (the once-per-
+/// drop lag signal, consumed when the socket can write again). The client re-subscribes from `from`
+/// for a durable Fleet topic, or shows an honest "reconnected" seam for the ephemeral AgentStream.
+async fn flush_resyncs<H: AgentHost>(
+    state: &Arc<AppState<H>>,
+    sink: &mut Sink,
+    client_id: crate::hub::ClientId,
+) -> Result<(), axum::Error> {
+    let resyncs = {
+        let mut inner = state.inner.lock().await;
+        inner.hub.take_resyncs(client_id)
+    };
+    for resync in resyncs {
+        send(sink, ServerMessage::Resync(resync)).await?;
+    }
+    Ok(())
 }
 
 async fn handle_text<H: AgentHost>(
@@ -748,6 +788,104 @@ async fn run_query<H: AgentHost>(state: &Arc<AppState<H>>, kind: QueryKind) -> Q
         QueryKind::Beads { goal } => QueryResultKind::Beads {
             beads: inner.db.beads(&goal).unwrap_or_default(),
         },
+        // ── UI read-projection cold queries (add-ui-read-projections) ──────────────────────────────
+        QueryKind::Cost { scope } => QueryResultKind::Cost {
+            rollup: cost_rollup(&inner, &scope),
+        },
+        QueryKind::Plan { goal } => QueryResultKind::Plan {
+            // The plan is the deployed disk artifact; `None` is a valid pre-synthesis state.
+            plan: read_goal_plan(&inner, &goal).map(|(plan, _version)| plan),
+        },
+        QueryKind::Roster { goal } => QueryResultKind::Roster {
+            entries: roster(&inner, &goal),
+        },
+        QueryKind::Dependencies { goal } => QueryResultKind::Dependencies {
+            edges: inner.db.dependencies(&goal).unwrap_or_default(),
+        },
+        QueryKind::GoalHistory { project } => QueryResultKind::GoalHistory {
+            goals: inner.db.goal_history(&project).unwrap_or_default(),
+        },
+        QueryKind::ConditionHistory { project } => QueryResultKind::ConditionHistory {
+            conditions: inner.db.condition_history(&project).unwrap_or_default(),
+        },
+        QueryKind::ProjectConfig { project } => QueryResultKind::ProjectConfig {
+            config: project_config_view(&inner, &project),
+        },
+    }
+}
+
+/// Build a [`CostRollup`] for a scope: the honest rolled-up figure (from the persisted `cost_turn`
+/// leaf) **plus** the applicable cap + alert threshold from the scope's resolved [`BudgetConfig`] — so
+/// the meter renders "spend vs cap" in one read. The workspace scope windows over the current UTC
+/// month (the monthly cap window); contained scopes are all-time. The applicable cap is the
+/// workspace-monthly cap for a workspace scope, else the project cap (the tighter applicable cap).
+fn cost_rollup(inner: &Inner, scope: &EntityRef) -> CostRollup {
+    let project = inner.db.entity_project(scope).ok().flatten();
+    let budget = project
+        .as_ref()
+        .and_then(|p| inner.budgets.get(p).copied())
+        .unwrap_or_default();
+    let (cap, since_ms) = match scope {
+        EntityRef::Workspace(_) => (
+            budget.workspace_monthly_cap_usd,
+            Some(orc_cost::utc_month_floor_ms(inner.db.clock_now_ms())),
+        ),
+        _ => (budget.project_cap_usd, None),
+    };
+    let figure = inner
+        .db
+        .cost_rollup_figure(scope, since_ms)
+        .unwrap_or(orc_protocol::domain::CostFigure::Unavailable);
+    CostRollup {
+        scope: scope.clone(),
+        figure,
+        cap,
+        alert_threshold: budget.alert_threshold,
+    }
+}
+
+/// The goal's **live** roster: each run bound to the goal (or a bead under it) that is currently live
+/// (in the pane registry), enriched with its `run_state` from the fleet health fold (the store binding
+/// owns role/entity/harness; liveness is the live fleet's).
+fn roster(inner: &Inner, goal: &GoalId) -> Vec<RosterEntry> {
+    inner
+        .db
+        .goal_run_bindings(goal)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(run, _, _, _)| inner.panes.contains_key(run))
+        .map(|(run, role, inhabits, harness)| RosterEntry {
+            run_state: inner.engine.run_state(&run).unwrap_or(RunState::Idle),
+            run,
+            role,
+            inhabits,
+            harness,
+        })
+        .collect()
+}
+
+/// The read-only `ProjectConfig` view — posture + gate modes + caps + rounds (from the retained
+/// resolved orchestration/budget slices) and the lifecycle health timeouts/max-workers (from the
+/// fleet `HealthPolicy`). Editing is a Phase-5 Settings + config-write concern; this only reads.
+fn project_config_view(inner: &Inner, project: &ProjectId) -> ProjectConfigView {
+    let orch = inner.orch_configs.get(project).cloned().unwrap_or_default();
+    let budget = inner.budgets.get(project).copied().unwrap_or_default();
+    let policy = inner.engine.policy();
+    let gate_mode = |g: Gate| match g {
+        Gate::Ask => GateMode::Ask,
+        Gate::Auto => GateMode::Auto,
+    };
+    ProjectConfigView {
+        project: project.clone(),
+        posture: orch.posture,
+        budget,
+        dispatch_gate: gate_mode(orch.gates.dispatch),
+        merge_gate: gate_mode(orch.gates.merge),
+        max_workers: orch.max_workers,
+        max_review_rounds: orch.max_review_rounds,
+        max_goal_rounds: orch.max_goal_rounds,
+        stall_ms: policy.stall_ms.min(u32::MAX as u64) as u32,
+        restart_ms: policy.restart_ms.min(u32::MAX as u64) as u32,
     }
 }
 
@@ -779,6 +917,9 @@ async fn subscribe<H: AgentHost>(
                         topic: Topic::Fleet,
                         seq: Seq(seq as u32),
                         event,
+                        // Resume replay carries no provenance (War-Log correlation is a live-fold
+                        // concern; the durable cursor replay is for gap-free resume, not attribution).
+                        caused_by: None,
                     })
                     .collect();
                 (head as u32, replay)
@@ -827,6 +968,14 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
             outcome: orc_store::seam::replay(prev),
         });
     }
+
+    // Stamp the War-Log provenance correlation for this command's whole post-commit cascade — minted
+    // from `Command.id` (NOT the dedup idempotency_key), threaded through the imperative shell under the
+    // connection lock (the `inner` lock held for the whole cascade), and cleared once the command
+    // completes so autonomous/liveness appends carry NULL. The lock serializes cascades → unambiguous.
+    inner
+        .db
+        .set_correlation(Some(CorrelationId::new(cmd.id.clone())));
 
     let outcome = match &cmd.kind {
         // ── The agent-control family: supervisor effects + the fold's human inputs. ──────────────
@@ -901,6 +1050,8 @@ async fn handle_command<H: AgentHost>(state: &Arc<AppState<H>>, cmd: Command) ->
             apply_entity(state, &mut inner, &cmd.idempotency_key, entity, None, 0)
         }
     };
+    // Clear the cascade correlation so subsequent autonomous/liveness appends carry NULL provenance.
+    inner.db.set_correlation(None);
     drop(inner);
 
     ServerMessage::CommandResult(CommandResult {
@@ -938,6 +1089,9 @@ fn broadcast(inner: &mut Inner, deltas: Vec<AppendedEvent>) {
             topic: d.topic,
             seq: Seq(d.seq as u32),
             event: d.event,
+            // Echo the War-Log provenance the seam stamped on the append (the command that rooted this
+            // event's cascade; `None` for autonomous/liveness appends).
+            caused_by: d.caused_by,
         });
     }
 }
@@ -964,6 +1118,8 @@ fn publish_output(inner: &mut Inner, run: &RunId, chunk: String) {
         project,
         topic: Topic::AgentStream { run: run.clone() },
         seq,
+        // Agent terminal output is never command-rooted — no provenance correlation.
+        caused_by: None,
         event: EventKind::AgentOutput {
             run: run.clone(),
             chunk,
@@ -1387,7 +1543,9 @@ fn govern_scope<H: AgentHost>(
 ) {
     use orc_cost::BudgetStatus;
     let paused = inner.engine.orch.budget_scope_open(&on);
-    match orc_cost::evaluate(spend_usd, cap_usd, alert_threshold) {
+    let status = orc_cost::evaluate(spend_usd, cap_usd, alert_threshold);
+    // ── The pausing hard-cap circuit-breaker (the deployed `Escalation{cause: Budget}` path). ──
+    match status {
         // A fresh hard-cap crossing — open the circuit-breaker (once; the open condition IS the pause).
         BudgetStatus::Exceeded if !paused => apply_engine_at(
             state,
@@ -1395,7 +1553,7 @@ fn govern_scope<H: AgentHost>(
             project,
             EngineEvent::BudgetExceeded {
                 project: project.clone(),
-                on,
+                on: on.clone(),
                 now_ms,
             },
             now_ms,
@@ -1407,15 +1565,57 @@ fn govern_scope<H: AgentHost>(
             project,
             EngineEvent::BudgetCleared {
                 project: project.clone(),
-                on,
+                on: on.clone(),
                 now_ms,
             },
             now_ms,
         ),
-        BudgetStatus::Alerting { fraction } => {
-            tracing::info!(project = %project, ?on, fraction, "budget alert (Inbox surfacing is Phase-4)")
-        }
         _ => {}
+    }
+    // ── The soft alert as a non-pausing `BudgetAlert` FYI condition (board D2) — ORTHOGONAL to the
+    // pausing escalation: emitted **at most once while open** (`open`-guarded) when spend is in the
+    // alerting band, and resolved whenever the scope is NOT alerting — spend `Within` (dropped /
+    // cap-raised / month-rolled) **OR `Exceeded`** (the hard cap took over; resolving on Exceeded-too
+    // means a hard-cap crossing never strands an open alert). Dispatch never pauses on `BudgetAlert`
+    // (the circuit-breaker keys only on `Escalation{cause: Budget}`). This replaces the deployed
+    // `tracing::info!(... "Inbox surfacing is Phase-4")` stub. ──
+    let alerting = matches!(status, BudgetStatus::Alerting { .. });
+    // The authoritative open-condition check (the `condition` table) — independent of the fold's
+    // in-memory read model, which only tracks projects it has materialized.
+    let alert_open = inner
+        .db
+        .condition_open(project, ConditionKind::BudgetAlert, &on)
+        .unwrap_or(false);
+    if alerting && !alert_open {
+        let key = fresh_key();
+        let _ = apply_entity(
+            state,
+            inner,
+            &key,
+            &EntityCommand::EmitCondition {
+                project: project.clone(),
+                kind: ConditionKind::BudgetAlert,
+                on: on.clone(),
+                detail: None,
+                cause: Some(ConditionCause::Budget),
+            },
+            Some(project),
+            now_ms,
+        );
+    } else if !alerting && alert_open {
+        let key = fresh_key();
+        let _ = apply_entity(
+            state,
+            inner,
+            &key,
+            &EntityCommand::ResolveCondition {
+                project: project.clone(),
+                trigger: AutoResolveTrigger::BudgetAlertCleared,
+                on,
+            },
+            Some(project),
+            now_ms,
+        );
     }
 }
 
@@ -1437,6 +1637,46 @@ fn reevaluate_budgets<H: AgentHost>(state: &Arc<AppState<H>>, inner: &mut Inner,
         .collect();
     for project in projects {
         govern_budget(state, inner, &project, now_ms);
+    }
+}
+
+/// The bounded cost-meter cadence (~10s) — `CostUpdated` is emitted at most this often per project,
+/// never per-token (a chatty fleet would otherwise flood the stream).
+const COST_DELTA_CADENCE_MS: u64 = 10_000;
+
+/// Emit the **spend-only** `CostUpdated` deltas (G2) for the scopes a run's ingest moves — the run's
+/// project, and (when the run inhabits a bead) the bead and its goal — at the bounded ~10s cadence
+/// (throttled per project). The cap/threshold are NOT shipped here (they ride the `Cost{scope}` query);
+/// workspace cost is cross-project and **query-only** (no per-project Fleet delta). A spend figure is
+/// the honest availability union (never a fabricated `$0`).
+fn emit_cost_updates(inner: &mut Inner, run: &RunId, project: &ProjectId) {
+    let now = inner.db.clock_now_ms().max(0) as u64;
+    let last = inner.last_cost_emit_ms.get(project).copied().unwrap_or(0);
+    if now.saturating_sub(last) < COST_DELTA_CADENCE_MS && last != 0 {
+        return;
+    }
+    inner.last_cost_emit_ms.insert(project.clone(), now);
+    // The contained scopes the ingest moves: always the project; the bead + its goal when the run
+    // inhabits a bead; the goal when it inhabits a goal. (Workspace is query-only.)
+    let mut scopes = vec![EntityRef::Project(project.clone())];
+    if let Ok(Some(entity)) = inner.db.run_entity(run) {
+        match entity {
+            EntityRef::Bead(bead) => {
+                if let Some(goal) = inner.engine.orch.bead_goal(&bead) {
+                    scopes.push(EntityRef::Goal(goal));
+                }
+                scopes.push(EntityRef::Bead(bead));
+            }
+            EntityRef::Goal(goal) => scopes.push(EntityRef::Goal(goal)),
+            EntityRef::Workspace(_) | EntityRef::Project(_) => {}
+        }
+    }
+    for scope in scopes {
+        let spend = inner
+            .db
+            .cost_rollup_figure(&scope, None)
+            .unwrap_or(orc_protocol::domain::CostFigure::Unavailable);
+        publish_domain(inner, project, EventKind::CostUpdated { scope, spend });
     }
 }
 
@@ -1521,7 +1761,7 @@ fn captain_synthesis_brief(investigation: Option<&str>, bead_creation: Option<&H
 /// twin sync) at the goal's stable path. A **write-only** edge effect; failures are logged, never
 /// folded (the fold performs no I/O). Never re-read to produce an event (loop-avoidance: only a
 /// Captain `WorkerSignal` / the named edit producer crosses back).
-fn write_plan_artifacts(inner: &Inner, goal: &GoalId, plan: &Plan) {
+fn write_plan_artifacts(inner: &mut Inner, goal: &GoalId, plan: &Plan) {
     let Some(dir) = goal_plan_dir(inner, goal) else {
         tracing::warn!(goal = %goal.as_str(), "no repo for goal — cannot write plan artifacts");
         return;
@@ -1530,15 +1770,32 @@ fn write_plan_artifacts(inner: &Inner, goal: &GoalId, plan: &Plan) {
         tracing::warn!(goal = %goal.as_str(), error = %e, "plan dir create failed");
         return;
     }
+    let mut wrote = false;
     match serde_json::to_string_pretty(plan) {
         Ok(json) => {
             if let Err(e) = std::fs::write(dir.join("plan.json"), json) {
                 tracing::warn!(goal = %goal.as_str(), error = %e, "plan.json write failed");
+            } else {
+                wrote = true;
             }
         }
         Err(e) => tracing::warn!(error = %e, "plan.json serialize failed"),
     }
     let _ = std::fs::write(dir.join("plan.md"), render_plan_md(plan));
+    // G5(live) — emit `PlanRevised` **after** the artifact write completes, so a folding client never
+    // references an unreadable artifact. The structured plan rides the delta (the client renders md).
+    if wrote {
+        if let Ok(Some(project)) = inner.db.entity_project(&EntityRef::Goal(goal.clone())) {
+            publish_domain(
+                inner,
+                &project,
+                EventKind::PlanRevised {
+                    goal: goal.clone(),
+                    plan: plan.clone(),
+                },
+            );
+        }
+    }
 }
 
 /// Render `plan.md` — a deterministic function of the plan value (the only sync direction).
@@ -1930,6 +2187,32 @@ fn apply_entity<H: AgentHost>(
     let outcome = applied.outcome.clone();
     let events: Vec<EventKind> = applied.deltas.iter().map(|d| d.event.clone()).collect();
     broadcast(inner, applied.deltas);
+    // G10 — persist the goal-outcome record at completion (the `GoalComplete` FYI signals delivery),
+    // capturing a point-in-time `final_cost` snapshot for the §13 Goal History (the goal's runs may
+    // later be reaped, so a live `Cost{Goal}` MAY diverge — History reports the snapshot).
+    for event in &events {
+        if let EventKind::ConditionEmitted {
+            kind: ConditionKind::GoalComplete,
+            on: EntityRef::Goal(goal),
+            ..
+        } = event
+        {
+            if let Ok(Some(project)) = inner.db.entity_project(&EntityRef::Goal(goal.clone())) {
+                let final_cost = inner
+                    .db
+                    .cost_rollup_figure(&EntityRef::Goal(goal.clone()), None)
+                    .unwrap_or(CostFigure::Unavailable);
+                let _ = inner.db.record_goal_outcome(
+                    goal,
+                    &project,
+                    GoalResult::Delivered,
+                    true,
+                    None,
+                    &final_cost,
+                );
+            }
+        }
+    }
     for event in events {
         // A just-created project gets its config resolved immediately (the first seed point; the
         // other is daemon boot) — the resolution's `ProjectConfigResolved` follows `ProjectCreated`
@@ -1996,7 +2279,12 @@ fn event_project(event: &EventKind) -> Option<ProjectId> {
         | EventKind::ConditionEmitted { .. }
         | EventKind::ConditionResolved { .. }
         | EventKind::GateWithheld { .. }
-        | EventKind::GateReleased { .. } => None,
+        | EventKind::GateReleased { .. }
+        // The UI read-projection deltas are emitted directly with a known project scope (never routed
+        // through the entity-command re-feed), so they need no creation-event project resolution here.
+        | EventKind::CostUpdated { .. }
+        | EventKind::PlanRevised { .. }
+        | EventKind::ReviewVerdictReached { .. } => None,
     }
 }
 
@@ -2133,6 +2421,17 @@ fn produce_domain_signal<H: AgentHost>(
                     return;
                 }
             }
+            // G13 — lift the verdict to the wire (the Session "Changes requested · round N" line),
+            // distinct from its folded mechanical consequence (ff-merge / feedback / escalation).
+            publish_domain(
+                inner,
+                project,
+                EventKind::ReviewVerdictReached {
+                    on: on.clone(),
+                    verdict: verdict.clone(),
+                    round: bound,
+                },
+            );
             apply_engine_at(
                 state,
                 inner,
@@ -2224,6 +2523,8 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
         }
         if newly_ingested {
             govern_budget(&state, &mut inner, &project, now_ms);
+            // G2 — move the live cost meter at the bounded ~10s cadence (never per-token).
+            emit_cost_updates(&mut inner, &run_id, &project);
         }
         // A Dead worker escalates through the orchestration safety net (worktree preserved).
         if matches!(inner.engine.run_state(&run_id), Some(RunState::Dead)) {
@@ -2373,6 +2674,8 @@ mod budget_reeval_tests {
                 launch_configs: HashMap::new(),
                 rosters: HashMap::new(),
                 budgets,
+                orch_configs: HashMap::new(),
+                last_cost_emit_ms: HashMap::new(),
                 hooks: HashMap::new(),
             }),
         });
@@ -2446,5 +2749,90 @@ mod budget_reeval_tests {
             inner2.engine.orch.budget_scope_open(&on2),
             "still over cap → the pause stays (no spurious BudgetCleared)"
         );
+    }
+
+    /// The count of open `BudgetAlert` rows for a project (via the Inbox projection — `BudgetAlert`
+    /// routes `InboxNotice`, so it surfaces there but never counts toward needs-you).
+    fn open_alerts(inner: &Inner, project: &ProjectId) -> usize {
+        inner
+            .db
+            .inbox_entries(project)
+            .unwrap()
+            .iter()
+            .filter(|e| e.condition.kind == ConditionKind::BudgetAlert)
+            .count()
+    }
+
+    #[tokio::test]
+    async fn budget_alert_surfaces_once_is_non_pausing_and_never_inflates_needs_you() {
+        // Spend in the alerting band: 85 of a 100 cap with an 80% threshold (above 80, below 100).
+        let (state, project, ws, _clock) = state_with_spend(85.0, 100.0);
+        let on = EntityRef::Workspace(ws.clone());
+        let mut inner = state.inner.lock().await;
+        inner.budgets.get_mut(&project).unwrap().alert_threshold = Some(0.8);
+
+        govern_budget(&state, &mut inner, &project, 0);
+        assert!(
+            inner
+                .db
+                .condition_open(&project, ConditionKind::BudgetAlert, &on)
+                .unwrap(),
+            "the alerting band raises a BudgetAlert"
+        );
+        assert!(
+            !inner.engine.orch.budget_scope_open(&on),
+            "BudgetAlert is non-pausing (the circuit-breaker keys only on Escalation)"
+        );
+        assert_eq!(
+            inner.db.needs_you(&project).unwrap(),
+            0,
+            "an InboxNotice never inflates the needs-you count"
+        );
+        let inbox = inner.db.inbox_entries(&project).unwrap();
+        assert!(
+            inbox
+                .iter()
+                .any(|e| e.condition.kind == ConditionKind::BudgetAlert && !e.needs_you),
+            "the BudgetAlert surfaces in the Inbox as a non-needs-you notice carrying its cause"
+        );
+        assert_eq!(open_alerts(&inner, &project), 1);
+        // A second pass with unchanged spend does NOT re-emit (open-guarded; no per-tick flapping).
+        govern_budget(&state, &mut inner, &project, 0);
+        assert_eq!(open_alerts(&inner, &project), 1, "emitted at most once while open");
+    }
+
+    #[tokio::test]
+    async fn budget_alert_escalates_through_then_clears() {
+        // Cross the soft threshold (85 of 100, threshold 0.8) → one BudgetAlert, no pause.
+        let (state, project, ws, _clock) = state_with_spend(85.0, 100.0);
+        let on = EntityRef::Workspace(ws.clone());
+        let mut inner = state.inner.lock().await;
+        inner.budgets.get_mut(&project).unwrap().alert_threshold = Some(0.8);
+        govern_budget(&state, &mut inner, &project, 0);
+        assert_eq!(open_alerts(&inner, &project), 1);
+        assert!(!inner.engine.orch.budget_scope_open(&on));
+
+        // Cross the HARD cap (lower the cap to 80 → 85 > 80 = Exceeded): the alert RESOLVES (it must
+        // not strand) and the pausing Escalation takes over.
+        inner.budgets.get_mut(&project).unwrap().workspace_monthly_cap_usd = Some(80.0);
+        govern_budget(&state, &mut inner, &project, 0);
+        assert_eq!(
+            open_alerts(&inner, &project),
+            0,
+            "a hard-cap crossing resolves the soft alert (never stranded)"
+        );
+        assert!(
+            inner.engine.orch.budget_scope_open(&on),
+            "the pausing Escalation now holds dispatch"
+        );
+
+        // Drop back under everything (raise the cap to 1000): un-pause, and NO alert lingers.
+        inner.budgets.get_mut(&project).unwrap().workspace_monthly_cap_usd = Some(1000.0);
+        govern_budget(&state, &mut inner, &project, 0);
+        assert!(
+            !inner.engine.orch.budget_scope_open(&on),
+            "spend back under cap un-pauses"
+        );
+        assert_eq!(open_alerts(&inner, &project), 0, "no alert below the threshold");
     }
 }
