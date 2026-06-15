@@ -58,5 +58,15 @@ is durably `phase=Plan`, re-enters the board loop. The plan **value** is rehydra
 on disk **only** when a withheld `GateKind::Plan` survived — so a pre-restart `Approve{version}` still
 decomposes without re-deliberating.
 
+## Realization (the synthesizing Captain is provisioned — `close-homeless-backend-gaps`)
+This state machine **assumed** a Captain inhabiting the goal to read the board and write `plan.json`,
+but nothing launched one (the deployed e2e hand-launched it). The Captain is now **provisioned per
+goal** by the fold (see [ADR-004](ADR-004-parametric-supervised-worker.md)). On board launch the edge
+prompts that Captain to synthesize, carrying the routed **`bead_creation`** hook into its synthesis
+brief — so the deployed requirement that decompose author each bead's `description`/`acceptance_criteria`
+"from `plan.json` via the routed `bead_creation` hook, not the empty-acceptance fold helper" is now
+**satisfiable on the live path**. The scout's investigation seeds the board's planning input alongside
+the goal seed. Proven end-to-end by the golden-path integration test (no hand-launched Captain).
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

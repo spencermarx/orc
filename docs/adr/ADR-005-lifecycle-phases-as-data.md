@@ -26,5 +26,15 @@ Dispatch provisions the bead's worktree off the goal branch and spawns a real en
 the one launch path, and the Plan/Deliver involve gates consult the **per-goal involve overrides**
 carried on `GoalCreated` before the project config default.
 
+## Realization (the rail runs end-to-end in production — `close-homeless-backend-gaps`)
+A real `CreateGoal` now enters at the **rail-start phase (Investigate)** and the fold drives it forward
+with **no pre-seeded downstream `phase:`**. The descriptor's on-entry action fires at goal creation for
+the rail-start phase (the Scout launches), and the one missing transition was added as data — not a new
+generic mechanism — **Investigate → Plan advances on Scout completion**, with the scout findings seeding
+the board's planning input. The remaining advances (board's Plan→Dispatch, decompose, …) were already
+descriptor-driven, so the whole rail self-drives Investigate→…→Deliver. The resolved NL hooks reach
+their lifecycle moments (`branching` at branch creation, `bead_creation` at synthesis,
+`dev_review_judgment` in the dev-review brief) — no resolved hook is dropped.
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

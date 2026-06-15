@@ -43,5 +43,18 @@ verdict **consumes** its ephemeral reviewer (reaped via the existing Halt path).
 (`ChangesRequested → feedback → re-review → Approved → ff-merge`) closes end-to-end live — the M1
 golden path runs headlessly on real tmux + git.
 
+## Realization (the captain tier gains its live actor — `close-homeless-backend-gaps`)
+The captain↔project tier finally has a **live inhabitant**. The decision recorded here: **the pure
+fold IS the deterministic project/root orchestrator**, so there is **no `ProjectOrc`/`RootOrc` agent**
+— the **Captain is the tier's only agent** (it performs the goal-level LLM judgment, notably
+synthesizing the board's plan). The fold provisions a Captain per goal at the rail-start phase via the
+one launch path (`Launch{inhabits=Goal}`, role `Captain`, the deployed `captain` persona), bound
+through `run_binding.role`, counted against the per-project worker cap, and reaped/relaunched by
+continuity's fleet rebuild like any run. The goal's authoritative `run` (the one `execute_delivery`
+drives) is bound **by role** — `Captain` only — so a Scout/board-member/reviewer signal inhabiting the
+**same** goal (all folded by the one parametric ingestion) never clobbers it. Closes the deployed
+defect where the board had no one to synthesize and `execute_delivery` found `g.run = None`; proven by
+the single-`CreateGoal` golden-path integration test (no hand-launched Captain).
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.

@@ -49,5 +49,18 @@ The context's **budget inputs now exist**: the
 threshold), produced by the one `.orc/config` loader. Phase 3c consumes this slice; it never grows
 its own loader.
 
+## Realization (the wall-clock month window + time-driven re-evaluation — `close-homeless-backend-gaps`)
+The autonomous release described above is now **real on a wall clock**. The workspace monthly cap is
+evaluated over the **current UTC calendar month**: `cost_turn.at_ms` is stamped from the store's
+injected `Clock` (not the supervisor's uptime-relative observation time), and the month-floor
+`since_ms` is computed **as data** via `orc_cost::utc_month_floor_ms(clock_now)` (pure civil-calendar
+math — no ambient `SystemTime`, preserving cost's no-clock discipline). Re-evaluation gains a
+**time-driven trigger in addition to spend-driven**: a low-frequency watchdog tick (the same
+`tokio::time::interval` cadence the supervisor uses) runs a **directly-callable** `reevaluate_budgets`
+pass that recomputes each scope's spend over its current window and emits `BudgetCleared` for any open
+budget scope now under cap — so a **month roll or a raised cap un-pauses an idle fleet with no new
+telemetry**, the gap a spend-only trigger leaves open. Idempotent (reuses the open-escalation `paused`
+guard). `GATE_KINDS` stays 5 — a budget pause is still a condition, never a gate.
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.
