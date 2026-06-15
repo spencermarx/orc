@@ -1,20 +1,191 @@
 @import "tailwindcss";
 
-/* Tailwind v4 design tokens. Phase 0 seeds a minimal palette; the full token set is ported from the
-   design workspace in Phase 4. Only @theme / @keyframes / @layer base belong in this file. */
+/* ===========================================================================
+   Orc design tokens — Tailwind v4 @theme, hand-ported from the design SoT
+   (Orc Design Specification §2–4; matches the reference hifi.css, which is a
+   throwaway export and is NEVER imported).
+
+   TWO TIERS:
+     • Raw palette tier  (`--palette-*`)  — theme-invariant literal SoT values.
+       Deliberately NOT in a utility-generating namespace, so no component can
+       reference a raw value via a utility class. Tier-1 is alias fodder only.
+     • Semantic role tier (`--color-*`, `--text-*`, `--radius-*`, `--animate-*`)
+       — the role-named aliases components reference. These use the recognized
+       Tailwind v4 namespaces so the utilities (`bg-surface-panel`, `text-ink`,
+       `border-seam`, `rounded-panel`, `text-screen-title`, …) actually exist.
+
+   Dark-only now. `@custom-variant dark` is the reserved Phase-8 light seam: a
+   light theme is an additive remap of the `--color-*` role aliases alone — zero
+   raw-palette or component churn. This file holds ONLY @theme / @keyframes /
+   @layer base — no hand-rolled classes, no [data-*] cascade overrides.
+   =========================================================================== */
+
 @theme {
-  --color-canvas: #0b0e14;
-  --color-surface: #11151c;
-  --color-ink: #c9d1d9;
-  --color-muted: #6b7280;
-  --color-accent: #00ff88;
+  /* ── Tier 1 · raw palette (literal SoT values — §2; no utilities) ───────── */
+
+  /* Surface ramp (§2.1) — near-black, neutral-cool, separated by elevation. */
+  --palette-canvas: #060607; /* app canvas / terminal black */
+  --palette-bg: #0a0a0b; /* main content background */
+  --palette-raised: #0d0d0f; /* sidebar / raised strip / header strips */
+  --palette-panel: #0f0f12; /* cards, panels, metrics */
+  --palette-control: #1a1a1d; /* buttons, inputs, segmented controls, kbd */
+
+  /* Seams (§2.2) — hairlines, preferred over shadows. */
+  --palette-seam-1: rgba(255, 255, 255, 0.055);
+  --palette-seam-2: rgba(255, 255, 255, 0.1);
+  --palette-seam-3: rgba(255, 255, 255, 0.16);
+
+  /* Ink ramp (§2.3) — hierarchy by weight + color, not size. */
+  --palette-ink-1: #e8eaed; /* primary */
+  --palette-ink-2: #9096a0; /* secondary */
+  --palette-ink-3: #646a73; /* tertiary */
+  --palette-ink-4: #42474f; /* quaternary */
+
+  /* Accent green (§2.4) — reserved hard; reachable only via role-doors below. */
+  --palette-green: #5bd06b;
+  --palette-green-bright: #82e592;
+
+  /* Status family (§2.5) — harmonized, deliberately softer than green. */
+  --palette-amber: #e0af68;
+  --palette-red: #ec6a5e;
+  --palette-blue: #7aa2f7;
+
+  /* ── Tier 2 · semantic role tier (the only tokens components reference) ─── */
+
+  /* Surfaces. */
+  --color-surface-canvas: var(--palette-canvas);
+  --color-surface-bg: var(--palette-bg);
+  --color-surface-raised: var(--palette-raised);
+  --color-surface-panel: var(--palette-panel);
+  --color-surface-control: var(--palette-control);
+  --color-surface-terminal: var(--palette-canvas); /* true editor black */
+
+  /* Seams. */
+  --color-seam: var(--palette-seam-1);
+  --color-seam-strong: var(--palette-seam-2);
+  --color-seam-strongest: var(--palette-seam-3);
+
+  /* Ink. */
+  --color-ink: var(--palette-ink-1);
+  --color-ink-secondary: var(--palette-ink-2);
+  --color-ink-tertiary: var(--palette-ink-3);
+  --color-ink-quaternary: var(--palette-ink-4);
+
+  /* Green role-doors (§2.4 / §5) — the ONLY surfaces green is published on.
+     Green-discipline is structural: there is no generic green utility, and the
+     cva tone axis has no green codomain, so green is un-typeable on a non-live
+     / non-primary element. */
+  --color-live: var(--palette-green);
+  --color-primary-action: var(--palette-green);
+  --color-stream-success: var(--palette-green-bright);
+  --color-phase-active: var(--palette-green);
+
+  /* Liveness — RunState (Idle | Working | Awaiting | Stalled | Dead).
+     Stalled ≠ Dead: recoverable red vs terminal (deepened) red (§28). */
+  --color-state-idle: var(--palette-ink-4); /* quiet nub ≠ absent */
+  --color-state-working: var(--palette-green); /* = live */
+  --color-state-awaiting: var(--palette-amber);
+  --color-state-stalled: var(--palette-red); /* maybe recoverable */
+  --color-state-dead: color-mix(in oklab, var(--palette-red) 62%, #000); /* terminal */
+
+  /* Await modality — AwaitingKind (Permission | Question | Menu | Unknown).
+     Question = free-text answer; Choice = the typed Permission/Menu answer;
+     Unknown = a dedicated neutral so Record<AwaitingKind, Token> is total. */
+  --color-await-question: var(--palette-amber);
+  --color-await-choice: var(--palette-blue);
+  --color-await-unknown: var(--palette-ink-3);
+
+  /* Work status — DomainStatusKind (8). Neutral states may share a token. */
+  --color-status-building: var(--palette-green);
+  --color-status-reviewing: var(--palette-blue);
+  --color-status-question: var(--palette-amber);
+  --color-status-blocked: var(--palette-red);
+  --color-status-resolving: var(--palette-blue);
+  --color-status-pending: var(--palette-ink-3);
+  --color-status-paused: var(--palette-ink-3);
+  --color-status-done: var(--palette-ink-3);
+  /* warm-amber bead-attention background — distinct from status-blocked red. */
+  --color-attention-tint: color-mix(in oklab, var(--palette-amber) 12%, var(--palette-panel));
+
+  /* Conditions — ConditionKind (10) severity split, so PlanInvalidated /
+     Capacity / BudgetAlert / GoalComplete never inflate "needs you". */
+  --color-cond-needs-you: var(--palette-amber);
+  --color-cond-fyi: var(--palette-blue);
+  --color-cond-ack: var(--palette-ink-3);
+
+  /* Budget — soft FYI alert ≠ the hard-cap meter amber (§5 / §27). */
+  --color-budget-alert: color-mix(in oklab, var(--palette-amber) 72%, var(--palette-ink-3));
+  --color-budget-overcap: var(--palette-amber);
+
+  /* Cost honesty — CostFigure (Known | Estimated | Unavailable). Cost is
+     information, never status: neutral mono; unavailable is muted, never $0. */
+  --color-cost-known: var(--palette-ink-3);
+  --color-cost-estimated: var(--palette-ink-3);
+  --color-cost-unavailable: var(--palette-ink-4);
+
+  /* Focus ring — keyboard-first; NOT green (respects green-discipline). */
+  --color-ring-focus: var(--palette-blue);
+
+  /* Resilience (R8/R9) — reconnect attention seam, degraded shell. */
+  --color-seam-reconnect: var(--palette-amber);
+  --color-shell-degraded: var(--palette-red);
+
+  /* ── Typography (§3) — two families; hierarchy by weight + color. ──────── */
+  --font-sans: "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Compressed type scale (§3.1) — 9.5–14px, no inflation. */
+  --text-eyebrow: 9.5px; /* eyebrow / section micro-label, uppercase */
+  --text-meta: 10.5px; /* subtitle / page meta / captions */
+  --text-term: 10.75px; /* terminal / stream text (mono) */
+  --text-ui: 11.5px; /* base UI text */
+  --text-card-title: 12px; /* card title */
+  --text-goal-title: 12.5px; /* goal screen title (branch, mono) */
+  --text-decision: 12.5px; /* inbox decision title */
+  --text-screen-title: 13px; /* screen title */
+  --text-metric: 14px; /* metric number (Hub) */
+
+  /* Font weights (§3) — incl. the 550 the dev-tool scale leans on. */
+  --font-weight-normal: 400;
+  --font-weight-medium: 500;
+  --font-weight-strong: 550;
+  --font-weight-semibold: 600;
+
+  /* ── Radii (§4) — low and uniform; nothing pill-shaped. ────────────────── */
+  --radius-control: 6px; /* buttons, segmented controls */
+  --radius-input: 7px; /* inputs, ⌘K trigger */
+  --radius-panel: 8px; /* cards, panels */
+  --radius-modal: 11px; /* modals, overlays */
+
+  /* ── Motion (§4) — purposeful only; ease-out / ease-in-out, no spring. ─── */
+  --animate-blink: orcblink 1.15s step-end infinite; /* terminal cursor */
+  --animate-pulse-nub: orcpulse 2.4s ease-in-out infinite; /* live nub */
+  --default-transition-duration: 120ms; /* 120ms color transitions on hover */
+}
+
+/* Reserved seam for the Phase-8 light theme (dark is the shipped default). A
+   light theme remaps the `--color-*` role aliases under this variant alone. */
+@custom-variant dark (&:where(.dark, .dark *));
+
+@keyframes orcblink {
+  50% {
+    opacity: 0;
+  }
+}
+
+@keyframes orcpulse {
+  50% {
+    opacity: 0.35;
+  }
 }
 
 @layer base {
   body {
     margin: 0;
-    background-color: var(--color-canvas);
+    background-color: var(--color-surface-canvas);
     color: var(--color-ink);
-    font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, monospace;
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
   }
 }
