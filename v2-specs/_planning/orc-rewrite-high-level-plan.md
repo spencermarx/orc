@@ -605,6 +605,12 @@ daemon; secured remote (`wss://` + auth) is a deferred post-v1 item, not built n
 **Phase 8 — Packaging, distribution, perf, deferred polish.** Tauri desktop packaging + the launchd
 daemon service; notarization; auto-update; perf passes; then the spec's explicit deferrals (light theme,
 onboarding/first-run, tablet breakpoint, inline plan decision-anchors, Fantastical full string map).
+Two **backend scaling/protocol-hardening items** are homed here (closed-as-homeless pass): (1)
+**activity-log retention/compaction** — the append-only `activity_log`/outbox grows unbounded and boot
+hydration is O(full-history); a retention/compaction policy (owner: store) caps it without breaking the
+War-Log audit trail. (2) **wire `Seq` u32→u64 widening** — the persisted sequence is i64 but the wire
+`Seq` is u32 (~4.3B/pair headroom); widen the wire type (owner: protocol) under the drift gate, with an
+interim saturation/wrap guard until then.
 
 ---
 
