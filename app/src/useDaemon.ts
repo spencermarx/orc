@@ -72,7 +72,10 @@ export function useDaemon(url: string): DaemonView {
           break;
         case "Snapshot":
         case "QueryResult":
+        case "Resync":
         case "Error":
+          // Resync handling (re-subscribe Fleet from `from`; surface an AgentStream seam) is the
+          // Phase-4 gateway's concern; the walking-skeleton view ignores it.
           break;
         default: {
           const _never: never = msg;
