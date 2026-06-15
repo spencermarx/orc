@@ -10,7 +10,7 @@ use orc_engine::{
 };
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutoResolveTrigger, AutonomyPosture, BeadId, CommandKind,
-    ConditionCause, ConditionId, ConditionKind, DomainStatusKind, EntityCommand, EntityRef,
+    ConditionCause, ConditionId, ConditionKind, DomainStatus, DomainStatusKind, EntityCommand, EntityRef,
     EventKind, FoundKind, GateKind, GoalId, Harness, LifecyclePhase, Plan, PlanMode, PlannedBead,
     ProjectId, RunId, WorkerSignal,
 };
@@ -259,7 +259,18 @@ fn entity_event(ec: &EntityCommand) -> Option<EventKind> {
         }),
         EntityCommand::SetBeadStatus { bead, status, .. } => Some(EventKind::BeadStatusSet {
             bead: bead.clone(),
-            status: *status,
+            // The command stays round-erased; the event is round-bearing. This test simulator lifts
+            // a `Reviewing` to round 1 (the store seam reads the authoritative column in production).
+            status: match status {
+                DomainStatusKind::Reviewing => DomainStatus::Reviewing { round: 1 },
+                DomainStatusKind::Building => DomainStatus::Building,
+                DomainStatusKind::Question => DomainStatus::Question,
+                DomainStatusKind::Blocked => DomainStatus::Blocked,
+                DomainStatusKind::Resolving => DomainStatus::Resolving,
+                DomainStatusKind::Pending => DomainStatus::Pending,
+                DomainStatusKind::Paused => DomainStatus::Paused,
+                DomainStatusKind::Done => DomainStatus::Done,
+            },
         }),
         _ => None,
     }
@@ -572,7 +583,7 @@ fn a_completed_bead_re_waves_ready() {
         &s,
         act(EventKind::BeadStatusSet {
             bead: bead("b1"),
-            status: DomainStatusKind::Done,
+            status: DomainStatus::Done,
         }),
     );
     assert!(cmds
@@ -601,7 +612,7 @@ fn in_review_round(mut s: EngineState, b: &str, n: u32) -> EngineState {
                 &s,
                 act(EventKind::BeadStatusSet {
                     bead: bead(b),
-                    status: DomainStatusKind::Building,
+                    status: DomainStatus::Building,
                 }),
             )
             .0;
@@ -610,7 +621,7 @@ fn in_review_round(mut s: EngineState, b: &str, n: u32) -> EngineState {
             &s,
             act(EventKind::BeadStatusSet {
                 bead: bead(b),
-                status: DomainStatusKind::Reviewing,
+                status: DomainStatus::Reviewing { round: 1 },
             }),
         )
         .0;
@@ -752,7 +763,7 @@ fn goal_review_with_involve_never_advances_on_the_verdict() {
         &s,
         act(EventKind::BeadStatusSet {
             bead: bead("b1"),
-            status: DomainStatusKind::Done,
+            status: DomainStatus::Done,
         }),
     );
     s = after_done;
@@ -797,7 +808,7 @@ fn goal_review_involve_composes_the_verdict_and_the_human_approval() {
         &s,
         act(EventKind::BeadStatusSet {
             bead: bead("b1"),
-            status: DomainStatusKind::Done,
+            status: DomainStatus::Done,
         }),
     )
     .0;
@@ -1600,7 +1611,7 @@ fn an_answer_resumes_a_questioning_worker() {
         &s,
         act(EventKind::BeadStatusSet {
             bead: bead("b1"),
-            status: DomainStatusKind::Question,
+            status: DomainStatus::Question,
         }),
     )
     .0;

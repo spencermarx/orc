@@ -511,7 +511,7 @@ async fn a_fold_dispatched_bead_spawns_a_supervised_engineer_via_the_one_path() 
     // …and moves to Building (the dispatch-confirmed transition).
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            assert_eq!(*status, DomainStatusKind::Building);
+            assert_eq!(status.kind(), DomainStatusKind::Building);
             Some(())
         }
         _ => None,
@@ -694,7 +694,7 @@ async fn provide_answer_resumes_a_questioning_worker_over_the_wire() {
     // The worker resumes to Building…
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            (*status == DomainStatusKind::Building).then_some(())
+            (status.kind() == DomainStatusKind::Building).then_some(())
         }
         _ => None,
     })
@@ -811,7 +811,7 @@ async fn a_needs_review_signal_enters_dev_review_and_spawns_a_reviewer() {
     // The engineer spawns, works its brief, and signals NeedsReview → the bead enters Reviewing…
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            (*status == DomainStatusKind::Reviewing).then_some(())
+            (status.kind() == DomainStatusKind::Reviewing).then_some(())
         }
         _ => None,
     })
@@ -917,7 +917,7 @@ async fn a_reviewer_verdict_closes_the_review_round_end_to_end() {
     .await;
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            (*status == DomainStatusKind::Reviewing).then_some(())
+            (status.kind() == DomainStatusKind::Reviewing).then_some(())
         }
         _ => None,
     })
@@ -945,7 +945,7 @@ async fn a_reviewer_verdict_closes_the_review_round_end_to_end() {
     // …the bead resets to Building, and the feedback reaches the ENGINEER down-channel.
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            (*status == DomainStatusKind::Building).then_some(())
+            (status.kind() == DomainStatusKind::Building).then_some(())
         }
         _ => None,
     })
@@ -977,7 +977,7 @@ async fn a_reviewer_verdict_closes_the_review_round_end_to_end() {
     // Round 2: Reviewing again, a NEW reviewer run, its Approved verdict — reaped + YOLO ff-merge.
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            (*status == DomainStatusKind::Reviewing).then_some(())
+            (status.kind() == DomainStatusKind::Reviewing).then_some(())
         }
         _ => None,
     })
@@ -998,7 +998,7 @@ async fn a_reviewer_verdict_closes_the_review_round_end_to_end() {
     assert_eq!(reaped, reviewer2, "the verdict consumes its reviewer");
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            (*status == DomainStatusKind::Done).then_some(())
+            (status.kind() == DomainStatusKind::Done).then_some(())
         }
         _ => None,
     })
@@ -1097,7 +1097,7 @@ async fn m1_headless_golden_path() {
     // → Done — the cross-system "done" definition lands on the wire.
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            (*status == DomainStatusKind::Done).then_some(())
+            (status.kind() == DomainStatusKind::Done).then_some(())
         }
         _ => None,
     })
@@ -1201,7 +1201,7 @@ async fn a_goal_review_round_closes_end_to_end_live() {
     assert_eq!(outcome, CommandOutcome::Applied);
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            (*status == DomainStatusKind::Done).then_some(())
+            (status.kind() == DomainStatusKind::Done).then_some(())
         }
         _ => None,
     })
@@ -1513,7 +1513,7 @@ async fn a_withheld_merge_gate_survives_a_restart_and_releases() {
     assert_eq!(outcome, CommandOutcome::Applied);
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            (*status == DomainStatusKind::Done).then_some(())
+            (status.kind() == DomainStatusKind::Done).then_some(())
         }
         _ => None,
     })
@@ -1949,7 +1949,7 @@ async fn a_single_create_goal_runs_the_whole_rail_with_a_self_provisioned_captai
     // → ff-merge → Done — the rail self-driven from Plan with no hardcoded phase.
     await_delta(&mut ws, |e| match e {
         EventKind::BeadStatusSet { bead: b, status } if *b == bead => {
-            (*status == DomainStatusKind::Done).then_some(())
+            (status.kind() == DomainStatusKind::Done).then_some(())
         }
         _ => None,
     })
