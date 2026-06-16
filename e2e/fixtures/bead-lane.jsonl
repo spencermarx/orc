@@ -1,0 +1,5 @@
+{"step":"output","text":"fake-agent ready: bead-lane"}
+{"step":"output","text":"$ cargo test --workspace"}
+{"step":"spinner","ticks":120}
+{"step":"output","text":"done thinking"}
+{"step":"idle"}

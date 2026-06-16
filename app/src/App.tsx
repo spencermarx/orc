@@ -1,8 +1,9 @@
 // Composition: drives the walking-skeleton flow over the real gateway. A minimal
 // `useSyncExternalStore` adapter binds the gateway's framework-agnostic observable
-// to React (the durable TanStack/ephemeral Zustand hooks are change 3); this throwaway
-// view is replaced by the real shell in change 4. The e2e selectors are preserved —
-// it now proves the real transport, not the deleted Phase-0 `ws-client`.
+// to React (the same bridge the change-3b `hooks/` layer generalizes — TanStack/
+// Zustand were cut, see ADR-019); this throwaway view is replaced by the real shell
+// in change 4. The e2e selectors are preserved — it now proves the real transport,
+// not the deleted Phase-0 `ws-client`.
 
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 
