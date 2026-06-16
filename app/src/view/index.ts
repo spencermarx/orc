@@ -49,3 +49,11 @@ export {
 } from "./components/TerminalStream";
 export { CommandTrigger, type CommandTriggerProps } from "./components/CommandTrigger";
 export { TurnEntry, type TurnEntryProps, type TurnAuthor } from "./components/TurnEntry";
+
+// The bead mini-terminal card molecule (props-only; fed by the `useBeadCard` hook).
+export {
+  BeadCard,
+  type BeadCardProps,
+  type BeadCardVM,
+  type LabeledTreatment,
+} from "./components/BeadCard";
