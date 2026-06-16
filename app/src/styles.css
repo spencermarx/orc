@@ -134,22 +134,71 @@
   --font-sans: "Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --font-mono: "JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  /* Compressed type scale (§3.1) — 9.5–14px, no inflation. */
-  --text-eyebrow: 9.5px; /* eyebrow / section micro-label, uppercase */
-  --text-meta: 10.5px; /* subtitle / page meta / captions */
-  --text-term: 10.75px; /* terminal / stream text (mono) */
-  --text-ui: 11.5px; /* base UI text */
-  --text-card-title: 12px; /* card title */
-  --text-goal-title: 12.5px; /* goal screen title (branch, mono) */
-  --text-decision: 12.5px; /* inbox decision title */
-  --text-screen-title: 13px; /* screen title */
-  --text-metric: 14px; /* metric number (Hub) */
-
   /* Font weights (§3) — incl. the 550 the dev-tool scale leans on. */
   --font-weight-normal: 400;
   --font-weight-medium: 500;
   --font-weight-strong: 550;
   --font-weight-semibold: 600;
+
+  /* Compressed type scale (§3.1) — 9.5–14px, no inflation. Each role is a FULL
+     type role: size + the §3 weight + tracking (+ leading on titles), via the
+     Tailwind v4 `--text-{role}--{property}` pairing. Hierarchy is "weight + color,
+     not size" — so the weight is baked into the role, not left to the 400 default.
+     A `text-eyebrow`/`text-card-title`/… utility now carries its full treatment;
+     components stop re-declaring weight/tracking (and must NOT add a conflicting
+     `font-*`). The base body sets the slight −0.005em tracking that UI text inherits. */
+  --text-eyebrow: 9.5px; /* eyebrow / section micro-label — quiet 500 + muted color
+                            does the de-emphasis; 600 + wide tracking made it shout. */
+  --text-eyebrow--line-height: 1; /* single-line micro-label — no extra leading */
+  --text-eyebrow--font-weight: var(--font-weight-medium); /* 500 */
+  --text-eyebrow--letter-spacing: 0.055em;
+
+  --text-meta: 10.5px; /* subtitle / page meta / captions — quiet 400 */
+  --text-meta--line-height: 1.35;
+
+  --text-term: 10.75px; /* terminal / stream text (mono) */
+  --text-term--line-height: 1.5;
+  --text-term--letter-spacing: 0; /* mono: no tracking */
+
+  --text-ui: 11.5px; /* base UI text — 400, inherits the body −0.005em */
+  --text-ui--line-height: 1.4;
+
+  --text-card-title: 12px; /* card title — 550, slightly tight */
+  --text-card-title--line-height: 1.2;
+  --text-card-title--font-weight: var(--font-weight-strong); /* 550 */
+  --text-card-title--letter-spacing: -0.005em;
+
+  --text-goal-title: 12.5px; /* goal screen title (branch, mono) — 550 */
+  --text-goal-title--line-height: 1.2;
+  --text-goal-title--font-weight: var(--font-weight-strong); /* 550 */
+  --text-goal-title--letter-spacing: 0;
+
+  --text-decision: 12.5px; /* inbox decision title — 550 (one focal weight, not 600) */
+  --text-decision--line-height: 1.2;
+  --text-decision--font-weight: var(--font-weight-strong); /* 550 */
+  --text-decision--letter-spacing: -0.005em;
+
+  --text-screen-title: 13px; /* screen title — 600, tight tracking */
+  --text-screen-title--line-height: 1.15;
+  --text-screen-title--font-weight: var(--font-weight-semibold); /* 600 */
+  --text-screen-title--letter-spacing: -0.01em;
+
+  --text-metric: 14px; /* metric number (Hub) — 550, tight */
+  --text-metric--line-height: 1; /* a single dense figure — no leading */
+  --text-metric--font-weight: var(--font-weight-strong); /* 550 */
+  --text-metric--letter-spacing: -0.01em;
+
+  --text-chip: 9.5px; /* status chip — mixed-case, read by COLOR first; its low
+                         x-height keeps it under any title beside it. */
+  --text-chip--line-height: 1;
+  --text-chip--font-weight: var(--font-weight-medium); /* 500 */
+  --text-chip--letter-spacing: 0.005em;
+
+  --text-phase: 9.5px; /* lifecycle-rail phase label — 9.5px, mixed-case, tight
+                          (distinct from the uppercase wide-tracked eyebrow); weight
+                          stays 400 so the active node can bump to 600 cleanly. */
+  --text-phase--line-height: 1;
+  --text-phase--letter-spacing: -0.01em;
 
   /* ── Radii (§4) — low and uniform; nothing pill-shaped. ────────────────── */
   --radius-control: 6px; /* buttons, segmented controls */
@@ -185,6 +234,9 @@
     background-color: var(--color-surface-canvas);
     color: var(--color-ink);
     font-family: var(--font-sans);
+    /* The slight negative tracking the compressed UI inherits (§3 "slight negative
+       tracking"); eyebrows override to +0.08em, titles to −0.01em via their roles. */
+    letter-spacing: -0.005em;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
   }
