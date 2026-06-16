@@ -6,14 +6,27 @@
 // `AwaitingText` (the safe superset — never synthesize a menu). Hub/Project (no
 // inhabiting run) → `OrchestratorDirective` (affordances only, no free-text send).
 
-import type { AgentRole, AwaitingKind, RunState } from "@orc/protocol";
+import type { AgentRole, AwaitingKind, PromptAnswer, RunState } from "@orc/protocol";
 
 /** The Live→Stopped edge — present on `WorkerLive`/`Stalled` only. */
 export type Halt = { control: "Halt" };
 const HALT: Halt = { control: "Halt" };
 
-/** A typed answer affordance for a Permission/Menu await (the `AnswerPrompt` modality). */
-export type AnswerOption = { answer: "Approve" } | { answer: "Deny" } | { answer: "Choice" };
+/**
+ * A typed answer affordance for a Permission/Menu await (the `AnswerPrompt`
+ * modality). It carries the **enumerated** `PromptAnswer` the `Composer` fires
+ * (`Approve`/`Deny`, or a `Choice{index}` menu pick) paired with the button
+ * `label` — never a tag-only `Choice` that can't name a menu index. The View
+ * renders one button per `AnswerOption`; it never synthesizes a free-text box
+ * for a choice modality, nor fabricates options that aren't on the wire.
+ */
+export type AnswerOption = { label: string; answer: PromptAnswer };
+
+/** Permission is fully derivable client-side → the two enumerated answers. */
+const PERMISSION_ANSWERS: readonly AnswerOption[] = [
+  { label: "Approve", answer: { answer: "Approve" } },
+  { label: "Deny", answer: { answer: "Deny" } },
+];
 
 export type ComposerState =
   // Hub/Project — no agent, no free-text send; orchestration affordances only.
@@ -74,9 +87,13 @@ function awaitingComposer(kind: AwaitingKind | null): ComposerState {
   if (kind === null) return { state: "AwaitingText", send: "SendPrompt" };
   switch (kind) {
     case "Permission":
-      return { state: "AwaitingChoice", answers: [{ answer: "Approve" }, { answer: "Deny" }] };
+      return { state: "AwaitingChoice", answers: PERMISSION_ANSWERS };
     case "Menu":
-      return { state: "AwaitingChoice", answers: [{ answer: "Choice" }] };
+      // The wire carries only the `AwaitingKind`, not the menu's actual options
+      // (BF-1, escalated — not faked). The arm models the Menu shape with NO
+      // fabricated choices; it does NOT degrade to a free-text box into a menu.
+      // `answers` populates once the await fact surfaces the menu options.
+      return { state: "AwaitingChoice", answers: [] };
     case "Question":
       return { state: "AwaitingText", send: "SendPrompt" };
     case "Unknown":

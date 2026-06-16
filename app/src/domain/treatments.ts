@@ -39,23 +39,27 @@ const RUN_STATE_TREATMENT = {
 export type StatusChip = { label: string; treatment: Treatment };
 
 export function statusToChip(status: DomainStatus): StatusChip {
+  // Labels are display-cased (title case, not UPPERCASE): a status chip is read by
+  // color first; mixed case keeps its x-height below a title's so the badge stays
+  // subordinate to the title beside it (uppercase caps-height = font-size, which
+  // makes a tiny badge read as tall as a larger mixed-case title).
   switch (status.status) {
     case "Building":
-      return { label: "BUILDING", treatment: "status-building" };
+      return { label: "Building", treatment: "status-building" };
     case "Reviewing":
-      return { label: `REVIEWING · R${status.round}`, treatment: "status-reviewing" };
+      return { label: `Reviewing · R${status.round}`, treatment: "status-reviewing" };
     case "Question":
-      return { label: "QUESTION", treatment: "status-question" };
+      return { label: "Question", treatment: "status-question" };
     case "Blocked":
-      return { label: "BLOCKED", treatment: "status-blocked" };
+      return { label: "Blocked", treatment: "status-blocked" };
     case "Resolving":
-      return { label: "RESOLVING", treatment: "status-resolving" };
+      return { label: "Resolving", treatment: "status-resolving" };
     case "Pending":
-      return { label: "PENDING", treatment: "status-pending" };
+      return { label: "Pending", treatment: "status-pending" };
     case "Paused":
-      return { label: "PAUSED", treatment: "status-paused" };
+      return { label: "Paused", treatment: "status-paused" };
     case "Done":
-      return { label: "DONE", treatment: "status-done" };
+      return { label: "Done", treatment: "status-done" };
     default: {
       const _never: never = status;
       return _never;

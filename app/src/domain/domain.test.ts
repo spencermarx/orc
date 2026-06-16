@@ -63,10 +63,10 @@ describe("treatments", () => {
 
   it("statusToChip is round-bearing and every treatment is a real role", () => {
     expect(statusToChip({ status: "Reviewing", round: 2 })).toEqual({
-      label: "REVIEWING · R2",
+      label: "Reviewing · R2",
       treatment: "status-reviewing",
     });
-    expect(statusToChip({ status: "Building" }).label).toBe("BUILDING");
+    expect(statusToChip({ status: "Building" }).label).toBe("Building");
     for (const chip of [
       statusToChip({ status: "Building" }),
       statusToChip({ status: "Reviewing", round: 1 }),
@@ -168,13 +168,20 @@ describe("composerStateFor", () => {
 
   it("splits the await modality — typed answers vs free text vs the Unknown/null default", () => {
     const permission = composerStateFor("Awaiting", "Permission", worker, true);
+    // Permission carries enumerated `{label, answer: PromptAnswer}` pairs — each a
+    // real `PromptAnswer` the Composer fires via `AnswerPrompt`, not a tag-only Choice.
     expect(permission).toEqual({
       state: "AwaitingChoice",
-      answers: [{ answer: "Approve" }, { answer: "Deny" }],
+      answers: [
+        { label: "Approve", answer: { answer: "Approve" } },
+        { label: "Deny", answer: { answer: "Deny" } },
+      ],
     });
+    // Menu options are NOT on the wire (BF-1) — the arm models the Menu shape with
+    // NO fabricated choices; it never degrades to free-text into a menu.
     expect(composerStateFor("Awaiting", "Menu", worker, true)).toEqual({
       state: "AwaitingChoice",
-      answers: [{ answer: "Choice" }],
+      answers: [],
     });
     expect(composerStateFor("Awaiting", "Question", worker, true).state).toBe("AwaitingText");
     // Unknown and a null gap (the kind hasn't landed) both fall to the safe AwaitingText superset.
