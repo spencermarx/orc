@@ -83,9 +83,12 @@ describe("four-layer boundaries (dependency-cruiser)", () => {
 
   it("keeps the real src/ tree clean under the production gate", async () => {
     const output = await cruiseFixtures(["src/domain", "src/gateway", "src/hooks", "src/view"]);
-    const realViolations = output.summary.violations.filter(
-      (v) => !v.from.includes("__fixtures__"),
-    );
+    // Mirror the production `exclude`: `__fixtures__`, `*.stories.tsx`, and tests
+    // are dev/test scaffolding (a story MAY call domain *values* to build fixtures
+    // — `statusToChip`/`railNodeStates`/`costFigureLabel` — while shipped
+    // components stay type-only). Only the real, shipped modules must be clean.
+    const SCAFFOLDING = /__fixtures__|\.stories\.tsx$|\.test\.tsx?$/;
+    const realViolations = output.summary.violations.filter((v) => !SCAFFOLDING.test(v.from));
     expect(realViolations).toHaveLength(0);
   });
 });
