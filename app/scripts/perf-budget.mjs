@@ -18,7 +18,7 @@ const distAssets = fileURLToPath(new URL("../dist/assets", import.meta.url));
 // over the change-1 baseline; they flag a regression, not today's size.
 const BUDGETS = {
   cssGzipKb: 12, // the @theme token layer + generated utilities
-  jsGzipKb: 90, // react + app shell + cva + lucide (tree-shaken)
+  jsGzipKb: 140, // react + app shell + cva + lucide + TanStack Router (4a; board-justified)
   fontsRawKb: 600, // self-hosted Inter + JetBrains Mono woff2 subsets
 };
 

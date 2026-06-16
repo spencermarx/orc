@@ -6,14 +6,20 @@
 
 ## Recorded ceilings (the design-system / tooling layer)
 
-| Asset | Measure | Change-1 baseline | Ceiling |
-|-------|---------|-------------------|---------|
-| CSS (`@theme` tokens + generated utilities) | gzip | ~6.2 kB | **12 kB** |
-| JS (app shell + `cva` + `lucide-react`, tree-shaken) | gzip | ~61 kB | **90 kB** |
-| Fonts (self-hosted Inter + JetBrains Mono `woff2` subsets) | raw | ~296 kB | **600 kB** |
+| Asset | Measure | Change-1 baseline | 4a actual | Ceiling |
+|-------|---------|-------------------|-----------|---------|
+| CSS (`@theme` tokens + generated utilities) | gzip | ~6.2 kB | ~10.3 kB | **12 kB** |
+| JS (app shell + `cva` + `lucide-react` + TanStack Router, tree-shaken) | gzip | ~61 kB | ~122 kB | **140 kB** |
+| Fonts (self-hosted Inter + JetBrains Mono `woff2` subsets) | raw | ~296 kB | ~296 kB | **600 kB** |
 
-The ceilings carry generous headroom over the change-1 baseline — they exist to flag a regression (an
-accidental whole-icon-set import, a CDN font, a utility explosion), not to pin today's exact size.
+The ceilings carry generous headroom — they exist to flag a regression (an accidental whole-icon-set
+import, a CDN font, a utility explosion), not to pin today's exact size.
+
+**Change 4a raised the JS ceiling 90 → 140 kB.** The structural shell adds the one board-justified runtime
+dependency, **TanStack Router** (a real route tree the SPA needs — the opposite of the cut TanStack
+*Query*; see `add-frontend-shell-routing` + ADR-021), which adds ~30 kB gzip. This is the honest new floor a
+justified dependency establishes, recorded here rather than worked around. The app remains a single bundle
+(route mains are placeholders); route-split chunk budgets, if needed, arrive when the Phase-5 screens land.
 
 ## Recorded decision — hand-port, do not generate
 
