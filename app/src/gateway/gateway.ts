@@ -2,8 +2,10 @@
 // `useSyncExternalStore` shape, **zero React, zero `@tanstack`**). It owns the real
 // socket, the multi-`(project, topic)` subscription manager (ref-counted, demuxed),
 // reconnect-with-resume, query issuance for the seed, and the typed connection
-// status; the change-3 hooks adapt this observable into TanStack/Zustand. The fold
-// itself is the pure reducer in `fold.ts`.
+// status; the change-3 hooks bridge this observable into React via
+// `useSyncExternalStore` (TanStack/Zustand were CUT — the gateway already IS the
+// store + fan-out + resume; see ADR-019). The fold itself is the pure reducer in
+// `fold.ts`.
 
 import type {
   Command,

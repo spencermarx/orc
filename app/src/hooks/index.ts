@@ -1,8 +1,38 @@
 // Layer: hooks — the React state-binding layer (view ⇄ domain/gateway glue).
 //
-// BOUNDARY: `hooks/**` may use `react`, `@tanstack/*`, the gateway, and domain
-// logic; it owns subscriptions and derived state and exposes plain view-models to
-// the `view/` layer. No JSX/rendering here. Populated in changes 2–3.
-//
-// Seed export so the folder is non-empty and the path alias resolves.
-export const HOOKS_LAYER = "hooks" as const;
+// BOUNDARY: `hooks/**` may use `react`, the gateway, and domain logic; it owns
+// subscriptions + derived state and exposes plain view-models to the `view/` layer.
+// **No JSX/rendering of UI here** (the `GatewayProvider` is the lone context wiring),
+// and **no `@tanstack/*` / `zustand`** — the gateway IS the store + fan-out +
+// reconnect-resume, bridged via `useSyncExternalStore`. No non-trivial computation in
+// hook bodies: every derivation delegates to `domain/` or the ANSI parser.
+
+// The composition-root wiring + the one bridge.
+export { GatewayProvider, useGateway } from "./gateway-context";
+export { useProjection } from "./use-projection";
+
+// Mount-scoped subscription + the typed connection status.
+export { useTopic } from "./use-topic";
+export { useConnection } from "./use-connection";
+
+// Command intent (ULID-per-intent) + the read-your-writes outcome surface.
+export { useCommand, useCommandResult, type UseCommand } from "./use-command";
+
+// The pure ANSI/alt-screen parser (the `frontend-stream-parser` module).
+export {
+  createCarry,
+  feed,
+  render,
+  parseAll,
+  MAX_LINES,
+  type Carry,
+  type ParseOutput,
+} from "./ansi/parser";
+
+// The view-model hooks (all return data, no JSX).
+export { useAgentStream, type AgentStream } from "./use-agent-stream";
+export { useComposerState } from "./use-composer-state";
+export { useDockSource } from "./use-dock-source";
+export { useWarLog } from "./use-war-log";
+export { useInbox, type InboxView } from "./use-inbox";
+export { useBeadCard } from "./use-bead-card";
