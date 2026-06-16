@@ -17,12 +17,13 @@ competing source.
 | [008](ADR-008-anti-slop-typed-primitives.md) | Anti-slop as enforceable typed primitives | **Accepted** | `frontend-architecture-enforcement` (Phase 4 ch.1 — lint tier + cva vocab live, CI-gated; typed-primitive/visual-regression components extend in ch.3) |
 | [009](ADR-009-shared-core-two-shells.md) | Shared core + two responsive shells | Proposed | shell (Phase 4 ch.4) |
 | [010](ADR-010-backend-language-rust.md) | Backend language = Rust | **Accepted** | `workspace-foundation` |
-| [011](ADR-011-wire-resume-monotonic-sequence.md) | Wire reconnect/resume + monotonic sequence | **Accepted** | `wire-protocol` (per-`(project, topic)` end to end since `add-restart-and-resume-continuity`) |
-| [012](ADR-012-layered-react-storybook-first.md) | Layered React + Storybook-first | Proposed | `frontend-architecture-enforcement` (Phase 4 ch.1 — four-layer dep-cruiser boundaries live, fixture-proven; Storybook-first + populated layers in ch.2–3) |
+| [011](ADR-011-wire-resume-monotonic-sequence.md) | Wire reconnect/resume + monotonic sequence | **Accepted** | `wire-protocol` (per-`(project, topic)` end to end; client half — the gateway fold/gap-detection/`Resync`/resume — realized Phase 4 ch.2 in `frontend-gateway`) |
+| [012](ADR-012-layered-react-storybook-first.md) | Layered React + Storybook-first | Proposed | `frontend-architecture-enforcement` (Phase 4 ch.1 — boundaries live; ch.2 populated the `frontend-domain` + `frontend-gateway` layers; Storybook-first + primitives in ch.3) |
 | [013](ADR-013-per-harness-strategies-tmux-lifecycle.md) | Per-harness state strategies + tmux lifecycle | **Accepted** | `agent-test-harness` |
 | [014](ADR-014-direct-cutover-no-v1-survivors.md) | Direct-cutover + no-v1-survivors gate | **Accepted** | `clean-slate-cutover` |
 | [015](ADR-015-co-planning-board-state-machine.md) | The co-planning Architecture Board state machine | **Accepted** | `co-planning-board` (Phase 3b) |
 | [016](ADR-016-two-tier-design-tokens.md) | Two-tier dark-only design tokens (structural green-discipline) | **Accepted** | `design-tokens` (Phase 4 ch.1 — hand-port, parity-gated; light theme Phase 8) |
+| [017](ADR-017-gateway-framework-agnostic-observable.md) | Gateway as a framework-agnostic observable (the WS→hook seam) | **Accepted** | `frontend-gateway` (Phase 4 ch.2 — headless `subscribe`/`getSnapshot` over the pure fold; TanStack/Zustand enter only in ch.3 hooks) |
 
 Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
 their specs are implemented and verified (see the change `tasks.md` §7). Phase 2 accepted ADR-001 and
@@ -65,3 +66,16 @@ components extend in change 3), and **seeded ADR-012** (the four-layer `dependen
 are live and fixture-proven — Storybook-first verification follows with the primitives, so it stays
 *Proposed*). The full deferral ledger lives in
 [`docs/frontend/anti-slop-register.md`](../frontend/anti-slop-register.md).
+
+**Phase 4 change 2 (the headless half)** — the archived
+[`add-frontend-domain-and-gateway`](../../openspec/changes/archive/2026-06-15-add-frontend-domain-and-gateway/proposal.md)
+change landed two new capabilities ([`frontend-domain`](../../openspec/specs/frontend-domain/spec.md),
+[`frontend-gateway`](../../openspec/specs/frontend-gateway/spec.md)): the pure-TS Domain layer (total
+functions over the closed wire enums, each exhaustive so a new variant is a compile error; treatments are
+generated `ColorRole` tokens drift-gated against `@theme`) and the anti-corruption gateway (the real WS
+transport, the pure Snapshot/Delta fold with `Seq` gap-detection + `Resync` + the per-run `AwaitingKind`
+fold + the `caused_by` → War-Log projection, exposed as a framework-agnostic observable). It **accepts the
+new ADR-017** (gateway = headless observable; TanStack/Zustand only in change-3 hooks), **populates the
+ADR-012 domain+gateway layers** (still *Proposed* pending Storybook), and **realizes the client half of
+ADR-011** (the gateway is now the wire-resume consumer). The Phase-0 `ws-client.ts`/`useDaemon.ts` were
+deleted in a direct cutover; the walking-skeleton e2e now proves the real gateway transport.

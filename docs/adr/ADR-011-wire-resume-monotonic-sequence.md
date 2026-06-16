@@ -46,5 +46,19 @@ Two additions close the deployed silent-drop gap and give the War Log attributio
   "wait for the full `caused_by` set" (no honest terminator). Autonomous/liveness/agent-output events
   carry `null`.
 
+## Realization (Phase 4 change 2 — the client consumer — `add-frontend-domain-and-gateway`)
+The frontend gateway is now the **client half** of this contract (see
+[`frontend-gateway`](../../openspec/specs/frontend-gateway/spec.md)). A **pure fold reducer**
+(`fold(state, ServerMessage) → {state, outbound}`) seeds from `QueryResult` and folds ordered
+`Delta.event` per `(project, topic)` with client-side **`Seq` gap-detection** (a jump re-`Subscribe`s
+from the last cursor as an `outbound` effect — the gap is never silently absorbed), handles
+**`Resync`** per the topic's durability (**`Fleet`** re-`Subscribe`s and replays; **`AgentStream`** shows
+the honest reconnected seam on its bounded ring), and projects `Delta.caused_by` into a **War-Log**
+(provenance grouping by `CorrelationId`, **not** a read-your-writes contract — that stays the synchronous
+`CommandResult`). The transport resumes from the **in-memory cursor** across a socket drop and cold-loads
+on page reload (the daemon Snapshot is authoritative; no client cursor persistence). Proven two-tier: the
+reducer over synthetic frames + the real socket against the real `fake-agent` daemon at node level
+(forced drop → reconnect → resume).
+
 > OpenSpec specs are the canonical decision record. This ADR is supplementary and links to the
 > authoritative spec; it does not restate it as a competing source of truth.
