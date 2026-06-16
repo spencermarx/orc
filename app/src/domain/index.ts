@@ -62,3 +62,8 @@ export { newIdempotencyKey, isIdempotencyKey } from "./idempotency";
 // Branded chrome label + the relabelable-noun union (the relabel MAP is the gateway's).
 export type { ChromeLabel, ChromeTerm } from "./chrome";
 export { chromeLabel } from "./chrome";
+
+// The canonical node hierarchy + the breadcrumb canonical-path model (the route tree
+// mirrors it; the breadcrumb = canonical ancestor path of the current node).
+export type { NodeLocation, NodeKind, Crumb } from "./navigation";
+export { canonicalChain, canonicalCrumbs } from "./navigation";

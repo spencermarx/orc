@@ -11,6 +11,25 @@
 export { GatewayProvider, useGateway } from "./gateway-context";
 export { useProjection } from "./use-projection";
 
+// The shell store (ephemeral UI-chrome state — `useSyncExternalStore`, NOT Zustand).
+export {
+  ShellStore,
+  ShellStoreProvider,
+  useShellStore,
+  useShellState,
+  useShellDispatch,
+  reduceShell,
+  INITIAL_SHELL_STATE,
+  type ShellState,
+  type ShellAction,
+  type BeadView,
+  type Toast,
+} from "./shell-store";
+
+// The shell selectors — the matchMedia viewport + the canonical breadcrumb VM.
+export { useViewport, DESKTOP_QUERY, type Viewport } from "./use-viewport";
+export { useBreadcrumbs, type BreadcrumbVM, type BreadcrumbSegment } from "./use-breadcrumbs";
+
 // Mount-scoped subscription + the typed connection status.
 export { useTopic } from "./use-topic";
 export { useConnection } from "./use-connection";
