@@ -34,7 +34,7 @@ export type { ComposerState, AnswerOption, Halt } from "./composer";
 export { composerStateFor } from "./composer";
 
 // DockSource + roster/reach derivations.
-export type { DockSource, ConversationalRole, BeadMergeState } from "./dock";
+export type { DockSource, ConversationalRole, BeadMergeState, MergeStateTag } from "./dock";
 export {
   dockSourceFor,
   inhabitantOf,
@@ -42,7 +42,15 @@ export {
   isConversationalRole,
   reachTarget,
   beadMergeState,
+  mergeStateTag,
 } from "./dock";
+
+// Pure selectors over the seeded query-results map (roster/beads/inbox/cost slices).
+export type { QueryResults } from "./queries";
+export { rosterFrom, beadsFrom, inboxFrom, beadForRun, costFigureFor } from "./queries";
+
+// Compact relative-age formatter (the bead-card footer).
+export { formatAge } from "./age";
 
 // Lifecycle-rail node-state.
 export type { RailNode, RailNodeState } from "./rail";

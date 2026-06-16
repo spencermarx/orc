@@ -14,6 +14,8 @@ import type {
   RunState,
 } from "@orc/protocol";
 
+import type { Treatment } from "./treatments";
+
 /** Roles that inhabit a conversational transcript (RootOrc/ProjectOrc are never launched). */
 export type ConversationalRole = Exclude<AgentRole, "RootOrc" | "ProjectOrc">;
 
@@ -81,4 +83,24 @@ export function beadMergeState(bead: BeadView, roster: readonly RosterEntry[]): 
       r.run_state !== "Dead",
   );
   return resolver ? "Resolving" : "Conflicting";
+}
+
+/** A resolved conflict-resolver tag (label + role color) — `null` when no merge is in flight. */
+export type MergeStateTag = { label: string; treatment: Treatment };
+
+export function mergeStateTag(state: BeadMergeState): MergeStateTag | null {
+  switch (state) {
+    case "None":
+      return null;
+    case "Conflicting":
+      return { label: "Conflict", treatment: "status-blocked" };
+    case "Resolving":
+      return { label: "Resolving", treatment: "status-resolving" };
+    case "Settled":
+      return { label: "Merged", treatment: "status-done" };
+    default: {
+      const _never: never = state;
+      return _never;
+    }
+  }
 }
