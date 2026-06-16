@@ -1,0 +1,161 @@
+// Status → treatment maps: total functions over the closed wire enums, each
+// exhaustive so **adding a wire enum variant is a compile error here** (the
+// frontend analogue of the backend's exhaustive `match`). A `Treatment` is a
+// role-token identifier (a `ColorRole` generated from `styles.css` `@theme`) —
+// never a raw Tailwind class, never the lossy 4-tone chip key. The View layer
+// (change 3) resolves a role → utility classes and may bucket to a chip tone;
+// the `domain ⊀ view` boundary holds because the shared vocabulary is `@theme`.
+
+import type {
+  CommandOutcome,
+  ConditionCause,
+  ConditionKind,
+  CostFigure,
+  DomainStatus,
+  Harness,
+  InboxEntry,
+  RunState,
+} from "@orc/protocol";
+
+import type { ColorRole } from "./color-roles.generated";
+
+/** A Domain treatment is exactly a generated `@theme` role token (drift-gated). */
+export type Treatment = ColorRole;
+
+// ── RunState → liveness treatment (bare string-union → `satisfies Record`). ───
+// Stalled ≠ Dead ≠ Idle: the precise role survives (not collapsed to one "danger").
+export const runStateToTreatment = (run: RunState): Treatment => RUN_STATE_TREATMENT[run];
+
+const RUN_STATE_TREATMENT = {
+  Idle: "state-idle",
+  Working: "state-working",
+  Awaiting: "state-awaiting",
+  Stalled: "state-stalled",
+  Dead: "state-dead",
+} as const satisfies Record<RunState, Treatment>;
+
+// ── DomainStatus → chip (round-bearing). Discriminated union → exhaustive
+// `switch` + `never` default; `Reviewing{round}` renders "REVIEWING · R2". ─────
+export type StatusChip = { label: string; treatment: Treatment };
+
+export function statusToChip(status: DomainStatus): StatusChip {
+  switch (status.status) {
+    case "Building":
+      return { label: "BUILDING", treatment: "status-building" };
+    case "Reviewing":
+      return { label: `REVIEWING · R${status.round}`, treatment: "status-reviewing" };
+    case "Question":
+      return { label: "QUESTION", treatment: "status-question" };
+    case "Blocked":
+      return { label: "BLOCKED", treatment: "status-blocked" };
+    case "Resolving":
+      return { label: "RESOLVING", treatment: "status-resolving" };
+    case "Pending":
+      return { label: "PENDING", treatment: "status-pending" };
+    case "Paused":
+      return { label: "PAUSED", treatment: "status-paused" };
+    case "Done":
+      return { label: "DONE", treatment: "status-done" };
+    default: {
+      const _never: never = status;
+      return _never;
+    }
+  }
+}
+
+// ── Inbox severity. Total over the 10 `ConditionKind`; the `Escalation` arm
+// branches on `cause` (a budget escalation is FYI, others are needs-you). It is
+// the presentation enrichment and SHALL agree with `InboxEntry.needs_you`. ─────
+export type InboxSeverity = "NeedsYou" | "Fyi" | "Ack";
+
+const INBOX_SEVERITY = {
+  PlanReview: () => "NeedsYou",
+  Question: () => "NeedsYou",
+  Blocked: () => "NeedsYou",
+  GoalReview: () => "NeedsYou",
+  Delivery: () => "NeedsYou",
+  // The load-bearing branch: a budget-capped escalation is informational (the
+  // circuit-breaker already paused dispatch); every other escalation needs you.
+  Escalation: (cause: ConditionCause | null) => (cause === "Budget" ? "Fyi" : "NeedsYou"),
+  PlanInvalidated: () => "Fyi",
+  Capacity: () => "Fyi",
+  BudgetAlert: () => "Fyi",
+  GoalComplete: () => "Ack",
+} as const satisfies Record<ConditionKind, (cause: ConditionCause | null) => InboxSeverity>;
+
+export function inboxSeverity(kind: ConditionKind, cause: ConditionCause | null): InboxSeverity {
+  return INBOX_SEVERITY[kind](cause);
+}
+
+export const inboxSeverityTreatment = (severity: InboxSeverity): Treatment =>
+  INBOX_SEVERITY_TREATMENT[severity];
+
+const INBOX_SEVERITY_TREATMENT = {
+  NeedsYou: "cond-needs-you",
+  Fyi: "cond-fyi",
+  Ack: "cond-ack",
+} as const satisfies Record<InboxSeverity, Treatment>;
+
+/** The "Needs you" rollup — items whose presentation severity demands attention. */
+export function needsYouCount(entries: readonly InboxEntry[]): number {
+  return entries.filter(
+    (e) => inboxSeverity(e.condition.kind, e.condition.cause) === "NeedsYou",
+  ).length;
+}
+
+// ── Cost honesty. Discriminated on `availability` → exhaustive `switch`; the
+// `Unavailable` arm names the harness ("no telemetry · ‹harness›"), never $0. ──
+export type CostLabel = { label: string; treatment: Treatment };
+
+export function costFigureLabel(figure: CostFigure, harness: Harness): CostLabel {
+  switch (figure.availability) {
+    case "Known":
+      return { label: `$${figure.cost_usd.toFixed(2)}`, treatment: "cost-known" };
+    case "Estimated":
+      return { label: `~$${figure.cost_usd.toFixed(2)}`, treatment: "cost-estimated" };
+    case "Unavailable":
+      return { label: `no telemetry · ${harness}`, treatment: "cost-unavailable" };
+    default: {
+      const _never: never = figure;
+      return _never;
+    }
+  }
+}
+
+// ── Command outcome. Discriminated on `outcome` → exhaustive `switch`. Applied/
+// Duplicate are silent (read-your-writes already succeeded); Rejected surfaces an
+// inline error carrying its reason. ──────────────────────────────────────────
+export type CommandOutcomeTreatment =
+  | { kind: "Silent" }
+  | { kind: "Error"; reason: string; treatment: Treatment };
+
+export function commandOutcomeTreatment(outcome: CommandOutcome): CommandOutcomeTreatment {
+  switch (outcome.outcome) {
+    case "Applied":
+    case "Duplicate":
+      return { kind: "Silent" };
+    case "Rejected":
+      return { kind: "Error", reason: outcome.reason, treatment: "status-blocked" };
+    default: {
+      const _never: never = outcome;
+      return _never;
+    }
+  }
+}
+
+/** Every treatment the maps can emit — the token-existence gate iterates this. */
+export const ALL_TREATMENTS: readonly Treatment[] = [
+  ...Object.values(RUN_STATE_TREATMENT),
+  ...Object.values(INBOX_SEVERITY_TREATMENT),
+  "status-building",
+  "status-reviewing",
+  "status-question",
+  "status-blocked",
+  "status-resolving",
+  "status-pending",
+  "status-paused",
+  "status-done",
+  "cost-known",
+  "cost-estimated",
+  "cost-unavailable",
+];

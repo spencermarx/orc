@@ -1,13 +1,56 @@
 // Layer: domain — the headless, pure-TS core.
 //
 // BOUNDARY (dependency-cruiser-enforced): `domain/**` MUST NOT import `react`,
-// `@tanstack/*`, or `gateway/**`. It is plain TypeScript — branded primitives,
-// status→treatment maps, lifecycle/condition logic — testable with zero I/O and
-// zero framework coupling. The status→treatment maps that bind wire enums to the
-// `--color-*` tokens (via `satisfies Record<Enum, Token>`) land here in change 2.
-//
-// Seed export so the folder is non-empty and the path alias resolves; populated
-// in change 2.
+// `@tanstack/*`, or `gateway/**`. It imports the `@orc/protocol` wire *types*
+// directly (no parallel DTO hierarchy) and is plain TypeScript — total functions
+// over the closed wire enums, each exhaustive so a new wire variant is a compile
+// error here. Testable with zero I/O and zero framework coupling.
 
-/** A design-token name from the semantic `--color-*` role tier (`styles.css`). */
-export type ColorToken = `--color-${string}`;
+// The generated `@theme` role vocabulary (drift-gated) the `Treatment` type rides.
+export type { ColorRole } from "./color-roles.generated";
+export { COLOR_ROLES } from "./color-roles.generated";
+
+// Status → treatment maps (role-token identifiers, never raw classes).
+export type {
+  Treatment,
+  StatusChip,
+  InboxSeverity,
+  CostLabel,
+  CommandOutcomeTreatment,
+} from "./treatments";
+export {
+  runStateToTreatment,
+  statusToChip,
+  inboxSeverity,
+  inboxSeverityTreatment,
+  needsYouCount,
+  costFigureLabel,
+  commandOutcomeTreatment,
+  ALL_TREATMENTS,
+} from "./treatments";
+
+// ComposerState union + derivation (the SendPrompt-vs-AnswerPrompt split).
+export type { ComposerState, AnswerOption, Halt } from "./composer";
+export { composerStateFor } from "./composer";
+
+// DockSource + roster/reach derivations.
+export type { DockSource, ConversationalRole, BeadMergeState } from "./dock";
+export {
+  dockSourceFor,
+  inhabitantOf,
+  entityRefEq,
+  isConversationalRole,
+  reachTarget,
+  beadMergeState,
+} from "./dock";
+
+// Lifecycle-rail node-state.
+export type { RailNode, RailNodeState } from "./rail";
+export { railNodeStates } from "./rail";
+
+// Idempotency-key rule.
+export { newIdempotencyKey, isIdempotencyKey } from "./idempotency";
+
+// Branded chrome label + the relabelable-noun union (the relabel MAP is the gateway's).
+export type { ChromeLabel, ChromeTerm } from "./chrome";
+export { chromeLabel } from "./chrome";
