@@ -26,6 +26,7 @@ competing source.
 | [017](ADR-017-gateway-framework-agnostic-observable.md) | Gateway as a framework-agnostic observable (the WS→hook seam) | **Accepted** | `frontend-gateway` (Phase 4 ch.2 — headless `subscribe`/`getSnapshot` over the pure fold; its "TanStack/Zustand in ch.3 hooks" forward claim is **superseded by ADR-019**) |
 | [018](ADR-018-typography-roles-text-primitive.md) | Centralized typography — `@theme` type-role tokens + a `Text` primitive | **Accepted** | `frontend-view-primitives` + `design-tokens` (Phase 4 ch.3a — paired `--text-*` roles, `cn()` font-size registration, the `Text` role primitive) |
 | [019](ADR-019-tanstack-cut-usesyncexternalstore-bridge.md) | TanStack/Zustand cut — the gateway is the store; `useSyncExternalStore` is the bridge | **Accepted** | `frontend-hooks-bridge` + `frontend-stream-parser` (Phase 4 ch.3b — the React binding layer + the hooks-owned ANSI parser; zero new runtime deps) |
+| [020](ADR-020-hand-rolled-deterministic-dag-layout.md) | Hand-rolled deterministic DAG layout (hooks-owned pure module) — buy nothing | **Accepted** | `frontend-dependency-graph` (Phase 4 ch.3c — longest-path + centerline-mirror + bezier, golden-snapshot-deterministic; the join-skew contract; zero new deps) |
 
 Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
 their specs are implemented and verified (see the change `tasks.md` §7). Phase 2 accepted ADR-001 and
@@ -96,3 +97,20 @@ Zustand are **cut**: the gateway already IS the store + fan-out + reconnect-resu
 `useSyncExternalStore`, zero new runtime deps), **superseding ADR-017's** forward claim that those
 libraries would enter in the change-3 hooks. The escalated BF-3 (no War-Log cold-seed query) is homed to
 the Phase-5 backend predecessor sweep.
+
+**Phase 4 change 3c (the dependency-graph DAG)** — the
+[`add-frontend-dependency-graph`](../../openspec/changes/archive/) change landed one new capability
+([`frontend-dependency-graph`](../../openspec/specs/frontend-dependency-graph/spec.md)): the §17.2 symmetric
+DAG as three artifacts on the deployed four layers — a hand-rolled deterministic pure layout module
+(`hooks/dag/layout.ts`: longest-path depth ranking + a cycle guard, centerline-mirror within-layer ordering,
+cubic-bezier edges, a `horizontal|vertical` axis-swap), the `useDependencyGraph` hook (joining
+`Dependencies` + `Beads` with the two-topic **join-skew contract** — placeholder nodes + held edges, never a
+dropped edge / undefined status / NaN), and a props-only SVG `<DependencyGraph>` (status on the border only,
+neutral-seam edges, real-DOM legend, focusable nodes). It **accepts the new ADR-020** (hand-roll vs buy: a
+graph-layout library would be overridden at its crossing-minimization core — the impedance-mismatch
+anti-pattern — so a ~250-line dependency-free pure module is the right call; placement is hooks-owned
+*presentation-derivation*, not `domain/`), proven by golden-layout snapshots + eight Storybook
+visual-regression baselines + axe, with **zero new runtime dependencies**. No backend touched. The 90°
+rotation ships as a layout parameter; the breakpoint→orientation wiring (change-4), the node→router jump,
+the bento⇄graph toggle + bead-bento grid, and the dependency-aware bead picker (all Phase-5) are homed in
+the durable phase-4 plan ledger.
