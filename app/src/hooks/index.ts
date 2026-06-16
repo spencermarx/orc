@@ -36,3 +36,23 @@ export { useDockSource } from "./use-dock-source";
 export { useWarLog } from "./use-war-log";
 export { useInbox, type InboxView } from "./use-inbox";
 export { useBeadCard } from "./use-bead-card";
+export {
+  useDependencyGraph,
+  buildDependencyGraphVM,
+  type UseDependencyGraph,
+  type UseDependencyGraphOptions,
+} from "./use-dependency-graph";
+
+// The pure DAG layout (the §17.2 `frontend-dependency-graph` slot-math module).
+export {
+  layout,
+  DEFAULT_SPACING,
+  type Orientation,
+  type DagNode,
+  type DagEdge,
+  type LayoutSpacing,
+  type LayoutOptions,
+  type PlacedNode,
+  type PlacedEdge,
+  type PositionedGraph,
+} from "./dag/layout";
