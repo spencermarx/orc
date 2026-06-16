@@ -12,6 +12,8 @@ import { composerStateFor, costFigureLabel, inboxSeverity, inboxSeverityTreatmen
 import { treatmentToTone } from "../roles";
 import { BeadCard } from "./BeadCard";
 import { Composer } from "./Composer";
+import { DependencyGraph } from "./DependencyGraph";
+import { DIAMOND_VM } from "./__fixtures__/dag-fixtures";
 import { CommandTrigger } from "./CommandTrigger";
 import { Dot } from "./Dot";
 import { InboxRow } from "./InboxRow";
@@ -78,6 +80,11 @@ describe("axe — no accessibility violations", () => {
         mergeTag={null}
       />,
     );
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it("the dependency-graph DAG (focusable nodes + legend)", async () => {
+    const { container } = render(<DependencyGraph {...DIAMOND_VM} />);
     expect(await axe(container)).toHaveNoViolations();
   });
 });
