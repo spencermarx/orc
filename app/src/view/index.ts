@@ -57,3 +57,13 @@ export {
   type BeadCardVM,
   type LabeledTreatment,
 } from "./components/BeadCard";
+
+// The §17.2 dependency-graph DAG (props-only; fed by the `useDependencyGraph` hook).
+export {
+  DependencyGraph,
+  type DependencyGraphProps,
+  type DependencyGraphVM,
+  type DependencyNodeVM,
+  type DependencyEdgeVM,
+  type LegendItemVM,
+} from "./components/DependencyGraph";
