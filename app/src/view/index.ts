@@ -1,9 +1,51 @@
 // Layer: view — presentational React + the typed design vocabulary.
 //
 // BOUNDARY (dependency-cruiser-enforced): `view/**` imports only domain *types*
-// (never domain logic, never the gateway, never `@tanstack/*`). Components are
-// pure functions of props; data arrives via `hooks/`. The cva variant vocabulary
-// (`view/variants/`) is the typed, React-free design config the change-3
-// primitives wear. Primitives themselves land in change 3 (R13: extract on 2nd
-// use), so this layer ships ZERO components now — only the vocabulary.
+// (never domain logic, never the gateway, never `@tanstack/*`/`zustand`).
+// Components are pure functions of props; data arrives via `hooks/` (3b). The cva
+// variant vocabulary (`view/variants/`) is the typed, React-free design config.
+//
+// This change (3a) lands the props-only primitive set the prototype repeats, plus
+// the Treatment→class resolvers (`roleClasses`/`treatmentToTone`), the glyph map,
+// and `cn()`. The ANSI parser, the bead-card molecule, and the Dock wiring are 3b.
+
+// The cva variant vocabulary (tones, surfaces).
 export * from "./variants";
+
+// className composition + the Treatment→class resolution (lives in view, not domain).
+export { cn } from "./cn";
+export { roleClasses, treatmentToTone, type RoleClasses } from "./roles";
+export { conditionGlyph } from "./glyphs";
+
+// The typography primitive — the single home for the semantic type roles.
+export { Text, type TextProps, type TextVariant } from "./components/Text";
+
+// Status atoms + surfaces.
+export { Icon, type IconProps } from "./components/Icon";
+export { Dot, type DotProps } from "./components/Dot";
+export { LiveNub, type LiveNubProps } from "./components/LiveNub";
+export { StatusChip, type StatusChipProps } from "./components/StatusChip";
+export { Surface, type SurfaceProps } from "./components/Surface";
+export { Card, type CardProps } from "./components/Card";
+export { MetricCell, type MetricCellProps } from "./components/MetricCell";
+
+// Buttons + orchestration affordances.
+export { Button, buttonVariants, type ButtonProps, type ButtonTone } from "./components/Button";
+
+// Inbox + lifecycle.
+export { InboxRow, type InboxRowProps } from "./components/InboxRow";
+export { LifecycleRail, type LifecycleRailProps } from "./components/LifecycleRail";
+
+// The Composer keystone + the transcript/terminal surfaces.
+export { Composer, type ComposerProps, type ComposerCallbacks } from "./components/Composer";
+export {
+  TerminalStream,
+  type TerminalStreamProps,
+  type StreamLine,
+  type StreamSegment,
+  type StreamEmphasis,
+  type StreamTone,
+  type StreamVariant,
+} from "./components/TerminalStream";
+export { CommandTrigger, type CommandTriggerProps } from "./components/CommandTrigger";
+export { TurnEntry, type TurnEntryProps, type TurnAuthor } from "./components/TurnEntry";
