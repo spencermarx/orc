@@ -250,9 +250,23 @@ decided, not open. (Where they touch §6 forks, the fork is now RESOLVED as belo
   surfaces. **Depth items to enumerate when their change scaffolds (homed, not floating):** change **4** must
   explicitly carry R9's UI half (React error boundaries, the daemon-disconnected degraded-shell rendering via
   `--color-shell-degraded`/`--color-seam-reconnect`, `Rejected`-toast placement, optimistic reconcile/rollback)
-  AND the R10 **scripted end-to-end browser lane** (with 3b proving the transport leg at node level); change
+  AND the R10 **scripted end-to-end browser lane** (with 3b proving the transport leg at node level) AND
+  **wiring the 3c DAG's `orientation` prop to the LayoutShell breakpoint** (3c shipped + golden-tested the
+  rotation *capability* in both orientations — `useDependencyGraph(goal, {orientation})`; the breakpoint→
+  orientation *binding* is change-4's, alongside the matchMedia-vs-container-query decision under R7); change
   **3b** inherits R14's terminal-stream virtualization/delta-render perf bound. Change 4 stays the hollowest
   point until scaffolded — board it then.
+- **Change-3c (`add-frontend-dependency-graph`) deferrals — homed (sweep 2026-06-16, archived).** The DAG
+  ships standalone (pure layout + hook + props-only SVG, golden-layout + VR tested). Its forward seams:
+  (a) **breakpoint→orientation wiring → change 4** (above — 3c emits the `orientation` parameter; the LayoutShell
+  feeds it); (b) **node→router jump → Phase-5 Goal screen** — 3c emits an `onSelectBead(beadId)` callback prop
+  (in scope, unit-tested as a stable seam), but the §17 Goal screen owns mounting the DAG and binding
+  `onSelectBead` to the breadcrumb-jump router (R7's "jump rewrites the breadcrumb to the canonical path");
+  (c) **bento⇄graph toggle + the bead-bento grid → Phase-5 Goal/Captain** (§17 bead bento ⇄ dependency graph,
+  above); (d) the **dependency-aware bead picker → Phase-5** (the R13 single-surface eviction). **YAGNI (NOT
+  built, not deferred — deliberate non-goals recorded in the archived 3c spec + design):** pan/zoom, drag-
+  reposition, edge-bundling, force-directed fallback, large-graph virtualization, minimap, crossing-
+  minimization (bead-count scale; symmetry-by-construction accepts crossings).
 
 ## 2. The hard split: Phase 4 (foundation) vs Phase 5 (surfaces)
 
