@@ -218,16 +218,27 @@ decided, not open. (Where they touch §6 forks, the fork is now RESOLVED as belo
   foundation` tokens+anti-slop+dep-cruiser (R4/R12) ✅ → (2) `add-frontend-domain-and-gateway` Domain +
   gateway, pure-TS headless (R5/R6/R8) ✅ → (3a) `add-frontend-view-primitives` — View primitives + Storybook +
   visual-regression, props-only, ZERO hooks (R3/R10/R12/R13) → (3b) `add-frontend-hooks-and-stream` — the
-  hooks bridge (useSyncExternalStore → TanStack *passive* cache + Zustand ephemeral ring/connection) + the
-  ANSI/alt-screen parser (gateway/hooks, NOT the View block) + the bead-card molecule + the Dock wiring → (3c)
+  hooks bridge (`useSyncExternalStore` over the gateway — NO TanStack, NO Zustand) + the ANSI/alt-screen
+  parser (a hooks-owned pure module, NOT the View block) + the bead-card molecule (props-only `view/`) → (3c)
   `add-frontend-dependency-graph` — the DAG (dagre + a custom centerline-mirror transform + 90° mobile;
-  golden-layout snapshots) → (4) shell + LayoutShell + routing + live data wiring (R7/R9).** Domain-before-
-  primitives; Fork A/R2 is a PREREQUISITE of the composer primitive. **Change-3 board rulings (binding):**
-  the ANSI parser is gateway/hooks logic (the View stream-block is props-only/parsed-lines); TanStack is a
-  passive fan-out cache (fetch surface forbidden), Zustand holds the ephemeral ring + connection state; a11y =
-  **React Aria** (unstyled) over Radix; R13 EVICTS single-surface inventory (board roster, bead picker,
-  Settings primitives, plan-doc, ⌘K) to Phase 5. **Escalated wire gap:** `AgentAwaitingInput` carries no Menu
-  options → a small backend read-projection follow-up before Menu awaits render (Permission renders now).
+  golden-layout snapshots) → (4) shell + LayoutShell + routing + live data wiring + the **Dock container**
+  (R7/R9).** Domain-before-primitives; Fork A/R2 is a PREREQUISITE of the composer primitive.
+  **Change-3 board rulings (binding):** the ANSI parser is a hooks-owned pure module (the View stream-block is
+  props-only/parsed-lines); a11y = **React Aria** (unstyled) over Radix; R13 EVICTS single-surface inventory
+  (board roster, bead picker, Settings primitives, plan-doc, ⌘K) to Phase 5.
+  **Change-3b board rulings (binding, SUPERSEDE the earlier "TanStack passive cache + Zustand" prose — record
+  as an ADR, direct cutover):** TanStack Query is **CUT** (the gateway already IS the normalized push-store +
+  fan-out + reconnect-resume; TanStack adds only a forbidden fetch lifecycle + a duplicate projection — the
+  read-model-duplication anti-pattern); the bridge is `useSyncExternalStore(gateway.subscribe, gateway.
+  getSnapshot)` + selector hooks returning view-models. **Zustand is CUT from 3b** (ephemeral shell view-state
+  = dock open/reach/toggle/back-stack is a Phase-5 shell concern). **3b adds zero new runtime deps.** **No
+  fifth `features/` layer:** hooks return view-models; props-only `view/` molecules render them; the
+  **connected wiring + the Dock container are Phase-5/change-4** (a thin test-harness composition root wires
+  3b's scripted lane). Session-scrollback **virtualization → Phase 5**.
+  **Escalated wire gaps (in `backend-follow-ups.md`):** BF-1 `AgentAwaitingInput` carries no Menu options;
+  BF-2 `CreateGoal` no planning-seed/mode/co-plan; **BF-3 no War-Log/RecentActivity cold-seed query** (the
+  War-Log is delta-only → a cold Hub/Project dock is empty until new activity) — all close in the Phase-5
+  backend predecessor sweep.
 - **Gap-coverage sweep (2026-06-16) — every gap homed.** A 3-axis sweep (R1–R14 ↔ changes; the deferral/
   eviction/escalation ledger; the design-spec §11–32 surfaces/components) confirmed nothing floats. Two real
   backend gaps were surfaced and homed in the durable **`v2-specs/_planning/backend-follow-ups.md`** ledger

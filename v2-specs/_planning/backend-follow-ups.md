@@ -44,7 +44,41 @@ needed) · **CLOSED** (a backend change shipped it).
 - **Discovered by.** the Phase-4 gap-coverage sweep (2026-06-16); rooted in archived 3b §2.2 "Remaining".
   **Status: OPEN.**
 
-> **Homing.** BF-1 + BF-2 are Phase-5 prerequisites. Scaffold a small **Phase-5 backend predecessor** change
+### BF-3 — no War-Log / RecentActivity cold-seed query
+- **Gap.** `QueryKind` has no activity-history query. The War-Log is **delta-only** — it accrues solely from
+  `Topic::Fleet` deltas arriving *after* subscribe (the gateway folds them into `warLog`). There is no cold
+  seed for it (unlike Inbox/Goals/Beads/Cost/Plan/Roster/GoalHistory/ConditionHistory, which all have a
+  cold query).
+- **Why it matters.** On a cold load (or fresh `Gateway`), the **Hub/Project `OrchestratorSurface` dock**
+  shows an **empty War-Log until new activity occurs** — no backfill of recent history.
+- **Needed.** A `RecentActivity{project, limit}` cold-seed query the gateway issues on subscribe to seed
+  `warLog.entries` (preferred) — OR an explicit decision to accept "live-only, no history" for the dock.
+- **Blocks.** The Phase-5 **Hub/Project (OrchestratorSurface) dock** (NOT change 3b — the Dock is Phase-5).
+- **Discovered by.** the change-3b board (2026-06-16). **Status: OPEN.**
+
+### BF-4 — AgentStream delivers `capture-pane` plain-text screen snapshots, not the raw ANSI byte stream the parser assumes
+- **Gap.** `publish_output` broadcasts the result of `tmux capture-pane -p -J` (daemon `orcd/src/lib.rs`)
+  as each `AgentOutput.chunk` — i.e. the **already-rendered visible screen as plain text**: full terminal
+  height (content rows + blank padding), **SGR/escape sequences stripped** (no `-e`), and **re-sent each
+  capture** (a snapshot history, not an incremental delta of new bytes).
+- **Why it matters.** The `frontend-stream-parser` spec (3b) assumes `chunks` are a **raw ANSI byte
+  stream** and builds a hand-rolled SGR/CSI/alt-screen parser on it (SGR→`Treatment` tones, alt-screen
+  `?1049h/l`, incremental tail-fold). Against the deployed capture-pane delivery: **no SGR tones ever
+  arrive** (stripped), the alt-screen/cursor escapes are absent (already applied by tmux), and the
+  "incremental tail" appends *whole-screen snapshots* rather than new bytes. The parser still renders the
+  visible text correctly (the lead-glyph lexer + trailing-blank trim handle the snapshot shape, and the
+  golden tests prove the full ANSI contract for when raw bytes *are* streamed), but the **tone/intensity
+  fidelity the spec intends is unreachable** until the wire carries raw bytes.
+- **Needed.** Stream the agent's **raw PTY bytes** for the terminal view — either tail the existing durable
+  `pipe-pane` raw log (`<run>.log`, already opened at pane birth) onto `Topic::AgentStream`, or
+  `capture-pane -e -p` deltas — so the frontend parser receives the SGR/alt-screen stream it is built for.
+  (Preferred: the `pipe-pane` raw tail — it is the byte-honest source and already persisted.)
+- **Blocks.** Faithful **colored** live terminal rendering (the bead-card mini-terminal's SGR tones + the
+  Phase-5 **Session** scrollback). The *text* renders today; only the SGR/escape fidelity is blocked.
+- **Discovered by.** `add-frontend-hooks-and-stream` (3b) — the R10 scripted browser lane surfaced the
+  capture-pane delivery. **Status: OPEN.**
+
+> **Homing.** BF-1 + BF-2 + BF-3 + BF-4 are Phase-5 prerequisites. Scaffold a small **Phase-5 backend predecessor** change
 > (sibling to `add-ui-read-projections`) that closes this batch **before** the Phase-5 Session / New-goal
 > surfaces are built. Any further escalations discovered while scaffolding 3b/3c/4 append here.
 
