@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 
-import { App } from "./App";
+import { AppRoot } from "./app-root";
 import { BeadCardLane } from "./BeadCardLane";
 // Self-hosted, local-first fonts (no CDN). The vendored @fontsource packages
 // ship the @font-face rules + woff2 assets; Vite bundles them so type renders
@@ -14,10 +14,10 @@ const root = document.getElementById("root");
 if (!root) {
   throw new Error("missing #root");
 }
-// The scripted bead-card lane (R10, change 3b) is selected by a query param; the
-// default entry stays the walking-skeleton `App`. Both are throwaway composition
-// roots replaced by the real shell in change 4.
-const Root = new URLSearchParams(window.location.search).get("lane") === "beadcard" ? BeadCardLane : App;
+// The default entry is the real application shell (`AppRoot`). The scripted bead-card
+// lane (R10, change 3b) is still selected by a query param — a thin throwaway harness
+// kept for its Playwright spec until 4b's end-to-end lane subsumes it.
+const Root = new URLSearchParams(window.location.search).get("lane") === "beadcard" ? BeadCardLane : AppRoot;
 createRoot(root).render(
   <StrictMode>
     <Root />

@@ -229,6 +229,14 @@
 }
 
 @layer base {
+  /* The shell fills the viewport (`h-full` on the shell root needs full-height
+     ancestors); the SPA mounts into #root. */
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+
   body {
     margin: 0;
     background-color: var(--color-surface-canvas);

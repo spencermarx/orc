@@ -67,3 +67,17 @@ export {
   type DependencyEdgeVM,
   type LegendItemVM,
 } from "./components/DependencyGraph";
+
+// The shell chrome (props-only) — the two LayoutShells + the region molecules. The
+// composition root (the route root) resolves hooks into `ShellChrome` and renders one
+// of the two shells (the matchMedia selector); these stay presentational.
+export type { ShellChrome, BreadcrumbSegmentVM, ShellNavItem } from "./shell/types";
+export { DesktopShell } from "./shell/DesktopShell";
+export { MobileShell } from "./shell/MobileShell";
+export { Sidebar, type SidebarProps } from "./shell/Sidebar";
+export { TopBar, type TopBarProps } from "./shell/TopBar";
+export { Breadcrumb, type BreadcrumbProps } from "./shell/Breadcrumb";
+export { DockSlot, type DockSlotProps } from "./shell/DockSlot";
+export { BottomTabBar, type BottomTabBarProps } from "./shell/BottomTabBar";
+export { CommandPalette, type CommandPaletteProps } from "./shell/CommandPalette";
+export { PlaceholderMain, type PlaceholderMainProps } from "./shell/PlaceholderMain";
