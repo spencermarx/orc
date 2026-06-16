@@ -2,19 +2,22 @@ import { expect, test } from "@playwright/test";
 
 import { APP_PORT, DAEMON_PORT, DAEMON_TOKEN } from "../constants";
 
-test("walking skeleton: daemon boots, UI connects, a command round-trips, the fake-agent streams", async ({
+// Re-pointed for change 4a: the real application shell replaced the throwaway
+// walking-skeleton pane. This proves the structural shell over the real transport —
+// the daemon boots, the UI connects over the localhost WebSocket (the shared core
+// owns the connection), and the shell renders at the Hub with the canonical
+// breadcrumb. The full live chain (Dock + Composer + the scripted flow) is change
+// 4b's R10 lane; here we assert navigation/connection correctness with zero live data.
+test("shell: the daemon boots, the UI connects, and the shell renders at the Hub", async ({
   page,
 }) => {
   await page.goto(`http://localhost:${APP_PORT}/?port=${DAEMON_PORT}&token=${DAEMON_TOKEN}`);
 
-  // The UI connects to the daemon over the localhost WebSocket.
+  // The shell's shared core connects to the daemon over the localhost WebSocket.
   await expect(page.getByTestId("status")).toHaveText("connected", { timeout: 15_000 });
 
-  // An idempotent command round-trips end to end.
-  await expect(page.getByTestId("ping")).toHaveText("Applied", { timeout: 15_000 });
-
-  // A fake-agent launched in a tmux pane streams its output through the daemon to the UI.
-  await expect(page.getByTestId("output")).toContainText(/fake-agent ready|done thinking/, {
-    timeout: 15_000,
-  });
+  // The desktop shell rendered: the Hub placeholder main is mounted, with the
+  // canonical breadcrumb resolved from the route.
+  await expect(page.getByTestId("main-hub")).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole("navigation", { name: "Breadcrumb" })).toContainText("Workspace");
 });
