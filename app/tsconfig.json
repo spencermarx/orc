@@ -22,6 +22,6 @@
       "@hooks/*": ["./src/hooks/*"]
     }
   },
-  "include": ["src", "tests", "eslint-rules", "vite.config.ts", "vitest.config.ts", "eslint.config.ts"],
+  "include": ["src", "tests", "eslint-rules", "vite.config.ts", "vitest.config.ts", "vitest.setup.ts", "eslint.config.ts"],
   "exclude": ["src/**/__fixtures__/**"]
 }

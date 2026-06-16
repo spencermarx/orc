@@ -1,0 +1,19 @@
+/* Snapshot determinism — Storybook-only, NOT product CSS (it lives outside
+   `src/`, so the styles-purity gate's "styles.css is the only stylesheet under
+   src/" + "no [data-*] overrides" both still hold). The test-runner sets
+   `data-snapshot` on <html> immediately before screenshotting; this neutralizes
+   the `orcblink` cursor + `orcpulse` halo and all transitions so a pixel baseline
+   is stable. The animations themselves are asserted by a separate interaction
+   story, not the pixel diff. */
+[data-snapshot] *,
+[data-snapshot] *::before,
+[data-snapshot] *::after {
+  animation: none !important;
+  transition: none !important;
+  caret-color: transparent !important;
+}
+
+/* The terminal cursor's frozen opacity is pinned ON (mid-blink would diff). */
+[data-snapshot] [data-testid="cursor"] {
+  opacity: 1 !important;
+}

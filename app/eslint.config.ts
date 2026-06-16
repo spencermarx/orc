@@ -20,7 +20,13 @@ import antiSlop from "./eslint-rules/anti-slop";
 
 export default tseslint.config(
   {
-    ignores: ["dist/**", "node_modules/**", "coverage/**", "**/__fixtures__/**"],
+    ignores: [
+      "dist/**",
+      "storybook-static/**",
+      "node_modules/**",
+      "coverage/**",
+      "**/__fixtures__/**",
+    ],
   },
 
   js.configs.recommended,
@@ -64,6 +70,23 @@ export default tseslint.config(
       "anti-slop/no-mono-everything": "error",
       "anti-slop/no-emoji": "error",
     },
+  },
+
+  // The change-3 allowlisted-path override the anti-slop register reserved:
+  // `font-mono` is machine-truth only, and these primitives ARE the machine-truth
+  // renderers — streamed terminal output (`TerminalStream`), cost/metric figures
+  // (`MetricCell`), and the ⌘K kbd hint (`CommandTrigger`). Mono stays forbidden
+  // everywhere else (no "mono everything").
+  {
+    files: [
+      "src/view/components/Text.tsx",
+      "src/view/components/TerminalStream.tsx",
+      "src/view/components/MetricCell.tsx",
+      "src/view/components/CommandTrigger.tsx",
+      "src/view/components/TurnEntry.tsx",
+      "src/view/components/Composer.tsx",
+    ],
+    rules: { "anti-slop/no-mono-everything": "off" },
   },
 
   // React baseline — rules-of-hooks + exhaustive-deps as errors.

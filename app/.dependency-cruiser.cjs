@@ -82,9 +82,14 @@ module.exports = {
   forbidden,
   options: {
     doNotFollow: { path: "node_modules" },
-    // The everyday CLI lane skips the deliberate fixtures; the test runs the
-    // ruleset against them directly to prove the gate is live.
-    exclude: { path: "(/__fixtures__/|\\.test\\.ts$)" },
+    // The everyday CLI lane skips the deliberate fixtures + dev/test scaffolding;
+    // the test runs the ruleset against the fixtures directly to prove the gate is
+    // live. `*.stories.tsx` is excluded alongside `__fixtures__`/tests: a Storybook
+    // story is dev scaffolding that MAY call domain *values* (`statusToChip`,
+    // `railNodeStates`, `costFigureLabel`) to build realistic fixtures, while the
+    // shipped components stay type-only — without this exclude the view-boundary
+    // (`view ⊀ domain-values`) and the Storybook gates are mutually unsatisfiable.
+    exclude: { path: "(/__fixtures__/|\\.stories\\.tsx$|\\.test\\.tsx?$)" },
     tsPreCompilationDeps: true,
     tsConfig: { fileName: "tsconfig.json" },
     enhancedResolveOptions: {
