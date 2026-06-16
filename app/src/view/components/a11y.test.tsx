@@ -8,8 +8,9 @@ import { render } from "@testing-library/react";
 import { axe } from "jest-axe";
 import { describe, expect, it } from "vitest";
 
-import { composerStateFor, inboxSeverity, inboxSeverityTreatment, railNodeStates, statusToChip } from "../../domain";
+import { composerStateFor, costFigureLabel, inboxSeverity, inboxSeverityTreatment, railNodeStates, runStateToTreatment, statusToChip } from "../../domain";
 import { treatmentToTone } from "../roles";
+import { BeadCard } from "./BeadCard";
 import { Composer } from "./Composer";
 import { CommandTrigger } from "./CommandTrigger";
 import { Dot } from "./Dot";
@@ -18,6 +19,7 @@ import { LifecycleRail } from "./LifecycleRail";
 import { LiveNub } from "./LiveNub";
 import { StatusChip } from "./StatusChip";
 import { TurnEntry } from "./TurnEntry";
+import { STREAMING_LINES } from "./__fixtures__/stream-fixtures";
 
 describe("axe — no accessibility violations", () => {
   it("status atoms + chips", async () => {
@@ -54,6 +56,27 @@ describe("axe — no accessibility violations", () => {
         <CommandTrigger label="Run a command" />
         <TurnEntry author="agent" label="Engineer" text="Reading transport.ts" />
       </div>,
+    );
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it("the bead-card molecule", async () => {
+    const chip = statusToChip({ status: "Reviewing", round: 2 });
+    const cost = costFigureLabel({ availability: "Known", cost_usd: 0.42, tokens: 1000n }, "Claude");
+    const { container } = render(
+      <BeadCard
+        title="orc/bead/parser"
+        stateTreatment={runStateToTreatment("Working")}
+        status={{ label: chip.label, treatment: chip.treatment }}
+        lines={STREAMING_LINES}
+        cursor
+        reconnected={false}
+        attention={false}
+        worktree="wt/parser"
+        age="4m"
+        cost={{ label: cost.label, treatment: cost.treatment }}
+        mergeTag={null}
+      />,
     );
     expect(await axe(container)).toHaveNoViolations();
   });
