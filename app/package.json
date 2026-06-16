@@ -10,6 +10,7 @@
     "preview": "vite preview",
     "test": "vitest run",
     "lint": "tsc --noEmit && eslint . && depcruise src --config .dependency-cruiser.cjs",
+    "gen:tokens": "node scripts/gen-color-roles.mjs",
     "perf:size": "node scripts/perf-budget.mjs"
   },
   "dependencies": {
