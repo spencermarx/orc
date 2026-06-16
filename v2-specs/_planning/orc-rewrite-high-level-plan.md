@@ -199,8 +199,10 @@ exhaustively testable without I/O. Effects live only in `supervisor/` and `api/`
   Claude adapter**, not made foundational.
 
 ### 4.2 Other confirmed findings
-- **Frontend (`r-fe`):** React + Vite + **TanStack Router** + **TanStack Query v5** (WS→cache bridge:
-  `setQueryData` deltas, `invalidateQueries` aggregates) + **Zustand** for UI state; native `WebSocket`
+- **Frontend (`r-fe`):** React 19 + Vite + **TanStack Router** (SPA-only/no-SSR; the real route tree —
+  ADR-021) + a **`useSyncExternalStore` gateway bridge** (ADR-019: TanStack *Query* and Zustand are CUT —
+  the gateway IS the store + fan-out + reconnect-resume; a tiny `useSyncExternalStore` shell store holds
+  ephemeral UI chrome); native `WebSocket`
   to localhost (**not** Tauri IPC); **Tailwind v4** (`@theme`, `cva`, `@custom-variant` dark). The UI is
   a **localhost web app (spec §1)**, so **Playwright tests the real web build directly** in Chromium —
   sidestepping the macOS Tauri-WebDriver gap; native-shell e2e (`tauri-webdriver`/WebdriverIO) + the
@@ -290,10 +292,13 @@ exhaustively testable without I/O. Effects live only in `supervisor/` and `api/`
 - **Config NL-hooks cross as opaque strings** — routed, never parsed (core to Orc).
 
 ### 5.5 Frontend stack & design enforcement — `app/`
-React 19 + Vite + TanStack Router + TanStack Query v5 (+ WS→cache bridge) + Zustand + a native-`WebSocket`
-transport singleton; **Tailwind v4** (`@theme` tokens ported from the design workspace — ~90% mechanical
-per `fd-4` — `cva` variants, `@custom-variant` dark, `tailwind-merge`); compound components per Kent Dodds and
-Tanner Linsley.
+React 19 + Vite + **TanStack Router** (SPA-only/no-SSR — the real route tree, ADR-021) + a native-`WebSocket`
+transport singleton bridged into React via **`useSyncExternalStore`** (ADR-019: **TanStack Query and Zustand
+are cut** — the gateway already IS the normalized projection + subscriber fan-out + reconnect-with-resume, so
+a query/cache library would be a second store duplicating it across a drift-prone seam; a tiny
+`useSyncExternalStore` shell store — *not* Zustand — holds the ephemeral UI chrome, ADR-022); **Tailwind v4**
+(`@theme` tokens ported from the design workspace — ~90% mechanical per `fd-4` — `cva` variants,
+`@custom-variant` dark, `tailwind-merge`); compound components per Kent Dodds and Tanner Linsley.
 
 **Layered architecture — render strictly separated from logic (user mandate; ADR-012)**, following
 Fowler/Qiu's *Modularizing React Applications*:
@@ -577,9 +582,9 @@ spike**); the 3-zone shell + navigation (sidebar/breadcrumb/drill/⌘K); the **r
 boundary** — BOTH the desktop (sidebar + dock + multi-pane) and mobile (bottom-tabs + conversation-bar/
 sheet + stacked/segmented) shells over one shared core, **selected by breakpoint from day one** (mobile
 is responsive-first, not deferred); the **layered render/logic separation + Storybook-first** workflow
-(§5.5); the WS→TanStack-Query bridge **with reconnect/resume** (the daemon-side per-`(project, topic)`
-resume cursors are a Phase-3-wave predecessor — `add-restart-and-resume-continuity` — Phase 4 only
-consumes them); Storybook/axe/RTL.
+(§5.5); the WS→`useSyncExternalStore` gateway bridge **with reconnect/resume** (ADR-019 — no
+TanStack-Query cache; the daemon-side per-`(project, topic)` resume cursors are a Phase-3-wave predecessor —
+`add-restart-and-resume-continuity` — Phase 4 only consumes them); Storybook/axe/RTL.
 Runs against the **`fake-agent`-driven daemon**, not a stub. *t-spec must nail:* the DAG layout algorithm
 acceptance criteria, the a11y-primitive decision, theme-token purity + Fantastical label indirection.
 

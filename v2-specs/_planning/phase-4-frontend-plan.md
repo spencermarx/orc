@@ -221,8 +221,24 @@ decided, not open. (Where they touch §6 forks, the fork is now RESOLVED as belo
   hooks bridge (`useSyncExternalStore` over the gateway — NO TanStack, NO Zustand) + the ANSI/alt-screen
   parser (a hooks-owned pure module, NOT the View block) + the bead-card molecule (props-only `view/`) → (3c)
   `add-frontend-dependency-graph` — the DAG (dagre + a custom centerline-mirror transform + 90° mobile;
-  golden-layout snapshots) → (4) shell + LayoutShell + routing + live data wiring + the **Dock container**
-  (R7/R9).** Domain-before-primitives; Fork A/R2 is a PREREQUISITE of the composer primitive.
+  golden-layout snapshots) → **(4a) `add-frontend-shell-routing`** — the structural shell: TanStack Router +
+  shell-agnostic route tree (SPA-only) + the breadcrumb canonical back-stack + BOTH LayoutShells (desktop +
+  mobile, day-one) selected by `matchMedia` over one shared core + the tiny `useSyncExternalStore` shell store
+  (NOT Zustand) + nav chrome + the ⌘K palette stub + **placeholder mains** + the Dock region slot → **(4b)
+  `add-frontend-shell-resilience`** — the live Dock container (both presentations) + breakpoint→DAG-orientation
+  + jump→onSelectBead wiring + the **R9 UI half** (error boundaries, daemon-disconnected degraded shell,
+  Rejected-toast) + the **R10 end-to-end scripted browser lane** (Session main minimally lights the live
+  TerminalStream+Composer).** Domain-before-primitives; Fork A/R2 is a PREREQUISITE of the composer primitive.
+  **Change-4 board rulings (binding):** SPLIT 4 → 4a (structural) + 4b (live) — distinct gates, the Dock REGION
+  SLOT is 4a / the live CONTAINER is 4b; TanStack Router justified (real route tree, no gateway duplication —
+  the OPPOSITE of the cut Query) + SPA-only; the **breadcrumb is the canonical-path back-stack, NOT raw browser
+  history** (drill-push / jump-rewrite-canonical / clickable-segment-back; URL canonical; the highest-rework-
+  risk seam, pin first w/ golden nav tests); LayoutShell = `matchMedia` mount-ONE-shell (NOT CSS dual-render),
+  both shells day-one (ADR-009), state-continuity via shared-core providers above the swap; the shell store is
+  the tiny gateway-pattern `useSyncExternalStore` (Zustand stays cut); **no fifth `features/` layer** (the
+  shell/route root IS the composition root; `view/` chrome props-only). ADRs: 009 Proposed→Accepted; NEW 021
+  (SPA-only + breadcrumb-canonical-back-stack), 022 (matchMedia + state-continuity); update the stale §5.5
+  "WS→TanStack-Query bridge" prose (superseded by ADR-019). **R7/R9** land across 4a/4b; **R10** is 4b's gate.
   **Change-3 board rulings (binding):** the ANSI parser is a hooks-owned pure module (the View stream-block is
   props-only/parsed-lines); a11y = **React Aria** (unstyled) over Radix; R13 EVICTS single-surface inventory
   (board roster, bead picker, Settings primitives, plan-doc, ⌘K) to Phase 5.

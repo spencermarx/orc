@@ -15,7 +15,7 @@ competing source.
 | [006](ADR-006-liveness-facts-vs-health-policy.md) | Supervision liveness-facts vs engine health-policy | **Accepted** | `agent-test-harness` |
 | [007](ADR-007-cost-bounded-context.md) | Cost as a bounded context | **Accepted** | `cost` + `dispatch` (Phase 3c — realized: the `Run→…→Workspace` rollup + budget-pause-as-condition) |
 | [008](ADR-008-anti-slop-typed-primitives.md) | Anti-slop as enforceable typed primitives | **Accepted** | `frontend-architecture-enforcement` (Phase 4 ch.1 — lint tier + cva vocab live, CI-gated; typed-primitive/visual-regression components extend in ch.3) |
-| [009](ADR-009-shared-core-two-shells.md) | Shared core + two responsive shells | Proposed | shell (Phase 4 ch.4) |
+| [009](ADR-009-shared-core-two-shells.md) | Shared core + two responsive shells | **Accepted** | `frontend-shell-routing` (Phase 4 ch.4a — two `LayoutShell`s over one shared core, `matchMedia`-selected) |
 | [010](ADR-010-backend-language-rust.md) | Backend language = Rust | **Accepted** | `workspace-foundation` |
 | [011](ADR-011-wire-resume-monotonic-sequence.md) | Wire reconnect/resume + monotonic sequence | **Accepted** | `wire-protocol` (per-`(project, topic)` end to end; client half — the gateway fold/gap-detection/`Resync`/resume — realized Phase 4 ch.2 in `frontend-gateway`) |
 | [012](ADR-012-layered-react-storybook-first.md) | Layered React + Storybook-first | **Accepted** | `frontend-architecture-enforcement` (Phase 4 ch.1 boundaries; ch.2 `frontend-domain`+`frontend-gateway`; ch.3a `frontend-view-primitives` — Storybook-first + visual-regression; hooks in 3b) |
@@ -27,6 +27,8 @@ competing source.
 | [018](ADR-018-typography-roles-text-primitive.md) | Centralized typography — `@theme` type-role tokens + a `Text` primitive | **Accepted** | `frontend-view-primitives` + `design-tokens` (Phase 4 ch.3a — paired `--text-*` roles, `cn()` font-size registration, the `Text` role primitive) |
 | [019](ADR-019-tanstack-cut-usesyncexternalstore-bridge.md) | TanStack/Zustand cut — the gateway is the store; `useSyncExternalStore` is the bridge | **Accepted** | `frontend-hooks-bridge` + `frontend-stream-parser` (Phase 4 ch.3b — the React binding layer + the hooks-owned ANSI parser; zero new runtime deps) |
 | [020](ADR-020-hand-rolled-deterministic-dag-layout.md) | Hand-rolled deterministic DAG layout (hooks-owned pure module) — buy nothing | **Accepted** | `frontend-dependency-graph` (Phase 4 ch.3c — longest-path + centerline-mirror + bezier, golden-snapshot-deterministic; the join-skew contract; zero new deps) |
+| [021](ADR-021-spa-routing-breadcrumb-canonical-back-stack.md) | SPA-only TanStack Router; the breadcrumb is the canonical back-stack, not browser history | **Accepted** | `frontend-shell-routing` (Phase 4 ch.4a — the SPA route tree + the route-derived canonical breadcrumb; the only new dep, Router ≠ the cut Query) |
+| [022](ADR-022-matchmedia-shell-selection-state-continuity.md) | matchMedia shell-selection (mount one shell) + state-continuity in the shared core | **Accepted** | `frontend-shell-routing` (Phase 4 ch.4a — `useViewport` mounts one shell; the tiny `useSyncExternalStore` shell store above the swap) |
 
 Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
 their specs are implemented and verified (see the change `tasks.md` §7). Phase 2 accepted ADR-001 and
@@ -114,3 +116,20 @@ visual-regression baselines + axe, with **zero new runtime dependencies**. No ba
 rotation ships as a layout parameter; the breakpoint→orientation wiring (change-4), the node→router jump,
 the bento⇄graph toggle + bead-bento grid, and the dependency-aware bead picker (all Phase-5) are homed in
 the durable phase-4 plan ledger.
+
+**Phase 4 change 4a (the structural shell)** — the
+[`add-frontend-shell-routing`](../../openspec/specs/frontend-shell-routing/spec.md) change landed one new
+capability ([`frontend-shell-routing`](../../openspec/specs/frontend-shell-routing/spec.md)): the
+application shell the Phase-5 operator screens slot into — a TanStack Router SPA route tree (the path IS the
+canonical hierarchy; placeholder mains), the route-derived **canonical breadcrumb back-stack** (drill-push /
+jump-rewrite-canonical / segment-click-back; NOT raw browser history), the responsive `matchMedia`
+LayoutShell mounting exactly one of two day-one shells (desktop / mobile) over one shared core with a
+state-continuity invariant, the tiny `useSyncExternalStore` shell store (not Zustand), and the props-only
+`view/shell/` chrome composed at the route root (no fifth `features/` layer; the ⌘K focus-trapped palette
+stub). It **flips ADR-009 Proposed→Accepted** (the shell spec is now its SoT) and **adds ADR-021** (SPA-only
+TanStack Router — Router ≠ the cut Query — + the breadcrumb-canonical-back-stack model) and **ADR-022**
+(matchMedia shell-selection + the state-continuity-in-shared-core invariant). One new runtime dependency
+(TanStack Router; the JS perf ceiling was raised 90 → 140 kB to record its honest cost). The walking
+skeleton (`App.tsx`/`StreamedPane.tsx`) was deleted in a direct cutover and its e2e re-pointed at the shell.
+The live Dock container + the R9 degraded shell + the R10 end-to-end lane are change 4b; the screens, the
+⌘K palette content, the bento⇄graph toggle, and the bead picker are Phase 5.
