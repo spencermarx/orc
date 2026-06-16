@@ -1,11 +1,11 @@
-// A presentational component: a pure function of props, no logic, no fetching. The walking
-// skeleton's single streamed pane (the only product surface in Phase 0). Styled with the semantic
-// `--color-*` / `--text-*` / `--radius-*` token utilities only. Replaced wholesale in changes (2)/(4);
-// the `data-testid` selectors the e2e depends on are preserved (only classNames changed).
+// A presentational component: a pure function of props, no logic, no fetching. The
+// walking skeleton's single streamed pane. Styled with the semantic `--color-*` /
+// `--text-*` / `--radius-*` token utilities only. Replaced wholesale in change 4;
+// the `data-testid` selectors the e2e depends on are preserved.
 
 import { Circle } from "lucide-react";
 
-import type { ConnectionStatus } from "./ws-client";
+import type { ConnectionStatus } from "./gateway";
 
 type Props = {
   status: ConnectionStatus;
@@ -13,11 +13,13 @@ type Props = {
   output: string;
 };
 
-// `connected` is a genuine live signal → the green `--color-live` role-door.
+// `Connected` is a genuine live signal → the green `--color-live` role-door; the
+// degraded/reconnect states bind the R9 resilience tokens reserved in change 1.
 const STATUS_DOT: Record<ConnectionStatus, string> = {
-  connecting: "text-ink-tertiary",
-  connected: "text-live",
-  closed: "text-status-blocked",
+  Connecting: "text-ink-tertiary",
+  Connected: "text-live",
+  Reconnecting: "text-seam-reconnect",
+  Disconnected: "text-shell-degraded",
 };
 
 export function StreamedPane({ status, pingOutcome, output }: Props) {
@@ -27,7 +29,7 @@ export function StreamedPane({ status, pingOutcome, output }: Props) {
         <Circle className={`size-2.5 ${STATUS_DOT[status]}`} fill="currentColor" aria-hidden />
         <h1 className="text-ui tracking-wide text-ink">orc · walking skeleton</h1>
         <span data-testid="status" className="text-meta text-ink-tertiary">
-          {status}
+          {status.toLowerCase()}
         </span>
       </header>
 

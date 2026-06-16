@@ -61,10 +61,10 @@ const forbidden = [
   },
   {
     name: "gateway-sole-protocol-value-importer",
-    // Dormant for production code TODAY (the `@orc/protocol` barrel is `export
-    // type *`, so there are no values to import). It ACTIVATES in change (2) when
-    // the gateway folds Snapshot+Delta and imports protocol value exports (e.g.
-    // `CONDITION_CAUSES`); the rule keeps the gateway the sole value importer.
+    // Dormant-but-correct: the `@orc/protocol` barrel is `export type *`, so there
+    // are no values to import — change (2) folds Snapshot+Delta using protocol
+    // *types* only (no value is manufactured to light this rule). It stays armed so
+    // that if a protocol value export ever appears, only the gateway may import it.
     // Proven live now via tests/layer-boundaries.test.ts (namespace-value fixture).
     comment:
       "@orc/protocol *values* may only be imported by gateway/** (type-only imports are allowed anywhere).",
