@@ -47,10 +47,41 @@ const forbidden = [
   },
   {
     name: "no-tanstack-in-view",
-    comment: "view/** is presentational — no TanStack (that lives in hooks/).",
+    comment: "view/** is presentational — no TanStack (router lives at the composition root).",
     severity: "error",
     from: { path: "^src/view" },
     to: { path: "(^|/)@tanstack/" },
+  },
+  {
+    name: "no-hooks-in-view",
+    comment:
+      "view/** is props-only chrome — it never calls hooks/ (the composition root resolves hooks into props).",
+    severity: "error",
+    from: { path: "^src/view" },
+    to: { path: "^src/hooks" },
+  },
+  {
+    name: "no-tanstack-in-hooks",
+    comment:
+      "hooks/** is the gateway-bridge layer — no TanStack (the router is used only at the shell/route composition root).",
+    severity: "error",
+    from: { path: "^src/hooks" },
+    to: { path: "(^|/)@tanstack/" },
+  },
+  {
+    name: "no-tanstack-query-anywhere",
+    comment: "TanStack *Query* is cut (ADR-019) — only TanStack *Router* is permitted.",
+    severity: "error",
+    from: { path: "^src/" },
+    to: { path: "(^|/)@tanstack/(react-)?query" },
+  },
+  {
+    name: "no-zustand-anywhere",
+    comment: "Zustand is cut (ADR-019) — the gateway + the tiny shell store are the only stores.",
+    severity: "error",
+    from: { path: "^src/" },
+    // Match the bare specifier too (so the gate is real even though zustand isn't installed).
+    to: { path: "(^|/)zustand($|/)" },
   },
   {
     name: "view-imports-domain-types-only",

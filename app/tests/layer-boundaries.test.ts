@@ -48,6 +48,10 @@ const NEGATIVE_FIXTURES: ReadonlyArray<{ rule: string; file: string }> = [
   { rule: "no-gateway-in-domain", file: "src/domain/__fixtures__/imports-gateway.ts" },
   { rule: "no-gateway-in-view", file: "src/view/__fixtures__/imports-gateway.ts" },
   { rule: "no-tanstack-in-view", file: "src/view/__fixtures__/imports-tanstack.ts" },
+  { rule: "no-hooks-in-view", file: "src/view/__fixtures__/imports-hooks.ts" },
+  { rule: "no-tanstack-in-hooks", file: "src/hooks/__fixtures__/imports-tanstack.ts" },
+  { rule: "no-tanstack-query-anywhere", file: "src/hooks/__fixtures__/imports-tanstack-query.ts" },
+  { rule: "no-zustand-anywhere", file: "src/hooks/__fixtures__/imports-zustand.ts" },
   { rule: "view-imports-domain-types-only", file: "src/view/__fixtures__/imports-domain-value.ts" },
   {
     rule: "gateway-sole-protocol-value-importer",
