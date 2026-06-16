@@ -18,16 +18,18 @@ competing source.
 | [009](ADR-009-shared-core-two-shells.md) | Shared core + two responsive shells | Proposed | shell (Phase 4 ch.4) |
 | [010](ADR-010-backend-language-rust.md) | Backend language = Rust | **Accepted** | `workspace-foundation` |
 | [011](ADR-011-wire-resume-monotonic-sequence.md) | Wire reconnect/resume + monotonic sequence | **Accepted** | `wire-protocol` (per-`(project, topic)` end to end; client half — the gateway fold/gap-detection/`Resync`/resume — realized Phase 4 ch.2 in `frontend-gateway`) |
-| [012](ADR-012-layered-react-storybook-first.md) | Layered React + Storybook-first | Proposed | `frontend-architecture-enforcement` (Phase 4 ch.1 — boundaries live; ch.2 populated the `frontend-domain` + `frontend-gateway` layers; Storybook-first + primitives in ch.3) |
+| [012](ADR-012-layered-react-storybook-first.md) | Layered React + Storybook-first | **Accepted** | `frontend-architecture-enforcement` (Phase 4 ch.1 boundaries; ch.2 `frontend-domain`+`frontend-gateway`; ch.3a `frontend-view-primitives` — Storybook-first + visual-regression; hooks in 3b) |
 | [013](ADR-013-per-harness-strategies-tmux-lifecycle.md) | Per-harness state strategies + tmux lifecycle | **Accepted** | `agent-test-harness` |
 | [014](ADR-014-direct-cutover-no-v1-survivors.md) | Direct-cutover + no-v1-survivors gate | **Accepted** | `clean-slate-cutover` |
 | [015](ADR-015-co-planning-board-state-machine.md) | The co-planning Architecture Board state machine | **Accepted** | `co-planning-board` (Phase 3b) |
 | [016](ADR-016-two-tier-design-tokens.md) | Two-tier dark-only design tokens (structural green-discipline) | **Accepted** | `design-tokens` (Phase 4 ch.1 — hand-port, parity-gated; light theme Phase 8) |
 | [017](ADR-017-gateway-framework-agnostic-observable.md) | Gateway as a framework-agnostic observable (the WS→hook seam) | **Accepted** | `frontend-gateway` (Phase 4 ch.2 — headless `subscribe`/`getSnapshot` over the pure fold; TanStack/Zustand enter only in ch.3 hooks) |
+| [018](ADR-018-typography-roles-text-primitive.md) | Centralized typography — `@theme` type-role tokens + a `Text` primitive | **Accepted** | `frontend-view-primitives` + `design-tokens` (Phase 4 ch.3a — paired `--text-*` roles, `cn()` font-size registration, the `Text` role primitive) |
 
 Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
 their specs are implemented and verified (see the change `tasks.md` §7). Phase 2 accepted ADR-001 and
-ADR-002; Phase 3a accepted ADR-004 and ADR-005. The archived
+ADR-002; Phase 3a accepted ADR-004 and ADR-005. Phase 4 change 3a accepted **ADR-012** (the render/logic
+seam + Storybook-first proven by the view primitives) and added **ADR-018** (centralized typography). The archived
 [`complete-live-execution-path`](../../openspec/changes/archive/2026-06-11-complete-live-execution-path/proposal.md)
 change **realized ADR-001/002/004/005/013 on the live path** — real tmux spawns through one launch
 path, real git provisioning with the record-authoritative bead identity, and the additive persona at
