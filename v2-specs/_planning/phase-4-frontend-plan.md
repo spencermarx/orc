@@ -213,11 +213,35 @@ decided, not open. (Where they touch §6 forks, the fork is now RESOLVED as belo
   `hifi.css` for DRY vs hand-port once). The lifecycle-rail primitive must be **data-driven** from
   `LifecycleRail.phases` (an ordered list), never a hard-coded 8 nodes.
 
-- **Sequencing (corrected — resolves the Fork H contradiction):** **(0) `add-ui-read-projections` (backend
-  predecessor, R1) → (1) design-system/tokens + anti-slop + dep-cruiser (R4/R12) → (2) Domain layer +
-  gateways/data-bridge (pure TS, headless, unit-tested — R5/R6/R8) → (3) component primitives + ComposerState
-  + Storybook on fixtures (R3/R13) → (4) shell + LayoutShell + routing + live data wiring (R7/R9).**
-  Domain-before-primitives (not live-data-early); Fork A/R2 is a PREREQUISITE of the composer primitive.
+- **Sequencing (corrected — resolves the Fork H contradiction; change 3 SPLIT by the change-3 board on the
+  render/logic seam):** **(0) `add-ui-read-projections` (backend predecessor, R1) ✅ → (1) `add-design-system-
+  foundation` tokens+anti-slop+dep-cruiser (R4/R12) ✅ → (2) `add-frontend-domain-and-gateway` Domain +
+  gateway, pure-TS headless (R5/R6/R8) ✅ → (3a) `add-frontend-view-primitives` — View primitives + Storybook +
+  visual-regression, props-only, ZERO hooks (R3/R10/R12/R13) → (3b) `add-frontend-hooks-and-stream` — the
+  hooks bridge (useSyncExternalStore → TanStack *passive* cache + Zustand ephemeral ring/connection) + the
+  ANSI/alt-screen parser (gateway/hooks, NOT the View block) + the bead-card molecule + the Dock wiring → (3c)
+  `add-frontend-dependency-graph` — the DAG (dagre + a custom centerline-mirror transform + 90° mobile;
+  golden-layout snapshots) → (4) shell + LayoutShell + routing + live data wiring (R7/R9).** Domain-before-
+  primitives; Fork A/R2 is a PREREQUISITE of the composer primitive. **Change-3 board rulings (binding):**
+  the ANSI parser is gateway/hooks logic (the View stream-block is props-only/parsed-lines); TanStack is a
+  passive fan-out cache (fetch surface forbidden), Zustand holds the ephemeral ring + connection state; a11y =
+  **React Aria** (unstyled) over Radix; R13 EVICTS single-surface inventory (board roster, bead picker,
+  Settings primitives, plan-doc, ⌘K) to Phase 5. **Escalated wire gap:** `AgentAwaitingInput` carries no Menu
+  options → a small backend read-projection follow-up before Menu awaits render (Permission renders now).
+- **Gap-coverage sweep (2026-06-16) — every gap homed.** A 3-axis sweep (R1–R14 ↔ changes; the deferral/
+  eviction/escalation ledger; the design-spec §11–32 surfaces/components) confirmed nothing floats. Two real
+  backend gaps were surfaced and homed in the durable **`v2-specs/_planning/backend-follow-ups.md`** ledger
+  (the standing escalation accumulation point, so they survive change-archival + next-prompt rolling): **BF-1**
+  the Menu-options wire gap; **BF-2** `CreateGoal` carries no planning-seed/mode/co-plan toggle (the
+  co-planning board deliberates from a *generic* kickoff — archived 3b §2.2 "Remaining"; the user's
+  direction/pasted plan never reaches the daemon). Both are **Phase-5 prerequisites** → close them in a small
+  **Phase-5 backend predecessor** sweep (sibling to `add-ui-read-projections`) before the Session / New-goal
+  surfaces. **Depth items to enumerate when their change scaffolds (homed, not floating):** change **4** must
+  explicitly carry R9's UI half (React error boundaries, the daemon-disconnected degraded-shell rendering via
+  `--color-shell-degraded`/`--color-seam-reconnect`, `Rejected`-toast placement, optimistic reconcile/rollback)
+  AND the R10 **scripted end-to-end browser lane** (with 3b proving the transport leg at node level); change
+  **3b** inherits R14's terminal-stream virtualization/delta-render perf bound. Change 4 stays the hollowest
+  point until scaffolded — board it then.
 
 ## 2. The hard split: Phase 4 (foundation) vs Phase 5 (surfaces)
 

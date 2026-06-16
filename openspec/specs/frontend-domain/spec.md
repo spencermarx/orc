@@ -45,30 +45,31 @@ View layer (change 3) resolves a role → utility classes and may bucket to the 
 ### Requirement: The ComposerState and DockSource discriminated unions and their derivations
 The Domain SHALL define `DockSource = AgentRun{run, runState, awaiting, stream} | OrchestratorSurface{warLog,
 affordances, inbox}` and `dockSourceFor(entity, roster)` yielding `AgentRun` **iff** an inhabiting run's role ∈
-{Captain, Engineer, Reviewer, Scout, ConflictResolver, BoardMember} (`RootOrc`/`ProjectOrc` are excluded — they
-are never launched; never synthesize a fake transcript), else `OrchestratorSurface`. Because the Domain is
-gateway-free and stream-free, `dockSourceFor` SHALL decide only the **identity** (which arm; for `AgentRun`,
-the inhabiting run + its `runState` from the roster); the **`awaiting` and `stream`** fields are **hydrated by
-the gateway** (the per-run `AwaitingKind` fold + the AgentStream ring) — the spec's `AgentRun` shape is the
-composed result, not what the pure Domain function returns alone. It SHALL define the
-`ComposerState` union with arms `OrchestratorDirective | WorkerLive | WorkerIdle | AwaitingText | AwaitingChoice
-| Stalled | Dead`, derived by `composerStateFor(runState, awaitingKind?, role, runPresent)` — **total and
-`never`-defaulted on both `RunState` and `AwaitingKind`**. The **send command is split by modality**: Working/
-Idle/Question → `SendPrompt{text}` (free text); Permission/Menu → `AnswerPrompt{PromptAnswer}` (typed
-affordances — Permission→Approve|Deny, Menu→Choice{index}; never a free-text box into a menu); **`Unknown`/null
-await → `AwaitingText`** (safe superset). `OrchestratorDirective` (Hub/Project — no inhabiting run) exposes
-command affordances only, **no free-text send**. `Halt` is the Live→Stopped edge (WorkerLive/Stalled);
-"You · took over" is a derived view tag, not a composer arm.
+{Captain, Engineer, Reviewer, Scout, ConflictResolver, BoardMember} (`RootOrc`/`ProjectOrc` excluded), else
+`OrchestratorSurface`; `dockSourceFor` (gateway-free) decides identity + `runState` only, the gateway hydrates
+`awaiting`/`stream`. It SHALL define the `ComposerState` union with arms `OrchestratorDirective | WorkerLive |
+WorkerIdle | AwaitingText | AwaitingChoice | Stalled | Dead`, derived by `composerStateFor(runState,
+awaitingKind?, role, runPresent)` — total and `never`-defaulted on both `RunState` and `AwaitingKind`. The
+**send command is split by modality**: Working/Idle/Question → `SendPrompt`/`ProvideAnswer` (free text);
+Permission/Menu → `AnswerPrompt{PromptAnswer}`; `Unknown`/null await → `AwaitingText` (safe superset).
 
-#### Scenario: A permission await surfaces typed answers, a question surfaces free text
-- **WHEN** a run is `Awaiting` with `AwaitingKind = Permission` (resp. `Question`)
-- **THEN** `composerStateFor` yields `AwaitingChoice` exposing `Approve|Deny` via `AnswerPrompt` (resp.
-  `AwaitingText` sending free text via `SendPrompt`); an `Unknown` await yields `AwaitingText`
+The **`AwaitingChoice` arm SHALL carry enumerated choices** — `answers: readonly { label: string; answer:
+PromptAnswer }[]` — rather than a tag-only option, so a faithful typed affordance can be rendered (the prior
+`{answer: "Choice"}` could not name a menu index). **Permission** populates `[{label:"Approve", answer:Approve},
+{label:"Deny", answer:Deny}]` (derivable). **Menu** options are **not on the wire** (`AgentAwaitingInput` carries
+only the `AwaitingKind`); the arm's type is ready for them, but populating Menu choices requires a backend
+read-projection addition (escalated as a follow-up) — the Domain SHALL NOT fabricate menu options, and a Menu
+await SHALL NOT silently degrade to free-text into a menu.
 
-#### Scenario: Hub/Project are non-conversational
-- **WHEN** `dockSourceFor` is called for a Workspace (Hub) or Project entity with no inhabiting agent run
-- **THEN** it yields `OrchestratorSurface` (War Log + affordances + inbox) and the composer is
-  `OrchestratorDirective` — no transcript, no free-text send
+#### Scenario: AwaitingChoice carries enumerated typed answers
+- **WHEN** a Permission await is derived
+- **THEN** `AwaitingChoice.answers` is `[{label:"Approve", answer:Approve}, {label:"Deny", answer:Deny}]`, each
+  carrying a real `PromptAnswer` the `Composer` can fire via `AnswerPrompt` — not a tag-only `Choice`
+
+#### Scenario: Menu options are awaited from the wire, never faked
+- **WHEN** a Menu await is derived but the wire carries no options
+- **THEN** the arm models the Menu shape with no fabricated choices (the options await the escalated backend
+  read-projection addition) — it does not degrade to a free-text box
 
 ### Requirement: The supporting Domain derivations the surfaces depend on
 The Domain SHALL additionally provide, as pure total functions: the **roster derivation** (which run inhabits

@@ -1,0 +1,79 @@
+# Backend follow-ups — the durable escalation ledger
+
+**Purpose.** A standing accumulation point for backend wire/command-surface gaps that frontend (or other)
+work discovers and **escalates rather than fakes** (the "do not fake — escalate a wire addition" mandate).
+Each frontend change that hits a gap records it HERE (not only in its own soon-to-archive change body + the
+rolling `next-prompt.md`, which evaporate). A small backend sweep change closes a batch of these **before the
+phase that needs them** — exactly as `add-ui-read-projections` was the Phase-4 backend predecessor and
+`close-homeless-backend-gaps` was the homeless-gap sweep. **Nothing here may float: each item names the surface
+it blocks and the phase by which it must close.**
+
+Status legend: **OPEN** (needs a backend change) · **DECIDED** (resolved by a deliberate decision, no change
+needed) · **CLOSED** (a backend change shipped it).
+
+---
+
+## OPEN — to sweep into a Phase-5 backend predecessor (before Phase-5 surfaces are built)
+
+### BF-1 — `AgentAwaitingInput` carries no Menu options
+- **Gap.** `EventKind::AgentAwaitingInput { run, kind: AwaitingKind }` (and `AwaitingKind = Permission |
+  Question | Menu | Unknown`) carries only the *kind*, not the **menu's actual options**. So a `Menu` await is
+  unrenderable: the UI knows it's a menu but not the choices.
+- **Why it matters.** The `Composer`'s `AwaitingChoice` arm (R3) must surface typed `AnswerPrompt` affordances.
+  `Permission` → `Approve/Deny` is derivable client-side. **`Menu` options are not on the wire** — and we must
+  NOT fabricate options or degrade a Menu to a free-text box (R3).
+- **Needed.** Surface the menu's options (labels + indices) on the await fact (extend `AgentAwaitingInput` /
+  the await projection) so `AwaitingChoice.answers` can be populated with real `Choice{index}` entries.
+- **Blocks.** The Phase-5 **Session** surface rendering a live `Menu` await. (Permission awaits render now.)
+- **Discovered by.** `add-frontend-view-primitives` (3a). **Status: OPEN.**
+
+### BF-2 — `CreateGoal` carries no planning-seed, mode, or co-plan toggle
+- **Gap.** `EntityCommand::CreateGoal { project, name, branch, phase, involve }` has **no field for the user's
+  planning seed** (the "direction" or pasted full plan that drives `PlanMode::{Draft|Extend|Critique}`) and
+  **no co-plan toggle**. `PlanMode` lives only on the board-internal `Plan` value. Archived 3b `tasks.md` §2.2
+  states it outright: *"the edge delivers a generic deliberation kickoff. Remaining: auto-detect the mode from
+  the goal input + deliver the direction/pasted-plan seed (vs the generic kickoff)."*
+- **Why it matters.** As deployed, the co-planning board deliberates from a **generic kickoff** — the user's
+  actual goal direction / pasted plan never reaches the daemon, so Draft/Extend/Critique cannot be
+  input-driven. This is an **acknowledged-incomplete backend feature**, not merely a UI data-need: the
+  co-planning board does not yet do what `co-planning-board` intends (seed-driven deliberation).
+- **Needed.** A `planning_seed` (text) + `PlanMode` (or auto-detect input) + co-plan toggle on `CreateGoal`
+  (or a companion command), threaded to the board kickoff so the seed/mode drive deliberation.
+- **Blocks.** The Phase-5 **New-goal** surface (§14: "bring a plan or a direction" + "shape the plan with me"
+  toggle) AND the correct behavior of the already-shipped co-planning board.
+- **Discovered by.** the Phase-4 gap-coverage sweep (2026-06-16); rooted in archived 3b §2.2 "Remaining".
+  **Status: OPEN.**
+
+> **Homing.** BF-1 + BF-2 are Phase-5 prerequisites. Scaffold a small **Phase-5 backend predecessor** change
+> (sibling to `add-ui-read-projections`) that closes this batch **before** the Phase-5 Session / New-goal
+> surfaces are built. Any further escalations discovered while scaffolding 3b/3c/4 append here.
+
+---
+
+## DECIDED — resolved by decision, no backend change
+
+### BF-D1 — backend lag-signal for dropped AgentStream (considered, declined)
+- The Phase-4 board (R8) considered a server→client lag signal for silently-dropped AgentStream bytes.
+  **Decision:** client-side `Seq` gap-detection + an **honest "reconnected" seam** is the chosen recovery
+  (AgentStream is ephemeral/non-resumable by design). `Resync` already covers the durable Fleet topic. No
+  backend lag-signal is added unless a concrete need re-surfaces. **Status: DECIDED.**
+
+---
+
+## SOFT — homed to a phase, mechanism not yet scaffolded (low risk)
+
+- **Config-write seam** (editing budget caps / config from the UI) → **Phase-5 Settings surface + a
+  config-write seam**. The deployed `config-resolution` re-resolve entry point already backs it; only the
+  write mechanism + UI are deferred. (`add-ui-read-projections` reads config; it never claimed to write it.)
+- **`AutoResolveTrigger` 1:1-per-kind consolidation** → a **future refactor** (a modeling smell logged in
+  `add-ui-read-projections` design + ADRs; existing code is correct — this is cleanup, not a gap).
+
+---
+
+## CLOSED (for the record)
+
+The Phase-4 audit's R1 read-projection wave (cost query/event, `Plan{goal}` query, budget-alert→Inbox,
+round-bearing status, War-Log/`GoalHistory`/`ConditionHistory`, `Roster`/`Dependencies`/`ProjectConfig`,
+`created_at`, worktree path, `caused_by`, `Resync`) — **CLOSED by `add-ui-read-projections`** (archived
+2026-06-15). The homeless backend gaps (Captain provisioning, cost month-window, dead config, Investigate→Plan)
+— **CLOSED by `close-homeless-backend-gaps`**.
