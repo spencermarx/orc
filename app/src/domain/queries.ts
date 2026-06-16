@@ -9,6 +9,7 @@
 import type {
   BeadView,
   CostFigure,
+  DependencyEdge,
   EntityRef,
   InboxEntry,
   QueryResultKind,
@@ -32,6 +33,13 @@ export function rosterFrom(results: QueryResults): RosterEntry[] {
 export function beadsFrom(results: QueryResults): BeadView[] {
   const out: BeadView[] = [];
   for (const r of Object.values(results)) if (r.query === "Beads") out.push(...r.beads);
+  return out;
+}
+
+/** Every `Dependencies` result's edges, flattened (a fleet may seed several goals). */
+export function dependenciesFrom(results: QueryResults): DependencyEdge[] {
+  const out: DependencyEdge[] = [];
+  for (const r of Object.values(results)) if (r.query === "Dependencies") out.push(...r.edges);
   return out;
 }
 

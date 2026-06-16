@@ -47,7 +47,7 @@ export {
 
 // Pure selectors over the seeded query-results map (roster/beads/inbox/cost slices).
 export type { QueryResults } from "./queries";
-export { rosterFrom, beadsFrom, inboxFrom, beadForRun, costFigureFor } from "./queries";
+export { rosterFrom, beadsFrom, dependenciesFrom, inboxFrom, beadForRun, costFigureFor } from "./queries";
 
 // Compact relative-age formatter (the bead-card footer).
 export { formatAge } from "./age";
