@@ -29,6 +29,7 @@ competing source.
 | [020](ADR-020-hand-rolled-deterministic-dag-layout.md) | Hand-rolled deterministic DAG layout (hooks-owned pure module) — buy nothing | **Accepted** | `frontend-dependency-graph` (Phase 4 ch.3c — longest-path + centerline-mirror + bezier, golden-snapshot-deterministic; the join-skew contract; zero new deps) |
 | [021](ADR-021-spa-routing-breadcrumb-canonical-back-stack.md) | SPA-only TanStack Router; the breadcrumb is the canonical back-stack, not browser history | **Accepted** | `frontend-shell-routing` (Phase 4 ch.4a — the SPA route tree + the route-derived canonical breadcrumb; the only new dep, Router ≠ the cut Query) |
 | [022](ADR-022-matchmedia-shell-selection-state-continuity.md) | matchMedia shell-selection (mount one shell) + state-continuity in the shared core | **Accepted** | `frontend-shell-routing` (Phase 4 ch.4a — `useViewport` mounts one shell; the tiny `useSyncExternalStore` shell store above the swap) |
+| [023](ADR-023-degraded-shell-render-map-live-dock.md) | The degraded-shell render map + the live Dock (one VM, two presentations); error boundaries; no optimistic reconcile | **Accepted** | `frontend-shell-resilience` (Phase 4 ch.4b — `useDock` + props-only `Dock`; the exhaustive `ConnectionStatus` degraded switch; route/app error boundaries; the Rejected-toast) |
 
 Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
 their specs are implemented and verified (see the change `tasks.md` §7). Phase 2 accepted ADR-001 and
@@ -133,3 +134,19 @@ TanStack Router — Router ≠ the cut Query — + the breadcrumb-canonical-back
 skeleton (`App.tsx`/`StreamedPane.tsx`) was deleted in a direct cutover and its e2e re-pointed at the shell.
 The live Dock container + the R9 degraded shell + the R10 end-to-end lane are change 4b; the screens, the
 ⌘K palette content, the bento⇄graph toggle, and the bead picker are Phase 5.
+
+**Phase 4 change 4b (the live capstone) — completes Phase 4** — the
+[`add-frontend-shell-resilience`](../../openspec/specs/frontend-shell-resilience/spec.md) change landed one
+new capability ([`frontend-shell-resilience`](../../openspec/specs/frontend-shell-resilience/spec.md)): the
+**live Dock** (`useDock` returns the VM; a props-only `Dock` chrome renders it — one VM, two presentations,
+no fifth `features/` layer; `DockSlot` deleted), the **R9 resilience UI** (the exhaustive `never`-defaulted
+`ConnectionStatus` degraded-shell render map — Connecting/Connected/Reconnecting/Disconnected, the dock
+disabled-but-visible when down; the per-route + top-level error boundaries; the Rejected-toast with **no
+optimistic reconcile**), the deferred breakpoint→DAG-`orientation` + jump→`onSelectBead` wiring, and the
+minimally-lit live Session/Goal mains. It **adds ADR-023** (the degraded-shell render map + the live Dock +
+error boundaries + no-optimistic-reconcile). Zero new runtime deps. A latent `useProjection` selector-identity
+cache bug was fixed. The 3b/4a throwaway harness lanes (the walking-skeleton + the bead-card lane) were
+retired in a direct cutover; the **R10 scripted browser lane** (vs the real `orcd` + `fake-agent`) is the
+live proof. Three R10 legs the current daemon cannot drive in wall-clock — stall→respawn, an Inbox condition,
+the Disconnected overlay — are proven in the RTL lane and (where backend work is needed) escalated to the
+durable `backend-follow-ups.md` ledger (BF-5/BF-6), homed to the Phase-5 backend predecessor sweep.
