@@ -31,8 +31,8 @@ const delta = (
 ): ServerMessage => ({ type: "Delta", data: { project: P, topic, seq, event, caused_by } });
 const fleet = (seq: number, event: EventKind, caused_by: CorrelationId | null = null) =>
   delta(FLEET, seq, event, caused_by);
-const output = (run: string, seq: number, chunk: string) =>
-  delta(stream(run), seq, { event: "AgentOutput", run, chunk });
+const output = (run: string, seq: number, bytes: string) =>
+  delta(stream(run), seq, { event: "AgentOutput", run, bytes });
 
 /** Fold a sequence of frames from the initial state, collecting all outbound messages. */
 function run(...msgs: ServerMessage[]): { state: FoldState; outbound: FoldResult["outbound"][number][] } {
@@ -52,7 +52,7 @@ describe("fold — Fleet roster", () => {
       snapshot(FLEET, 0),
       fleet(1, { event: "AgentSpawned", run: "r1", role: "Engineer", harness: "Fake" }),
       fleet(2, { event: "AgentRunStateChanged", run: "r1", run_state: "Awaiting" }),
-      fleet(3, { event: "AgentAwaitingInput", run: "r1", kind: "Permission" }),
+      fleet(3, { event: "AgentAwaitingInput", run: "r1", detail: { awaiting: "Permission" } }),
     );
     expect(state.runs.r1).toEqual({
       run: "r1",
@@ -88,7 +88,7 @@ describe("fold — Seq gap detection (Fleet, durable)", () => {
       snapshot(FLEET, 0),
       fleet(1, { event: "DaemonReady", version: "1" }),
       // seq jumps 1 → 3 (seq 2 lost): a gap.
-      fleet(3, { event: "GoalCreated", goal: "g1", project: P, name: "n", branch: "b", phase: "Plan", involve: {} as never }),
+      fleet(3, { event: "GoalCreated", goal: "g1", project: P, name: "n", branch: "b", phase: "Plan", involve: {} as never, planning_seed: null }),
     );
     expect(outbound).toContainEqual({ type: "Subscribe", data: { project: P, topic: FLEET, from: 1 } });
     // The out-of-order delta is NOT folded — the replay will deliver seq 2 then 3.

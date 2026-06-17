@@ -182,7 +182,9 @@ function applyEvent(state: FoldState, delta: DeltaData): FoldState {
 function foldStreamEvent(state: FoldState, run: RunId, event: EventKind): FoldState {
   if (event.event !== "AgentOutput") return state;
   const prev = state.streams[run] ?? { run, chunks: [], reconnected: false };
-  const chunks = [...prev.chunks, event.chunk].slice(-STREAM_RING_CAPACITY);
+  // The stream now carries raw terminal `bytes` (valid-UTF-8 by construction) in place of `chunk`;
+  // the ANSI parser already expects raw VT bytes, so this is a field rename only.
+  const chunks = [...prev.chunks, event.bytes].slice(-STREAM_RING_CAPACITY);
   return { ...state, streams: { ...state.streams, [run]: { ...prev, chunks } } };
 }
 
@@ -205,8 +207,10 @@ function foldFleetEvent(state: FoldState, event: EventKind): FoldState {
     case "AgentRunStateChanged":
       return patchRun(state, event.run, (r) => ({ ...r, runState: event.run_state }));
     case "AgentAwaitingInput":
-      // G2: fold the latest awaited modality per run so `AwaitingChoice` is reachable.
-      return patchRun(state, event.run, (r) => ({ ...r, awaiting: event.kind }));
+      // G2: fold the latest awaited modality per run. The await now carries the option-bearing
+      // `detail`; its discriminant tag is the narrow `AwaitingKind` (the renderable `Menu` options
+      // ride `detail` to the Phase-5 Session surface, which consumes them there).
+      return patchRun(state, event.run, (r) => ({ ...r, awaiting: event.detail.awaiting }));
     case "AgentRespawned":
       return patchRun(state, event.run, (r) => ({ ...r, runState: "Working", awaiting: null }));
     case "AgentReaped":

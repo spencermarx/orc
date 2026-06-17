@@ -30,7 +30,12 @@ export function warLogRowLabel(event: EventKind): WarLogRowLabel {
     case "AgentRunStateChanged":
       return { label: `Run ${event.run_state.toLowerCase()}`, treatment: "state-idle" };
     case "AgentAwaitingInput":
-      return { label: `Awaiting ${event.kind.toLowerCase()}`, treatment: "state-awaiting" };
+      // The await now carries the option-bearing `detail`; its discriminant tag is the narrow kind
+      // (the renderable `Menu` options stay deferred to the Phase-5 Session surface).
+      return {
+        label: `Awaiting ${event.detail.awaiting.toLowerCase()}`,
+        treatment: "state-awaiting",
+      };
     case "AgentRespawned":
       return { label: "Agent respawned", treatment: "state-stalled" };
     case "AgentReaped":

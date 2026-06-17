@@ -66,9 +66,9 @@ function connectedGateway(options?: GatewayOptions) {
   return { gateway, wrapper, push, latest };
 }
 
-const outputDelta = (run: RunId, seq: number, chunk: string): ServerMessage => ({
+const outputDelta = (run: RunId, seq: number, bytes: string): ServerMessage => ({
   type: "Delta",
-  data: { project: P, topic: { topic: "AgentStream", run }, seq, event: { event: "AgentOutput", run, chunk }, caused_by: null },
+  data: { project: P, topic: { topic: "AgentStream", run }, seq, event: { event: "AgentOutput", run, bytes }, caused_by: null },
 });
 
 describe("useConnection", () => {
