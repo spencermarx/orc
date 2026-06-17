@@ -107,7 +107,9 @@ async fn boot_with(fx: &TmuxFixture, dir: &std::path::Path, transcripts: bool) -
     .unwrap();
     let host = orcd::TmuxAgentHost::new(fx.server().clone(), fake_agent_bin())
         .with_personas_dir(Some(personas))
-        .with_transcripts_dir(transcripts.then(|| dir.join("transcripts")));
+        .with_transcripts_dir(transcripts.then(|| dir.join("transcripts")))
+        // The durable terminal-output log is always on (BF-4) — the AgentStream tails it.
+        .with_logs_dir(Some(dir.join("logs")));
     serve(
         ServeConfig {
             token: "test-token".into(),
@@ -115,6 +117,7 @@ async fn boot_with(fx: &TmuxFixture, dir: &std::path::Path, transcripts: bool) -
             version: "test".into(),
             // No root tier: each project's `.orc/config` carries everything these tests need.
             config_root: None,
+            health_policy: orc_engine::HealthPolicy::default(),
         },
         host,
         0,
@@ -195,6 +198,7 @@ async fn create_hierarchy(
             branch: "orc/goal/g".into(),
             phase: LifecyclePhase::Build,
             involve: Default::default(),
+            planning_seed: None,
         }),
     )
     .await;
@@ -275,6 +279,7 @@ async fn create_project_and_goal(
             branch: "orc/goal/g".into(),
             phase,
             involve: Default::default(),
+            planning_seed: None,
         }),
     )
     .await;

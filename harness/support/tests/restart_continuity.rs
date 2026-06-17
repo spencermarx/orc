@@ -89,6 +89,7 @@ fn run_scenario(config: OrchestrationConfig) -> (OrchestrationState, Db, Project
                     branch: "orc/goal/g".into(),
                     phase: LifecyclePhase::Build,
                     involve: InvolveOverrides::default(),
+                    planning_seed: None,
                 },
             )
             .unwrap();

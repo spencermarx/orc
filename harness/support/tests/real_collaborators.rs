@@ -28,7 +28,7 @@ fn drives_real_tmux_git_and_sqlite() {
                 "fleet",
                 &orc_protocol::domain::EventKind::AgentOutput {
                     run: orc_protocol::domain::RunId::new("r-rc"),
-                    chunk: format!("chunk-{n}"),
+                    bytes: orc_protocol::domain::TerminalBytes::new(format!("chunk-{n}")),
                 },
             )
             .unwrap();

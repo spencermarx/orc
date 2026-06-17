@@ -3,7 +3,7 @@
 //! Inbox projection + mechanical mappings (§3), work-tracking (§5), and rebuild == incremental (§6).
 
 use orc_protocol::domain::{
-    AgentRole, AutoResolveTrigger, AwaitingKind, BeadId, ConditionKind, DomainStatusKind,
+    AgentRole, AutoResolveTrigger, AwaitingDetail, BeadId, ConditionKind, DomainStatusKind,
     EntityCommand, EntityRef, EventKind, GoalId, Harness, IdempotencyKey, LifecyclePhase,
     ProjectId, RunId, WorkspaceId,
 };
@@ -48,6 +48,7 @@ fn create_goal(db: &mut Db, k: &str, project: &ProjectId) -> GoalId {
                 branch: "goal/g".into(),
                 phase: LifecyclePhase::Build,
                 involve: Default::default(),
+                planning_seed: None,
             },
         )
         .unwrap();
@@ -145,6 +146,7 @@ fn created_entities_carry_the_live_execution_fields_end_to_end() {
                 branch: "orc/goal/g".into(),
                 phase: LifecyclePhase::Build,
                 involve: involve.clone(),
+                planning_seed: None,
             },
         )
         .unwrap();
@@ -200,6 +202,80 @@ fn created_entities_carry_the_live_execution_fields_end_to_end() {
     assert_eq!(view.acceptance_criteria, "the engineer spawns");
     assert_eq!(view.provision, None, "NULL = not-yet-provisioned (typed)");
     assert_eq!(db.bead_provision(&bead).unwrap(), None);
+}
+
+#[test]
+fn create_goal_persists_the_planning_seed_distinct_from_the_name() {
+    // BF-2 regression lock: a multi-paragraph planning seed is preserved in full and kept distinct
+    // from the short display name (the deleted `goal_name`-as-seed overload could never do both).
+    let mut db = db();
+    let project = create_project(&mut db, "k1");
+    let seed = "Critique this plan:\n\nPara one — the data model.\n\nPara two — the seam.";
+    let r = db
+        .apply_command(
+            &key("g-seed"),
+            &EntityCommand::CreateGoal {
+                project: project.clone(),
+                name: "fix-auth".into(),
+                branch: "orc/goal/g".into(),
+                phase: LifecyclePhase::Plan,
+                involve: Default::default(),
+                planning_seed: Some(seed.to_string()),
+            },
+        )
+        .unwrap();
+    // The GoalCreated event carries both, independently.
+    let goal = match &r.deltas[0].event {
+        EventKind::GoalCreated {
+            goal,
+            name,
+            planning_seed,
+            ..
+        } => {
+            assert_eq!(name, "fix-auth", "name stays a short label");
+            assert_eq!(
+                planning_seed.as_deref(),
+                Some(seed),
+                "the full multi-paragraph seed is carried (not truncated into the name)"
+            );
+            goal.clone()
+        }
+        other => panic!("expected GoalCreated, got {other:?}"),
+    };
+    // Persisted on the goal row → restored by hydration (the orchestration board's seed source).
+    let hydrated = db.hydrate_orchestration().unwrap();
+    let hg = hydrated.goals.iter().find(|g| g.id == goal).unwrap();
+    assert_eq!(hg.name, "fix-auth");
+    assert_eq!(hg.planning_seed.as_deref(), Some(seed));
+
+    // An absent seed is the valid Draft (compose-from-scratch) state.
+    let r2 = db
+        .apply_command(
+            &key("g-draft"),
+            &EntityCommand::CreateGoal {
+                project: project.clone(),
+                name: "draft-goal".into(),
+                branch: "orc/goal/g2".into(),
+                phase: LifecyclePhase::Plan,
+                involve: Default::default(),
+                planning_seed: None,
+            },
+        )
+        .unwrap();
+    let draft = match &r2.deltas[0].event {
+        EventKind::GoalCreated {
+            goal,
+            planning_seed,
+            ..
+        } => {
+            assert_eq!(planning_seed.as_deref(), None, "None ⇒ Draft");
+            goal.clone()
+        }
+        other => panic!("expected GoalCreated, got {other:?}"),
+    };
+    let hydrated = db.hydrate_orchestration().unwrap();
+    let dg = hydrated.goals.iter().find(|g| g.id == draft).unwrap();
+    assert_eq!(dg.planning_seed, None);
 }
 
 #[test]
@@ -408,7 +484,7 @@ fn repeated_awaiting_facts_yield_one_question_that_clears_on_resume() {
             &Topic::Fleet,
             &EventKind::AgentAwaitingInput {
                 run: run.clone(),
-                kind: AwaitingKind::Question,
+                detail: AwaitingDetail::Question,
             },
         )
         .unwrap();
@@ -449,7 +525,7 @@ fn permission_awaits_emit_no_condition() {
         &Topic::Fleet,
         &EventKind::AgentAwaitingInput {
             run,
-            kind: AwaitingKind::Permission,
+            detail: AwaitingDetail::Permission,
         },
     )
     .unwrap();
@@ -457,6 +533,95 @@ fn permission_awaits_emit_no_condition() {
         db.inbox(&project).unwrap().is_empty(),
         "Permission is answered by the write path — no QUESTION"
     );
+}
+
+#[test]
+fn a_bare_fleet_run_question_surfaces_on_its_project_and_clears() {
+    // BF-6 lock: a **bare fleet run** (launched directly, inhabiting the system project — no
+    // goal/bead) whose binding resolves to `EntityRef::Project` surfaces a QUESTION on that project,
+    // so the zero-unanswered invariant holds for every run, orchestrated or not (no entity-kind guard).
+    let mut db = db();
+    let project = ProjectId::new(orc_store::SYSTEM_PROJECT_ID);
+    let run = RunId::new("fleet-run");
+    db.apply_spawn(
+        &key("spawn"),
+        &run,
+        &EntityRef::Project(project.clone()),
+        AgentRole::Engineer,
+        Harness::Fake,
+    )
+    .unwrap();
+    // A repeated Question await raises exactly one open QUESTION on the project (Inbox / needs-you).
+    for _ in 0..2 {
+        db.record_engine_event(
+            &project,
+            &Topic::Fleet,
+            &EventKind::AgentAwaitingInput {
+                run: run.clone(),
+                detail: AwaitingDetail::Question,
+            },
+        )
+        .unwrap();
+    }
+    let inbox = db.inbox(&project).unwrap();
+    assert_eq!(inbox.len(), 1, "exactly one open QUESTION on the project");
+    assert_eq!(inbox[0].condition.kind, ConditionKind::Question);
+    assert_eq!(inbox[0].condition.on, EntityRef::Project(project.clone()));
+    // Resuming (out of Awaiting) auto-resolves it — for a project-inhabited run as for a bead one.
+    db.record_engine_event(
+        &project,
+        &Topic::Fleet,
+        &EventKind::AgentRunStateChanged {
+            run: run.clone(),
+            run_state: orc_protocol::domain::RunState::Working,
+        },
+    )
+    .unwrap();
+    assert!(db.inbox(&project).unwrap().is_empty(), "cleared on resume");
+    // Re-awaiting raises one again (idempotent, open_exists-guarded).
+    db.record_engine_event(
+        &project,
+        &Topic::Fleet,
+        &EventKind::AgentAwaitingInput {
+            run: run.clone(),
+            detail: AwaitingDetail::Question,
+        },
+    )
+    .unwrap();
+    assert_eq!(db.inbox(&project).unwrap().len(), 1, "re-await raises one");
+    // A Permission / Menu await on the same bare run raises no condition.
+    db.record_engine_event(
+        &project,
+        &Topic::Fleet,
+        &EventKind::AgentRunStateChanged {
+            run: run.clone(),
+            run_state: orc_protocol::domain::RunState::Working,
+        },
+    )
+    .unwrap();
+    for detail in [
+        AwaitingDetail::Permission,
+        AwaitingDetail::Menu {
+            options: vec![orc_protocol::domain::MenuOption {
+                index: 0,
+                label: "Yes".into(),
+            }],
+        },
+    ] {
+        db.record_engine_event(
+            &project,
+            &Topic::Fleet,
+            &EventKind::AgentAwaitingInput {
+                run: run.clone(),
+                detail,
+            },
+        )
+        .unwrap();
+        assert!(
+            db.inbox(&project).unwrap().is_empty(),
+            "Permission/Menu emit no condition on a bare fleet run"
+        );
+    }
 }
 
 #[test]

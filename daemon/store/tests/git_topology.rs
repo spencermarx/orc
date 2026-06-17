@@ -87,6 +87,7 @@ fn make_project_goal_bead(db: &mut Db) -> (ProjectId, GoalId, BeadId) {
                 branch: "goal/g".into(),
                 phase: LifecyclePhase::Build,
                 involve: Default::default(),
+                planning_seed: None,
             },
         )
         .unwrap()
@@ -352,6 +353,7 @@ fn live_project(
                 branch: "orc/goal/g".into(),
                 phase: LifecyclePhase::Build,
                 involve: Default::default(),
+                planning_seed: None,
             },
         )
         .unwrap()

@@ -10,9 +10,9 @@ use orc_engine::{
 };
 use orc_protocol::domain::{
     AgentCommand, AgentRole, AutoResolveTrigger, AutonomyPosture, BeadId, CommandKind,
-    ConditionCause, ConditionId, ConditionKind, DomainStatus, DomainStatusKind, EntityCommand, EntityRef,
-    EventKind, FoundKind, GateKind, GoalId, Harness, LifecyclePhase, Plan, PlanMode, PlannedBead,
-    ProjectId, RunId, WorkerSignal,
+    ConditionCause, ConditionId, ConditionKind, DomainStatus, DomainStatusKind, EntityCommand,
+    EntityRef, EventKind, FoundKind, GateKind, GoalId, Harness, LifecyclePhase, Plan, PlanMode,
+    PlannedBead, ProjectId, RunId, WorkerSignal,
 };
 
 // ── Phase 3b board helpers ────────────────────────────────────────────────────────────────────────────
@@ -113,6 +113,7 @@ fn seeded(config: OrchestrationConfig, phase: LifecyclePhase, beads: &[&str]) ->
             branch: "goal/g".into(),
             phase,
             involve: Default::default(),
+            planning_seed: None,
         }),
     )
     .0;
@@ -445,6 +446,7 @@ fn ready_beads_dispatch_engineers_under_the_per_project_cap_and_throttle_over_it
             branch: "goal/g".into(),
             phase: LifecyclePhase::Dispatch,
             involve: Default::default(),
+            planning_seed: None,
         }),
     )
     .0;
@@ -515,6 +517,7 @@ fn two_projects_with_different_caps_are_each_honored() {
                     branch: format!("goal/{goal}"),
                     phase: LifecyclePhase::Dispatch,
                     involve: Default::default(),
+                    planning_seed: None,
                 },
                 now_ms: 0,
             },
@@ -1566,6 +1569,7 @@ fn a_per_goal_involve_override_beats_the_project_default() {
                 goal_review: None,
                 delivery: None,
             },
+            planning_seed: None,
         }),
     )
     .0;

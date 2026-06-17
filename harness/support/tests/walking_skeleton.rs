@@ -79,8 +79,9 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
             db: Db::open(&db_path).unwrap(),
             version: "test".into(),
             config_root: None,
+            health_policy: orc_engine::HealthPolicy::default(),
         },
-        TmuxAgentHost::new(tmux.clone(), bin.clone()),
+        TmuxAgentHost::new(tmux.clone(), bin.clone()).with_logs_dir(Some(dir.path().join("logs"))),
         0,
     )
     .await
@@ -144,8 +145,11 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
     let deadline = Instant::now() + Duration::from_secs(10);
     while let Some(msg) = recv(&mut ws, deadline.saturating_duration_since(Instant::now())).await {
         if let ServerMessage::Delta(d) = msg {
-            if let EventKind::AgentOutput { chunk, .. } = &d.event {
-                if chunk.contains("wsk") || chunk.contains("fake-agent ready") {
+            if let EventKind::AgentOutput { bytes, .. } = &d.event {
+                // The stream is now the raw `pipe-pane` byte tail (SGR/CSI intact). The fake's
+                // spinner/"done thinking" output reaches the subscriber — proof the live stream flows
+                // (the very first line can race the pipe-pane setup, so we key off later output).
+                if bytes.as_str().contains("thinking") || bytes.as_str().contains("done") {
                     saw_output = true;
                     break;
                 }
@@ -167,8 +171,9 @@ async fn walking_skeleton_round_trips_streams_and_survives_restart() {
             db: Db::open(&db_path).unwrap(),
             version: "test".into(),
             config_root: None,
+            health_policy: orc_engine::HealthPolicy::default(),
         },
-        TmuxAgentHost::new(tmux.clone(), bin.clone()),
+        TmuxAgentHost::new(tmux.clone(), bin.clone()).with_logs_dir(Some(dir.path().join("logs"))),
         0,
     )
     .await

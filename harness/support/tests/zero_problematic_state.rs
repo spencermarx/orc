@@ -12,7 +12,8 @@ use std::time::Duration;
 
 use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, HealthPolicy};
 use orc_protocol::domain::{
-    AgentRole, AwaitingKind, EventKind, Harness, LivenessFact, PromptAnswer, RunId, RunState,
+    AgentRole, AwaitingDetail, AwaitingKind, EventKind, Harness, LivenessFact, PromptAnswer, RunId,
+    RunState,
 };
 use orc_supervisor::{
     answer_prompt, launch, reconcile_orphans, AgentLaunch, AnswerOutcome, OrphanDisposition,
@@ -296,7 +297,7 @@ fn unanswered_prompt_is_surfaced_and_answerable() {
     assert!(matches!(
         fact,
         LivenessFact::AwaitingInput {
-            kind: AwaitingKind::Permission
+            detail: AwaitingDetail::Permission
         }
     ));
 

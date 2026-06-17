@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use orc_cassette::AwaitingKind;
-use orc_protocol::domain::{AgentObservation, AgentRole, Harness, PromptAnswer, RunId};
+use orc_protocol::domain::{AgentObservation, AgentRole, Harness, RunId};
 use orc_supervisor::{adapters, Adapter, AdapterLaunch, HarnessAdapter, TmuxServer};
 
 use orc_harness::{fake_agent_bin, wait_until, TmuxFixture};
@@ -126,17 +126,25 @@ fn run_contract(adapter: &Adapter, server: &TmuxServer, fake_bin: &Path) {
         "{harness:?}: the recorded ready frame classifies as idle/turn-complete"
     );
     for p in &cassette.prompts {
+        // The recorded prompt classifies as exactly the option-bearing detail the cassette defines: a
+        // menu with recorded options → `Menu{options}`; a menu the recording could not segment → the
+        // documented `Unknown` fail-safe (still awaiting, just not blindly answerable).
         assert_eq!(
             adapter.classify_capture(&p.frame.render),
-            Some(AgentObservation::AwaitingInput { kind: p.kind }),
-            "{harness:?}: the recorded {:?} prompt classifies as awaiting",
+            Some(AgentObservation::AwaitingInput { detail: p.detail() }),
+            "{harness:?}: the recorded {:?} prompt classifies as its detail",
             p.kind
         );
+        // The recorded grammar covers its own first answer (Approve for a trust menu / permission, a
+        // Choice for the enumerated fake menu) — answering keys off the kind + grammar, not the detail.
+        let answer = &p
+            .grammar
+            .first()
+            .expect("a recorded prompt carries answer grammar")
+            .answer;
         assert!(
-            adapter
-                .answer_keys(p.kind, &PromptAnswer::Approve)
-                .is_some(),
-            "{harness:?}: the recorded grammar covers Approve for {:?}",
+            adapter.answer_keys(p.kind, answer).is_some(),
+            "{harness:?}: the recorded grammar covers its own answer for {:?}",
             p.kind
         );
     }
@@ -161,17 +169,28 @@ fn run_contract(adapter: &Adapter, server: &TmuxServer, fake_bin: &Path) {
     // recording captured a distinct resolved frame) verified.
     for p in &cassette.prompts {
         let kind = p.kind;
+        let detail = p.detail();
         assert!(
             wait_until(
                 || adapter.classify_capture(&capture(server, &pane))
-                    == Some(AgentObservation::AwaitingInput { kind }),
+                    == Some(AgentObservation::AwaitingInput {
+                        detail: detail.clone()
+                    }),
                 T
             ),
-            "{harness:?}: live {kind:?} prompt classified as awaiting"
+            "{harness:?}: live {kind:?} prompt classified as its detail"
         );
+        // Answer via the recorded grammar's first rule (Approve for a trust menu / permission; a Choice
+        // for the enumerated fake menu) — keyed off the kind + grammar, not the observed detail.
+        let answer = p
+            .grammar
+            .first()
+            .expect("a recorded prompt carries answer grammar")
+            .answer
+            .clone();
         let keys = adapter
-            .answer_keys(kind, &PromptAnswer::Approve)
-            .expect("recorded grammar covers Approve");
+            .answer_keys(kind, &answer)
+            .expect("recorded grammar covers its own answer");
         for key in &keys {
             if matches!(key.as_str(), "Enter" | "C-m") {
                 server.send_enter(&pane).unwrap();
@@ -179,11 +198,7 @@ fn run_contract(adapter: &Adapter, server: &TmuxServer, fake_bin: &Path) {
                 server.send_text(&pane, key).unwrap();
             }
         }
-        let resolved = p
-            .rule_for(&PromptAnswer::Approve)
-            .unwrap()
-            .resolved_signature
-            .clone();
+        let resolved = p.rule_for(&answer).unwrap().resolved_signature.clone();
         if !resolved.is_empty() {
             assert!(
                 wait_until(|| capture(server, &pane).contains(&resolved), T),

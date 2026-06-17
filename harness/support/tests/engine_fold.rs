@@ -4,7 +4,7 @@
 use orc_engine::{fold, EngineCommand, EngineEvent, EngineState, HealthPolicy};
 use orc_harness::apply_all;
 use orc_protocol::domain::{
-    AgentRole, AwaitingKind, EventKind, Harness, LivenessFact, RunId, RunState,
+    AgentRole, AwaitingDetail, EventKind, Harness, LivenessFact, RunId, RunState,
 };
 
 fn spawned(run: &str) -> EngineEvent {
@@ -80,7 +80,7 @@ fn no_input_variant_carries_a_domain_run_state() {
     let ev = liveness(
         "a",
         LivenessFact::AwaitingInput {
-            kind: AwaitingKind::Permission,
+            detail: AwaitingDetail::Permission,
         },
         0,
     );
