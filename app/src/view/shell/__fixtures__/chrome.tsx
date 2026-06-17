@@ -8,6 +8,7 @@ import { House, Inbox } from "lucide-react";
 import { Icon } from "../../components/Icon";
 import { PlaceholderMain } from "../PlaceholderMain";
 import type { ShellChrome } from "../types";
+import { ORCHESTRATOR } from "./dock";
 
 const noop = () => {};
 
@@ -30,6 +31,7 @@ export function makeChrome(overrides: Partial<ShellChrome> = {}): ShellChrome {
     onToggleSidebar: noop,
     onOpenPalette: noop,
     dockOpen: true,
+    dock: ORCHESTRATOR,
     main: (
       <PlaceholderMain
         title="Session"

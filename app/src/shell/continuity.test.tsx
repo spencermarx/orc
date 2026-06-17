@@ -33,8 +33,8 @@ describe("state continuity across the breakpoint", () => {
       app.store.dispatch({ type: "setReachTarget", target: REACH });
     });
 
-    // Desktop shell is mounted: the Dock column slot is present.
-    expect(screen.getByText(/live Dock/)).toBeTruthy();
+    // Desktop shell is mounted: the live Dock column region is present.
+    expect(screen.getByRole("region", { name: "Dock" })).toBeTruthy();
 
     // Cross the breakpoint → mobile.
     act(() => {
@@ -43,8 +43,8 @@ describe("state continuity across the breakpoint", () => {
 
     // The OTHER shell mounted: the desktop Dock column is gone; the mobile
     // conversation-bar is present (the dock-open state was respected, not reset).
-    await waitFor(() => expect(screen.getByText(/Conversation/)).toBeTruthy());
-    expect(screen.queryByText(/live Dock/)).toBeNull();
+    await waitFor(() => expect(screen.getByRole("region", { name: "Conversation" })).toBeTruthy());
+    expect(screen.queryByRole("region", { name: "Dock" })).toBeNull();
 
     // Route preserved (no lost place), breadcrumb preserved (still the Goal canonical path).
     expect(app.router.state.location.pathname).toBe("/p/X/g/Y");
@@ -58,7 +58,7 @@ describe("state continuity across the breakpoint", () => {
     act(() => {
       viewport.set(true);
     });
-    await waitFor(() => expect(screen.getByText(/live Dock/)).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole("region", { name: "Dock" })).toBeTruthy());
     expect(app.router.state.location.pathname).toBe("/p/X/g/Y");
     expect(app.store.getSnapshot().reachTarget).toEqual(REACH);
   });
