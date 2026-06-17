@@ -36,7 +36,9 @@ impl PaneLifecycle {
         match obs {
             AgentObservation::Producing => PaneLifecycle::Live,
             AgentObservation::TurnComplete => PaneLifecycle::Idle,
-            AgentObservation::AwaitingInput { kind } => PaneLifecycle::Awaiting { kind: *kind },
+            AgentObservation::AwaitingInput { detail } => PaneLifecycle::Awaiting {
+                kind: detail.kind(),
+            },
             AgentObservation::Exited { status } => PaneLifecycle::Dead { status: *status },
         }
     }
@@ -59,7 +61,9 @@ pub fn fact_for(obs: &AgentObservation) -> LivenessFact {
     match obs {
         AgentObservation::Producing => LivenessFact::OutputDelta,
         AgentObservation::TurnComplete => LivenessFact::TurnDone,
-        AgentObservation::AwaitingInput { kind } => LivenessFact::AwaitingInput { kind: *kind },
+        AgentObservation::AwaitingInput { detail } => LivenessFact::AwaitingInput {
+            detail: detail.clone(),
+        },
         AgentObservation::Exited { status } => LivenessFact::PaneDead { status: *status },
     }
 }
@@ -98,6 +102,7 @@ impl Watchdog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use orc_protocol::domain::{AwaitingDetail, MenuOption};
 
     #[test]
     fn lifecycle_advances_from_observations() {
@@ -109,10 +114,24 @@ mod tests {
         );
         assert_eq!(
             PaneLifecycle::Live.observe(&AgentObservation::AwaitingInput {
-                kind: AwaitingKind::Permission
+                detail: AwaitingDetail::Permission
             }),
             PaneLifecycle::Awaiting {
                 kind: AwaitingKind::Permission
+            }
+        );
+        // A menu await carries its options on the observation, but the lifecycle keeps the narrow kind.
+        assert_eq!(
+            PaneLifecycle::Live.observe(&AgentObservation::AwaitingInput {
+                detail: AwaitingDetail::Menu {
+                    options: vec![MenuOption {
+                        index: 0,
+                        label: "Yes".into()
+                    }]
+                }
+            }),
+            PaneLifecycle::Awaiting {
+                kind: AwaitingKind::Menu
             }
         );
         assert_eq!(
@@ -145,10 +164,10 @@ mod tests {
         );
         assert_eq!(
             fact_for(&AgentObservation::AwaitingInput {
-                kind: AwaitingKind::Question
+                detail: AwaitingDetail::Question
             }),
             LivenessFact::AwaitingInput {
-                kind: AwaitingKind::Question
+                detail: AwaitingDetail::Question
             }
         );
         assert_eq!(

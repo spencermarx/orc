@@ -138,7 +138,7 @@ mod tests {
             seq: Seq(seq),
             event: EventKind::AgentOutput {
                 run: RunId::new("r1"),
-                chunk: format!("d{seq}"),
+                bytes: orc_protocol::domain::TerminalBytes::new(format!("d{seq}")),
             },
             caused_by: None,
         }

@@ -102,7 +102,17 @@ impl FleetState {
     /// Rebuild fleet state from a reconcile sweep (e.g. the live tmux fleet on daemon boot). Each run
     /// is reported exactly once; an alive run starts at `last_progress = 0` (the boot instant).
     pub fn reconciled(runs: impl IntoIterator<Item = (RunId, RunState)>) -> Self {
-        let mut fleet = FleetState::default();
+        Self::reconciled_with_policy(runs, HealthPolicy::default())
+    }
+
+    /// As [`Self::reconciled`], but carrying a boot-resolved [`HealthPolicy`] (BF-5) — the production
+    /// default unless the `ORC_HEALTH_*` env overrides set a faster one. Combines the reconcile sweep
+    /// with the policy so the live fleet stalls/respawns on the configured timers from the boot instant.
+    pub fn reconciled_with_policy(
+        runs: impl IntoIterator<Item = (RunId, RunState)>,
+        policy: HealthPolicy,
+    ) -> Self {
+        let mut fleet = FleetState::with_policy(policy);
         for (run, run_state) in runs {
             fleet.agents.insert(
                 run,
@@ -568,12 +578,16 @@ fn health_fold(
             h.last_progress_ms = now_ms;
             transition(h, RunState::Idle, run)
         }
-        LivenessFact::AwaitingInput { kind } => {
+        LivenessFact::AwaitingInput { detail } => {
             h.last_progress_ms = now_ms;
+            // The health transition keys off the narrow `detail.kind()` (Awaiting regardless of
+            // which kind), but the published event forwards the **full** `detail` so a `Menu`
+            // await's options reach the wire — collapsing to `kind` here would strand them.
+            let _ = detail.kind();
             let mut cmds = transition(h, RunState::Awaiting, run);
             cmds.push(EngineCommand::Publish(EventKind::AgentAwaitingInput {
                 run: run.clone(),
-                kind,
+                detail,
             }));
             cmds
         }
@@ -626,7 +640,7 @@ fn fail(h: &mut AgentHealth, run: &RunId, now_ms: u64, policy: HealthPolicy) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use orc_protocol::domain::AwaitingKind;
+    use orc_protocol::domain::AwaitingDetail;
 
     fn spawn_ev(run: &str) -> EngineEvent {
         EngineEvent::AgentSpawned {
@@ -676,7 +690,7 @@ mod tests {
             live(
                 "a",
                 LivenessFact::AwaitingInput {
-                    kind: AwaitingKind::Question,
+                    detail: AwaitingDetail::Question,
                 },
                 10,
             ),

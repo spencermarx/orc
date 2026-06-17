@@ -65,7 +65,7 @@ impl Db {
     fn hydrate_project_goals(&self, project: &ProjectId, out: &mut Hydration) -> Result<()> {
         let mut stmt = self.conn.prepare(
             "SELECT g.id, g.name, g.phase, g.involve_plan, g.involve_goal_review, g.involve_delivery,
-                    COALESCE(gr.round, 0)
+                    COALESCE(gr.round, 0), g.planning_seed
              FROM goal g LEFT JOIN goal_review gr ON gr.goal_id = g.id
              WHERE g.project_id = ?1 ORDER BY g.id",
         )?;
@@ -78,6 +78,7 @@ impl Db {
             Option<String>,
             Option<String>,
             i64,
+            Option<String>,
         )> = stmt
             .query_map([project.as_str()], |r| {
                 Ok((
@@ -88,10 +89,11 @@ impl Db {
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
+                    r.get(7)?,
                 ))
             })?
             .collect::<std::result::Result<_, _>>()?;
-        for (id, name, phase, plan, goal_review, delivery, round) in rows {
+        for (id, name, phase, plan, goal_review, delivery, round, planning_seed) in rows {
             let goal_id = orc_protocol::domain::GoalId::new(&id);
             let phase = dec::<LifecyclePhase>(&phase)?;
             let round = round as u32;
@@ -99,6 +101,7 @@ impl Db {
                 id: goal_id.clone(),
                 project: project.clone(),
                 name,
+                planning_seed,
                 phase,
                 involve: InvolveOverrides {
                     plan: opt_involve(plan)?,

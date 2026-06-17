@@ -6,7 +6,9 @@
 
 use rusqlite::{params, Connection};
 
-use orc_protocol::domain::{Condition, ConditionCause, ConditionId, ConditionKind, EventKind, Routing};
+use orc_protocol::domain::{
+    Condition, ConditionCause, ConditionId, ConditionKind, EventKind, Routing,
+};
 
 use crate::activity;
 use crate::enc::{dec, enc, entity_from_parts, entity_parts};

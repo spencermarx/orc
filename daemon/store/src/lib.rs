@@ -44,7 +44,7 @@ pub use seam::{AppendedEvent, Applied};
 pub use work::{ReadyBead, WorkTracking};
 
 /// The current write-schema version applied by [`Db::migrate`] (UI read-projections → 8).
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// A journaled prompt-delivery intent (Phase-1 §6). Recorded pending before the prompt is sent and
 /// acked only on observed consumption, so a crash mid-write replays it exactly once.
@@ -324,7 +324,7 @@ mod tests {
     fn fleet_event(n: u32) -> EventKind {
         EventKind::AgentOutput {
             run: orc_protocol::domain::RunId::new("r1"),
-            chunk: format!("chunk-{n}"),
+            bytes: orc_protocol::domain::TerminalBytes::new(format!("chunk-{n}")),
         }
     }
 

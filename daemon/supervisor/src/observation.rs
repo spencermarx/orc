@@ -8,7 +8,9 @@
 
 use std::path::Path;
 
-use orc_protocol::domain::{AgentObservation, AwaitingKind, CostFigure, DomainSignal};
+use orc_protocol::domain::{
+    AgentObservation, AwaitingDetail, CostFigure, DomainSignal, MenuOption,
+};
 
 /// A rough blended `$`/token estimate for harnesses that report **tokens but no cost** (the
 /// `Estimated` arm). Real Claude telemetry carries `total_cost_usd` (the `Known` arm), so this only
@@ -163,20 +165,58 @@ fn classify_transcript_line(line: &str) -> Option<AgentObservation> {
         "stop" | "result" => Some(AgentObservation::TurnComplete),
         // A notification/awaiting event blocks on human input.
         "awaiting" | "notification" => Some(AgentObservation::AwaitingInput {
-            kind: parse_awaiting_kind(v.get("kind").and_then(|k| k.as_str())),
+            detail: parse_awaiting_detail(&v),
         }),
         // user/init/system carry no decisive liveness signal on their own.
         _ => None,
     }
 }
 
-fn parse_awaiting_kind(kind: Option<&str>) -> AwaitingKind {
-    match kind {
-        Some("permission") => AwaitingKind::Permission,
-        Some("question") => AwaitingKind::Question,
-        Some("menu") => AwaitingKind::Menu,
-        _ => AwaitingKind::Unknown,
+/// Build the option-bearing [`AwaitingDetail`] from a structured awaiting line. A `menu` carries its
+/// options from a structured `options` array (`[{index,label},…]` or `["label",…]`); a menu with no
+/// segmentable options **fails safe to `Unknown`** (never a fabricated option), consistent with the
+/// capture path. `permission`/`question` map one-to-one; anything else is `Unknown`.
+fn parse_awaiting_detail(v: &serde_json::Value) -> AwaitingDetail {
+    match v.get("kind").and_then(|k| k.as_str()) {
+        Some("permission") => AwaitingDetail::Permission,
+        Some("question") => AwaitingDetail::Question,
+        Some("menu") => {
+            let options = parse_structured_options(v.get("options"));
+            if options.is_empty() {
+                AwaitingDetail::Unknown
+            } else {
+                AwaitingDetail::Menu { options }
+            }
+        }
+        _ => AwaitingDetail::Unknown,
     }
+}
+
+/// Extract menu options from a structured transcript `options` value: either an array of
+/// `{index,label}` objects or a bare array of label strings (index = position). Never fabricates.
+fn parse_structured_options(value: Option<&serde_json::Value>) -> Vec<MenuOption> {
+    let Some(arr) = value.and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .enumerate()
+        .filter_map(|(i, item)| {
+            if let Some(label) = item.as_str() {
+                Some(MenuOption {
+                    index: i as u32,
+                    label: label.to_string(),
+                })
+            } else {
+                let label = item.get("label")?.as_str()?.to_string();
+                let index = item
+                    .get("index")
+                    .and_then(serde_json::Value::as_u64)
+                    .map(|n| n as u32)
+                    .unwrap_or(i as u32);
+                Some(MenuOption { index, label })
+            }
+        })
+        .collect()
 }
 
 /// A dwell-window hysteresis filter: a new state must be observed for `dwell` consecutive
@@ -284,7 +324,35 @@ mod tests {
         assert_eq!(
             observe_transcript(await_line),
             Some(AgentObservation::AwaitingInput {
-                kind: AwaitingKind::Permission
+                detail: AwaitingDetail::Permission
+            })
+        );
+
+        // A structured `menu` line carrying an options array surfaces `Menu{options}`; one without
+        // options fails safe to `Unknown` (consistent with the capture path).
+        let menu_line = r#"{"type":"awaiting","kind":"menu","options":[{"index":0,"label":"Yes"},{"index":1,"label":"No"}]}"#;
+        assert_eq!(
+            observe_transcript(menu_line),
+            Some(AgentObservation::AwaitingInput {
+                detail: AwaitingDetail::Menu {
+                    options: vec![
+                        MenuOption {
+                            index: 0,
+                            label: "Yes".into()
+                        },
+                        MenuOption {
+                            index: 1,
+                            label: "No".into()
+                        },
+                    ]
+                }
+            })
+        );
+        let bare_menu = r#"{"type":"awaiting","kind":"menu"}"#;
+        assert_eq!(
+            observe_transcript(bare_menu),
+            Some(AgentObservation::AwaitingInput {
+                detail: AwaitingDetail::Unknown
             })
         );
 

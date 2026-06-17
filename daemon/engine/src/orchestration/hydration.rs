@@ -24,6 +24,7 @@ impl OrchestrationState {
                 GoalOrch {
                     project: hg.project,
                     name: hg.name,
+                    planning_seed: hg.planning_seed,
                     phase: hg.phase,
                     involve: hg.involve,
                     run: hg.run,
@@ -143,6 +144,9 @@ pub struct HydratedGoal {
     pub id: GoalId,
     pub project: ProjectId,
     pub name: String,
+    /// The goal's planning seed (BF-2), restored from the durable `goal.planning_seed` column —
+    /// distinct from `name`; `None` is the valid Draft state.
+    pub planning_seed: Option<String>,
     pub phase: LifecyclePhase,
     pub involve: InvolveOverrides,
     pub goal_review_round: u32,

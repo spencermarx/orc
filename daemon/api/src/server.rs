@@ -28,15 +28,15 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use orc_engine::{
-    fold, EngineCommand, EngineEvent, EngineState, FleetState, Gate, GitOp, Hook, Hydration,
-    OrchestrationConfig,
+    fold, EngineCommand, EngineEvent, EngineState, FleetState, Gate, GitOp, HealthPolicy, Hook,
+    Hydration, OrchestrationConfig,
 };
 use orc_protocol::domain::{
     AgentCommand, AgentObservation, AgentRole, AutoResolveTrigger, BeadId, CommandKind,
     ConditionCause, ConditionKind, CorrelationId, CostFigure, CostRollup, DomainSignal,
     EntityCommand, EntityRef, EventKind, GateKind, GateMode, GoalId, GoalResult, Harness,
     IdempotencyKey, LifecyclePhase, LivenessFact, PersonaRef, Plan, PlanMode, ProjectConfigView,
-    ProjectId, PromptAnswer, RosterEntry, RunId, RunState, WorkerSignal,
+    ProjectId, PromptAnswer, RosterEntry, RunId, RunState, TerminalBytes, WorkerSignal,
 };
 use orc_protocol::wire::{
     ClientMessage, Command, CommandOutcome, CommandResult, Delta, QueryKind, QueryResult,
@@ -114,8 +114,14 @@ pub trait AgentHost: Send + Sync + 'static {
     /// honestly `Unavailable` — never a fabricated `$0`. The api ingests these into the cost context
     /// behind the per-turn idempotency key.
     fn costs(&self, pane_id: &str) -> Result<Vec<orc_protocol::domain::CostFigure>>;
-    /// Capture a pane's current visible content.
+    /// Capture a pane's current visible content (the classification/signature-matching source —
+    /// `classify_capture` needs the normalized rendered frame, independent of the byte stream).
     fn capture(&self, pane_id: &str) -> Result<String>;
+    /// Incrementally tail a run's durable raw `pipe-pane <run>.log` from byte offset `from`, returning
+    /// the new bytes (SGR/CSI intact) and the advanced offset. The **supervisor effect** behind the
+    /// raw terminal stream (BF-4): the api owns no fs/tmux reads. `run` is the run id (the log is keyed
+    /// by run, not pane). Returns `(vec![], from)` when there is nothing new.
+    fn read_output_tail(&self, run: &str, from: u64) -> Result<(Vec<u8>, u64)>;
     /// Whether the pane's process is still alive.
     fn is_alive(&self, pane_id: &str) -> Result<bool>;
     /// Deliver a prompt to a running agent (readiness-gated; the supervisor owns the write path).
@@ -140,6 +146,10 @@ pub struct ServeConfig {
     /// three-tier resolution: `{project}/.orc/config` > `{project}/.orc/config.local` > here).
     /// `None` = no root tier (the documented defaults apply where the project tiers are silent).
     pub config_root: Option<PathBuf>,
+    /// The engine `HealthPolicy` resolved at boot (BF-5) — the production default (15 min / 30 min /
+    /// 3) unless `ORC_HEALTH_STALL_MS`/`ORC_HEALTH_RESTART_MS`/`ORC_HEALTH_MAX_RESPAWNS` override it,
+    /// so an e2e daemon can run a fast stall→respawn policy in wall-clock.
+    pub health_policy: HealthPolicy,
 }
 
 struct Inner {
@@ -152,6 +162,13 @@ struct Inner {
     /// Ephemeral per-run output sequence (terminal bytes are never persisted; output resume is the
     /// Phase-1 `pipe-pane` log, not the durable activity log).
     output_seq: HashMap<RunId, u32>,
+    /// The per-run byte offset into the durable `pipe-pane <run>.log` the raw-terminal tail has read
+    /// up to (BF-4). Advances only to the last valid UTF-8 boundary; resets on pane (re)birth.
+    output_offset: HashMap<RunId, u64>,
+    /// The per-run partial-UTF-8 **carry buffer** — bytes after the last valid UTF-8 boundary of the
+    /// previous read, prepended to the next read so a multibyte glyph straddling a tail boundary is
+    /// never mangled and no byte is dropped or duplicated.
+    output_carry: HashMap<RunId, Vec<u8>>,
     /// The root/global config tier directory (the outermost tier of every project's resolution).
     config_root: Option<PathBuf>,
     /// Each project's resolved **launch slice** (seeded with the rest of its config; read at every
@@ -227,7 +244,9 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
         ));
     }
     let engine = EngineState::new(
-        FleetState::reconciled(runs),
+        // BF-5: seed the fold with the boot-resolved HealthPolicy (production default unless the
+        // ORC_HEALTH_* env overrides set a faster one) instead of the hard-coded Default.
+        FleetState::reconciled_with_policy(runs, config.health_policy),
         orc_engine::OrchestrationState::default(),
     );
 
@@ -241,6 +260,8 @@ pub async fn serve<H: AgentHost>(config: ServeConfig, host: H, port: u16) -> Res
             panes,
             hub: Hub::new(),
             output_seq: HashMap::new(),
+            output_offset: HashMap::new(),
+            output_carry: HashMap::new(),
             config_root: config.config_root,
             launch_configs: HashMap::new(),
             rosters: HashMap::new(),
@@ -811,6 +832,14 @@ async fn run_query<H: AgentHost>(state: &Arc<AppState<H>>, kind: QueryKind) -> Q
         QueryKind::ProjectConfig { project } => QueryResultKind::ProjectConfig {
             config: project_config_view(&inner, &project),
         },
+        // The bounded War-Log cold seed (BF-3): the last `limit` Fleet rows, oldest→newest, folded
+        // through the same War-Log reducer as the live stream.
+        QueryKind::RecentActivity { project, limit } => QueryResultKind::RecentActivity {
+            items: inner
+                .db
+                .recent_activity(&project, limit)
+                .unwrap_or_default(),
+        },
     }
 }
 
@@ -1104,9 +1133,10 @@ fn publish_domain(inner: &mut Inner, project: &ProjectId, event: EventKind) {
     }
 }
 
-/// Broadcast a chunk of agent terminal output on its ephemeral per-run stream (never persisted).
-/// The per-run topic is its own sequence space; the run's project scopes it.
-fn publish_output(inner: &mut Inner, run: &RunId, chunk: String) {
+/// Broadcast a chunk of **raw terminal bytes** on a run's ephemeral per-run stream (never persisted).
+/// The per-run topic is its own sequence space; the run's project scopes it. `publish_output` keeps
+/// only its broadcast role — the byte-boundary discipline lives in the [`tail_output`] tail.
+fn publish_output(inner: &mut Inner, run: &RunId, bytes: TerminalBytes) {
     let seq = inner.output_seq.entry(run.clone()).or_insert(0);
     *seq += 1;
     let seq = Seq(*seq);
@@ -1122,9 +1152,43 @@ fn publish_output(inner: &mut Inner, run: &RunId, chunk: String) {
         caused_by: None,
         event: EventKind::AgentOutput {
             run: run.clone(),
-            chunk,
+            bytes,
         },
     });
+}
+
+/// Tail a run's durable raw `pipe-pane <run>.log` and broadcast every **valid-UTF-8** prefix as raw
+/// [`TerminalBytes`] (BF-4). The per-run byte offset + partial-UTF-8 carry buffer (held in [`Inner`])
+/// guarantee every emitted chunk is valid UTF-8 and no byte is dropped or duplicated: the read is
+/// prepended with the prior carry, split at the last valid UTF-8 boundary, the valid prefix emitted,
+/// and the remainder retained as the next carry. The durable-log read is the supervisor effect; this
+/// only sequences and broadcasts.
+fn tail_output<H: AgentHost>(state: &Arc<AppState<H>>, inner: &mut Inner, run: &RunId) {
+    let from = inner.output_offset.get(run).copied().unwrap_or(0);
+    let Ok((fresh, new_offset)) = state.host.read_output_tail(run.as_str(), from) else {
+        return;
+    };
+    if fresh.is_empty() {
+        return;
+    }
+    inner.output_offset.insert(run.clone(), new_offset);
+    // Prepend the carried partial-UTF-8 remainder, then split at the last valid UTF-8 boundary.
+    let mut buf = inner.output_carry.remove(run).unwrap_or_default();
+    buf.extend_from_slice(&fresh);
+    let valid_up_to = match std::str::from_utf8(&buf) {
+        Ok(_) => buf.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    let remainder = buf.split_off(valid_up_to);
+    if !remainder.is_empty() {
+        inner.output_carry.insert(run.clone(), remainder);
+    }
+    if buf.is_empty() {
+        return;
+    }
+    // `buf` is valid UTF-8 by construction (we split at the last valid boundary).
+    let text = String::from_utf8(buf).expect("split at a UTF-8 boundary");
+    publish_output(inner, run, TerminalBytes::new(text));
 }
 
 /// Run an engine event through the pure fold and perform the effects it emits: publishing domain
@@ -1931,9 +1995,12 @@ fn launch_roster<H: AgentHost>(
     let budget = inner.engine.orch.board_launch_budget(&project);
     let k = roster.len().min(budget);
     let on = EntityRef::Goal(goal.clone());
-    // §2.2 — the goal's name is its **planning seed**; auto-detect the Draft/Extend/Critique mode from
-    // it and deliver the seed to each member at launch (Extend/Critique receive their input, not blind).
-    let seed = inner.engine.orch.goal_name(goal).unwrap_or_default();
+    // BF-2 — the goal's **dedicated `planning_seed`** is the board's planning input (distinct from its
+    // display `name`): auto-detect the Draft/Extend/Critique mode from the seed and deliver the **full
+    // seed** to each member at launch (Extend/Critique receive their input, not blind). A `None` seed is
+    // the valid Draft state. The deleted `goal_name`-as-seed read no longer pollutes either field.
+    let goal_name = inner.engine.orch.goal_name(goal).unwrap_or_default();
+    let seed = inner.engine.orch.planning_seed(goal).unwrap_or_default();
     let seed_framing = match detect_plan_mode(&seed) {
         PlanMode::Draft => {
             "There is no prior plan or direction — compose one from scratch.".to_owned()
@@ -1953,8 +2020,8 @@ fn launch_roster<H: AgentHost>(
         .unwrap_or_default();
     for member in roster.iter().take(k) {
         let kickoff = format!(
-            "You are **{}** on the Architecture Board for this goal.\n\nGoal: {seed}\n\n{seed_framing}\
-             {investigation_framing}\n\n\
+            "You are **{}** on the Architecture Board for this goal.\n\nGoal: {goal_name}\n\n\
+             {seed_framing}{investigation_framing}\n\n\
              Deliberate from your discipline, post your position and one structured critique of the \
              others, then stop — the Captain reads the board's output and synthesizes the plan.",
             member.name
@@ -2012,7 +2079,10 @@ fn launch_roster<H: AgentHost>(
     // Captain is live (e.g. it died and continuity has not yet relaunched it), the board still
     // deliberates and the next synthesis prompt rides the relaunch.
     if let Some(captain) = captain_for_goal(inner, goal) {
-        let bead_creation = inner.hooks.get(&project).and_then(|h| h.bead_creation.clone());
+        let bead_creation = inner
+            .hooks
+            .get(&project)
+            .and_then(|h| h.bead_creation.clone());
         let brief = captain_synthesis_brief(investigation.as_deref(), bead_creation.as_ref());
         let key = fresh_key();
         let _ = deliver_prompt(state, inner, key.as_str(), &captain, &brief);
@@ -2452,7 +2522,6 @@ fn produce_domain_signal<H: AgentHost>(
 /// Supervise one agent: stream its output and fold its liveness facts through the `HealthPolicy` until
 /// it dies or is reaped. Re-reads the run's current pane each tick so respawn/reap are followed.
 async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
-    let mut last = String::new();
     // The marker-stream consumption cursor: how many domain signals this loop has already fed to
     // the fold. Each NEW marker line folds exactly once — a repeated identical signal (an engineer
     // re-signalling NeedsReview after addressing feedback) is a new line, never a suppressed "no
@@ -2471,11 +2540,13 @@ async fn supervise_pane<H: AgentHost>(state: Arc<AppState<H>>, run_id: RunId) {
         let pane = { state.inner.lock().await.panes.get(&run_id).cloned() };
         let Some(pane) = pane else { break };
 
-        let frame = state.host.capture(&pane).unwrap_or_default();
-        if frame != last && !frame.is_empty() {
-            last = frame.clone();
+        // The raw terminal stream (BF-4): tail the durable `pipe-pane <run>.log` (SGR/CSI intact) on a
+        // per-run byte offset + UTF-8 carry buffer. The capture-pane → AgentOutput snapshot broadcast
+        // is deleted (direct cutover); `capture-pane` remains only the classification source, read
+        // independently inside `liveness()` below.
+        {
             let mut inner = state.inner.lock().await;
-            publish_output(&mut inner, &run_id, frame);
+            tail_output(&state, &mut inner, &run_id);
         }
 
         let fact = state
@@ -2601,6 +2672,9 @@ mod budget_reeval_tests {
         fn capture(&self, _: &str) -> Result<String> {
             Ok(String::new())
         }
+        fn read_output_tail(&self, _: &str, from: u64) -> Result<(Vec<u8>, u64)> {
+            Ok((Vec::new(), from))
+        }
         fn is_alive(&self, _: &str) -> Result<bool> {
             Ok(true)
         }
@@ -2670,6 +2744,8 @@ mod budget_reeval_tests {
                 panes: HashMap::new(),
                 hub: Hub::new(),
                 output_seq: HashMap::new(),
+                output_offset: HashMap::new(),
+                output_carry: HashMap::new(),
                 config_root: None,
                 launch_configs: HashMap::new(),
                 rosters: HashMap::new(),
@@ -2721,7 +2797,11 @@ mod budget_reeval_tests {
             assert!(inner.engine.orch.budget_scope_open(&on));
             // Raise the cap above the (same-month) spend; the next pass clears the pause — no month
             // roll, no new spend.
-            inner.budgets.get_mut(&project).unwrap().workspace_monthly_cap_usd = Some(500.0);
+            inner
+                .budgets
+                .get_mut(&project)
+                .unwrap()
+                .workspace_monthly_cap_usd = Some(500.0);
             reevaluate_budgets(&state, &mut inner, 0);
             assert!(
                 !inner.engine.orch.budget_scope_open(&on),
@@ -2798,7 +2878,11 @@ mod budget_reeval_tests {
         assert_eq!(open_alerts(&inner, &project), 1);
         // A second pass with unchanged spend does NOT re-emit (open-guarded; no per-tick flapping).
         govern_budget(&state, &mut inner, &project, 0);
-        assert_eq!(open_alerts(&inner, &project), 1, "emitted at most once while open");
+        assert_eq!(
+            open_alerts(&inner, &project),
+            1,
+            "emitted at most once while open"
+        );
     }
 
     #[tokio::test]
@@ -2814,7 +2898,11 @@ mod budget_reeval_tests {
 
         // Cross the HARD cap (lower the cap to 80 → 85 > 80 = Exceeded): the alert RESOLVES (it must
         // not strand) and the pausing Escalation takes over.
-        inner.budgets.get_mut(&project).unwrap().workspace_monthly_cap_usd = Some(80.0);
+        inner
+            .budgets
+            .get_mut(&project)
+            .unwrap()
+            .workspace_monthly_cap_usd = Some(80.0);
         govern_budget(&state, &mut inner, &project, 0);
         assert_eq!(
             open_alerts(&inner, &project),
@@ -2827,12 +2915,20 @@ mod budget_reeval_tests {
         );
 
         // Drop back under everything (raise the cap to 1000): un-pause, and NO alert lingers.
-        inner.budgets.get_mut(&project).unwrap().workspace_monthly_cap_usd = Some(1000.0);
+        inner
+            .budgets
+            .get_mut(&project)
+            .unwrap()
+            .workspace_monthly_cap_usd = Some(1000.0);
         govern_budget(&state, &mut inner, &project, 0);
         assert!(
             !inner.engine.orch.budget_scope_open(&on),
             "spend back under cap un-pauses"
         );
-        assert_eq!(open_alerts(&inner, &project), 0, "no alert below the threshold");
+        assert_eq!(
+            open_alerts(&inner, &project),
+            0,
+            "no alert below the threshold"
+        );
     }
 }

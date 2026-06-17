@@ -27,7 +27,12 @@ use crate::{Result, StoreError};
 /// `now_ms` is the store clock at the time the event is materialized — the honest **creation time**
 /// stamped on a newly-created `bead`/`goal` row's `created_at` (the same instant the creation event is
 /// appended to the activity log); other events ignore it.
-pub fn apply_event(tx: &Connection, project: &ProjectId, now_ms: i64, event: &EventKind) -> Result<()> {
+pub fn apply_event(
+    tx: &Connection,
+    project: &ProjectId,
+    now_ms: i64,
+    event: &EventKind,
+) -> Result<()> {
     match event {
         EventKind::ProjectCreated {
             project: p,
@@ -75,12 +80,13 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, now_ms: i64, event: &Ev
             branch,
             phase,
             involve,
+            planning_seed,
         } => {
             tx.execute(
                 "INSERT INTO goal
                    (id, project_id, name, branch, phase,
-                    involve_plan, involve_goal_review, involve_delivery, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    involve_plan, involve_goal_review, involve_delivery, created_at, planning_seed)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     goal.as_str(),
                     p.as_str(),
@@ -90,7 +96,8 @@ pub fn apply_event(tx: &Connection, project: &ProjectId, now_ms: i64, event: &Ev
                     involve.plan.as_ref().map(enc).transpose()?,
                     involve.goal_review.as_ref().map(enc).transpose()?,
                     involve.delivery.as_ref().map(enc).transpose()?,
-                    now_ms
+                    now_ms,
+                    planning_seed
                 ],
             )?;
             // The authoritative goal-review round is born with the goal (round 0) — the goal-tier
@@ -236,7 +243,9 @@ pub fn status_with_round(
         return Ok(unit_status(kind));
     }
     let old: Option<String> = tx
-        .query_row("SELECT status FROM bead WHERE id = ?1", [bead], |r| r.get(0))
+        .query_row("SELECT status FROM bead WHERE id = ?1", [bead], |r| {
+            r.get(0)
+        })
         .optional()?;
     let was_reviewing = matches!(
         old.as_deref().map(dec::<DomainStatusKind>),
@@ -498,8 +507,9 @@ pub fn beads(conn: &Connection, goal: &str) -> Result<Vec<BeadView>> {
         .collect::<std::result::Result<Vec<_>, _>>()?;
     rows.into_iter()
         .map(|row| {
-            let (id, g, p, title, description, acceptance, status, assignee, merged, branch, wt) =
-                (row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10);
+            let (id, g, p, title, description, acceptance, status, assignee, merged, branch, wt) = (
+                row.0, row.1, row.2, row.3, row.4, row.5, row.6, row.7, row.8, row.9, row.10,
+            );
             let (created_at, round, merge_state) = (row.11, row.12, row.13);
             // Lift the round-erased column to the round-bearing status (round from `bead_review`).
             let status = match dec::<DomainStatusKind>(&status)? {

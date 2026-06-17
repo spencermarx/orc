@@ -111,8 +111,12 @@ impl ProjectOrch {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GoalOrch {
     pub(crate) project: ProjectId,
-    /// The goal's human name (from `GoalCreated`) — the brief's goal context.
+    /// The goal's human name (from `GoalCreated`) — the brief's goal context (a short label).
     pub(crate) name: String,
+    /// The goal's **planning seed** (from `GoalCreated`) — the board's planning input (the user's
+    /// direction or pasted plan), **distinct from `name`**. `None` is the valid Draft state; the
+    /// co-planning board's mode (`detect_plan_mode`) is auto-detected from this, not the name.
+    pub(crate) planning_seed: Option<String>,
     pub(crate) phase: LifecyclePhase,
     /// The per-goal involve overrides (from `GoalCreated`); a present field beats the project
     /// config default at its lifecycle moment.
@@ -248,10 +252,15 @@ impl OrchestrationState {
     pub fn goal_run(&self, goal: &GoalId) -> Option<RunId> {
         self.goals.get(goal).and_then(|g| g.run.clone())
     }
-    /// A goal's human name — its **planning input/seed** (3b): the edge delivers it to the board
-    /// members at launch and auto-detects the Draft/Extend/Critique mode from it.
+    /// A goal's human name — a short display label (no longer overloaded as the planning seed).
     pub fn goal_name(&self, goal: &GoalId) -> Option<String> {
         self.goals.get(goal).map(|g| g.name.clone())
+    }
+    /// A goal's **planning seed** (BF-2) — the board's planning input (direction or pasted plan),
+    /// distinct from the name. `None` ⇒ the valid Draft state; `launch_roster` reads this (not the
+    /// name) and `detect_plan_mode` keys off it.
+    pub fn planning_seed(&self, goal: &GoalId) -> Option<String> {
+        self.goals.get(goal).and_then(|g| g.planning_seed.clone())
     }
     /// Whether a condition is open on an entity (for assertions).
     pub fn condition_open(&self, project: &ProjectId, kind: ConditionKind, on: &EntityRef) -> bool {

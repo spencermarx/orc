@@ -347,7 +347,13 @@ fn build(
                 // (one home for the resolution — consumers never re-default).
                 default_branch: default_branch.clone().unwrap_or_else(|| "main".to_owned()),
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
+            Ok(vec![emit_plain(
+                tx,
+                clock,
+                project.as_str(),
+                ev,
+                caused_by,
+            )?])
         }
         EntityCommand::CreateGoal {
             project,
@@ -355,6 +361,7 @@ fn build(
             branch,
             phase,
             involve,
+            planning_seed,
         } => {
             let goal = ids::mint_goal_id();
             let ev = EventKind::GoalCreated {
@@ -364,8 +371,17 @@ fn build(
                 branch: branch.clone(),
                 phase: *phase,
                 involve: involve.clone(),
+                // The board's planning input, distinct from `name` — persisted on the goal row by the
+                // model apply, never derived from or overloaded onto the name.
+                planning_seed: planning_seed.clone(),
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
+            Ok(vec![emit_plain(
+                tx,
+                clock,
+                project.as_str(),
+                ev,
+                caused_by,
+            )?])
         }
         EntityCommand::CreateBead {
             project,
@@ -383,7 +399,13 @@ fn build(
                 description: description.clone(),
                 acceptance_criteria: acceptance_criteria.clone(),
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
+            Ok(vec![emit_plain(
+                tx,
+                clock,
+                project.as_str(),
+                ev,
+                caused_by,
+            )?])
         }
         EntityCommand::SetGoalPhase {
             project,
@@ -394,7 +416,13 @@ fn build(
                 goal: goal.clone(),
                 phase: *phase,
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
+            Ok(vec![emit_plain(
+                tx,
+                clock,
+                project.as_str(),
+                ev,
+                caused_by,
+            )?])
         }
         EntityCommand::AddBeadDependency {
             project,
@@ -410,14 +438,26 @@ fn build(
                 bead: bead.clone(),
                 depends_on: depends_on.clone(),
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
+            Ok(vec![emit_plain(
+                tx,
+                clock,
+                project.as_str(),
+                ev,
+                caused_by,
+            )?])
         }
         EntityCommand::AssignBead { project, bead, run } => {
             let ev = EventKind::BeadAssigned {
                 bead: bead.clone(),
                 run: run.clone(),
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
+            Ok(vec![emit_plain(
+                tx,
+                clock,
+                project.as_str(),
+                ev,
+                caused_by,
+            )?])
         }
         EntityCommand::SetBeadStatus {
             project,
@@ -432,7 +472,13 @@ fn build(
                 bead: bead.clone(),
                 status: domain_status,
             };
-            Ok(vec![emit_plain(tx, clock, project.as_str(), ev, caused_by)?])
+            Ok(vec![emit_plain(
+                tx,
+                clock,
+                project.as_str(),
+                ev,
+                caused_by,
+            )?])
         }
         EntityCommand::EmitCondition {
             project,
@@ -460,14 +506,18 @@ fn build(
                 .collect(),
         ),
         EntityCommand::WithholdGate { project, kind, on } => {
-            Ok(do_withhold_gate(tx, clock, project.as_str(), *kind, on, caused_by)?
-                .into_iter()
-                .collect())
+            Ok(
+                do_withhold_gate(tx, clock, project.as_str(), *kind, on, caused_by)?
+                    .into_iter()
+                    .collect(),
+            )
         }
         EntityCommand::ReleaseGate { project, kind, on } => {
-            Ok(do_release_gate(tx, clock, project.as_str(), *kind, on, caused_by)?
-                .into_iter()
-                .collect())
+            Ok(
+                do_release_gate(tx, clock, project.as_str(), *kind, on, caused_by)?
+                    .into_iter()
+                    .collect(),
+            )
         }
     }
 }
@@ -496,7 +546,10 @@ impl Db {
     pub fn apply_command(&mut self, key: &IdempotencyKey, kind: &EntityCommand) -> Result<Applied> {
         // The current command's provenance correlation (stamped by the imperative shell at the cascade
         // root). A `Duplicate` is caught above (it appends nothing), so the original id is kept.
-        let caused_by = self.current_correlation.as_ref().map(|c| c.as_str().to_owned());
+        let caused_by = self
+            .current_correlation
+            .as_ref()
+            .map(|c| c.as_str().to_owned());
         let tx = self.conn.transaction()?;
         if let Some(prev) = idem_get(&tx, key)? {
             // A duplicate: nothing changes; replay the original disposition.
@@ -549,7 +602,10 @@ impl Db {
             }
             _ => None,
         };
-        let caused_by = self.current_correlation.as_ref().map(|c| c.as_str().to_owned());
+        let caused_by = self
+            .current_correlation
+            .as_ref()
+            .map(|c| c.as_str().to_owned());
         bind_run_tx(&tx, run, inhabits, &project, role, harness, bound_round)?;
         let deltas = vec![emit_plain(
             &tx,
@@ -580,7 +636,10 @@ impl Db {
         topic: &Topic,
         event: &EventKind,
     ) -> Result<Vec<AppendedEvent>> {
-        let caused_by = self.current_correlation.as_ref().map(|c| c.as_str().to_owned());
+        let caused_by = self
+            .current_correlation
+            .as_ref()
+            .map(|c| c.as_str().to_owned());
         let tx = self.conn.transaction()?;
         let topic_key = activity::topic_key(topic);
         let a = activity::append_caused(
@@ -602,11 +661,16 @@ impl Db {
         }];
         match event {
             // Emit-once QUESTION on entering Awaiting for a question (Unknown fails safe to a human).
-            // Permission/Menu are answered by the write path and emit no condition.
-            EventKind::AgentAwaitingInput {
-                run,
-                kind: AwaitingKind::Question | AwaitingKind::Unknown,
-            } => {
+            // Permission/Menu are answered by the write path and emit no condition. The mapping has
+            // **no entity-kind guard** (BF-6): the inhabited entity may be a bead, a goal, or a
+            // project — a bare fleet run resolving to `EntityRef::Project` surfaces a QUESTION on that
+            // project just the same, so the zero-unanswered invariant holds for *every* run.
+            EventKind::AgentAwaitingInput { run, detail }
+                if matches!(
+                    detail.kind(),
+                    AwaitingKind::Question | AwaitingKind::Unknown
+                ) =>
+            {
                 if let Some(entity) = run_entity_tx(&tx, run)? {
                     if !condition::open_exists(
                         &tx,
@@ -663,7 +727,10 @@ impl Db {
         on: &EntityRef,
         detail: Option<&str>,
     ) -> Result<Vec<AppendedEvent>> {
-        let caused_by = self.current_correlation.as_ref().map(|c| c.as_str().to_owned());
+        let caused_by = self
+            .current_correlation
+            .as_ref()
+            .map(|c| c.as_str().to_owned());
         let tx = self.conn.transaction()?;
         let d = do_emit_condition(
             &tx,

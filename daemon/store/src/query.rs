@@ -6,12 +6,13 @@
 
 use rusqlite::params;
 
+use orc_protocol::domain::BeadId;
 use orc_protocol::domain::{
     AgentRole, Condition, ConditionCause, ConditionHistoryEntry, ConditionId, ConditionKind,
-    CostFigure, DependencyEdge, EntityRef, GoalHistoryEntry, GoalId, GoalResult, Harness, ProjectId,
-    RunId,
+    CorrelationId, CostFigure, DependencyEdge, EntityRef, EventKind, GoalHistoryEntry, GoalId,
+    GoalResult, Harness, ProjectId, RunId,
 };
-use orc_protocol::domain::BeadId;
+use orc_protocol::wire::{ActivityRow, Seq, Topic};
 
 use crate::enc::{dec, entity_from_parts};
 use crate::{Db, Result};
@@ -52,6 +53,37 @@ impl Db {
         Ok(out)
     }
 
+    /// A bounded most-recent tail of the project's War-Log (BF-3) — the last `limit` **`Fleet`**-topic
+    /// rows of the `activity_log`, returned **oldest→newest** for fold order. Each row carries its
+    /// per-`(project, Fleet)` **`seq`** (the same cursor the live `Delta`/`read_since` carry — *not*
+    /// the internal `log_seq`) and its decoded `event` + `caused_by` provenance, so a gateway folds
+    /// the cold seed through the same War-Log reducer as the live stream and dedups the overlap by
+    /// `(topic, seq)`. `AgentStream` bytes are ephemeral and never in the log, so the `Fleet` filter is
+    /// the whole War-Log.
+    pub fn recent_activity(&self, project: &ProjectId, limit: u32) -> Result<Vec<ActivityRow>> {
+        // Take the most-recent `limit` by seq DESC, then reverse to oldest→newest for the reducer.
+        let mut stmt = self.conn.prepare(
+            "SELECT seq, event, caused_by FROM activity_log
+             WHERE project_id = ?1 AND topic = 'fleet'
+             ORDER BY seq DESC LIMIT ?2",
+        )?;
+        let rows: Vec<(i64, String, Option<String>)> = stmt
+            .query_map(params![project.as_str(), limit], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        let mut out = Vec::with_capacity(rows.len());
+        for (seq, json, caused_by) in rows.into_iter().rev() {
+            out.push(ActivityRow {
+                topic: Topic::Fleet,
+                seq: Seq(seq as u32),
+                event: serde_json::from_str::<EventKind>(&json)?,
+                caused_by: caused_by.map(CorrelationId::new),
+            });
+        }
+        Ok(out)
+    }
+
     /// The goal's bead-dependency DAG edges (`bead → depends_on`) over the beads under the goal.
     pub fn dependencies(&self, goal: &GoalId) -> Result<Vec<DependencyEdge>> {
         let mut stmt = self.conn.prepare(
@@ -79,7 +111,14 @@ impl Db {
              WHERE project_id = ?1 AND state = 'resolved' ORDER BY resolved_seq DESC",
         )?;
         #[allow(clippy::type_complexity)]
-        let rows: Vec<(String, String, String, String, Option<String>, Option<String>)> = stmt
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+        )> = stmt
             .query_map([project.as_str()], |r| {
                 Ok((
                     r.get(0)?,
@@ -151,7 +190,15 @@ impl Db {
              WHERE go.project_id = ?1 ORDER BY go.at_ms DESC",
         )?;
         #[allow(clippy::type_complexity)]
-        let rows: Vec<(String, String, String, i64, Option<String>, Option<f64>, i64)> = stmt
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            i64,
+            Option<String>,
+            Option<f64>,
+            i64,
+        )> = stmt
             .query_map([project.as_str()], |r| {
                 Ok((
                     r.get(0)?,
@@ -192,9 +239,10 @@ impl Db {
 mod tests {
     use crate::{Db, FixedClock, SYSTEM_PROJECT_ID};
     use orc_protocol::domain::{
-        AgentRole, CostFigure, DomainStatus, DomainStatusKind, EntityCommand, EntityRef, GoalResult,
-        Harness, IdempotencyKey, ProjectId,
+        AgentRole, CorrelationId, CostFigure, DomainStatus, DomainStatusKind, EntityCommand,
+        EntityRef, EventKind, GoalResult, Harness, IdempotencyKey, ProjectId, RunId, RunState,
     };
+    use orc_protocol::wire::Topic;
 
     /// Seed a real in-memory DB with a project, one goal, two beads (b1 → dep → b2), a bound run with
     /// cost telemetry, and return the goal id (minted store-side). A real-collaborator fixture.
@@ -212,6 +260,7 @@ mod tests {
                         branch: "orc/goal/g".into(),
                         phase: orc_protocol::domain::LifecyclePhase::Build,
                         involve: Default::default(),
+                        planning_seed: None,
                     },
                 )
                 .unwrap();
@@ -357,7 +406,11 @@ mod tests {
         let roster = db.goal_run_bindings(&goal).unwrap();
         assert_eq!(roster.len(), 1);
         assert_eq!(roster[0].1, AgentRole::Engineer);
-        assert_eq!(roster[0].3, Harness::Claude, "harness identity is queryable");
+        assert_eq!(
+            roster[0].3,
+            Harness::Claude,
+            "harness identity is queryable"
+        );
         // Dependencies: the b2 → b1 edge.
         let edges = db.dependencies(&goal).unwrap();
         assert_eq!(edges.len(), 1);
@@ -379,6 +432,74 @@ mod tests {
         assert_eq!(history[0].result, GoalResult::Delivered);
         assert_eq!(history[0].pr_id.as_deref(), Some("PR#7"));
         assert_eq!(history[0].final_cost.cost_usd(), Some(2.5));
+    }
+
+    #[test]
+    fn recent_activity_returns_a_bounded_fleet_tail_oldest_to_newest_with_live_seqs() {
+        let mut db = Db::open_in_memory_with_clock(Box::new(FixedClock::at(1000))).unwrap();
+        let project = ProjectId::new(SYSTEM_PROJECT_ID);
+        let run = RunId::new("r1");
+        // Append N Fleet events; one carries War-Log provenance (a correlation), one is on the
+        // ephemeral AgentStream topic (which must be excluded — terminal bytes are never the War Log).
+        db.set_correlation(Some(CorrelationId::new("corr-7")));
+        let live = db
+            .record_engine_event(
+                &project,
+                &Topic::Fleet,
+                &EventKind::AgentRunStateChanged {
+                    run: run.clone(),
+                    run_state: RunState::Working,
+                },
+            )
+            .unwrap();
+        // The per-(project, Fleet) seq the live stream carries (the store's i64 → the wire `Seq`).
+        let live_seq = orc_protocol::wire::Seq(live[0].seq as u32);
+        db.set_correlation(None);
+        for i in 0..3u32 {
+            db.record_engine_event(
+                &project,
+                &Topic::Fleet,
+                &EventKind::AgentRunStateChanged {
+                    run: RunId::new(format!("r{i}")),
+                    run_state: RunState::Idle,
+                },
+            )
+            .unwrap();
+        }
+        // An AgentStream event on its ephemeral topic — must NOT appear in the War-Log tail.
+        db.record_engine_event(
+            &project,
+            &Topic::AgentStream { run: run.clone() },
+            &EventKind::AgentOutput {
+                run: run.clone(),
+                bytes: orc_protocol::domain::TerminalBytes::new("noise"),
+            },
+        )
+        .unwrap();
+
+        // The bounded tail: the last 2 Fleet rows, oldest→newest, Fleet-filtered.
+        let rows = db.recent_activity(&project, 2).unwrap();
+        assert_eq!(rows.len(), 2, "bounded to the requested limit");
+        assert!(
+            rows.iter().all(|r| matches!(r.topic, Topic::Fleet)),
+            "Fleet-filtered (AgentStream excluded)"
+        );
+        // Ascending seq (oldest→newest) for fold order.
+        assert!(rows[0].seq < rows[1].seq, "oldest→newest");
+
+        // The full tail carries the **live-aligned** `seq` + preserved `caused_by`.
+        let all = db.recent_activity(&project, 100).unwrap();
+        assert_eq!(all.len(), 4, "all four Fleet rows (AgentStream excluded)");
+        assert_eq!(
+            all[0].seq, live_seq,
+            "carries the live Delta/read_since seq"
+        );
+        assert_eq!(
+            all[0].caused_by.as_ref().map(|c| c.as_str()),
+            Some("corr-7"),
+            "War-Log provenance preserved"
+        );
+        assert!(all[1].caused_by.is_none(), "uncorrelated rows carry None");
     }
 
     #[test]
@@ -489,6 +610,9 @@ mod tests {
                 |r| r.get(0),
             )
             .unwrap();
-        assert!(null_count >= 1, "an autonomous append carries NULL provenance");
+        assert!(
+            null_count >= 1,
+            "an autonomous append carries NULL provenance"
+        );
     }
 }

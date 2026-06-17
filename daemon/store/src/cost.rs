@@ -62,7 +62,11 @@ impl Db {
     /// when no Known/Estimated telemetry contributed (**never a fabricated `$0`**), `Estimated` if any
     /// contributing turn was estimated, else `Known`. `since_ms` windows the workspace monthly meter
     /// (`None` = all time, for the contained scopes).
-    pub fn cost_rollup_figure(&self, scope: &EntityRef, since_ms: Option<i64>) -> Result<CostFigure> {
+    pub fn cost_rollup_figure(
+        &self,
+        scope: &EntityRef,
+        since_ms: Option<i64>,
+    ) -> Result<CostFigure> {
         // The per-scope row filter over `cost_turn ct` (joined to `run_binding rb` where the scope is
         // an entity, not a run). `since_ms` windows the workspace monthly meter.
         let (join, where_sql, id): (&str, String, String) = match scope {
@@ -102,7 +106,12 @@ impl Db {
              FROM cost_turn ct {join} WHERE {where_sql}{since_clause}"
         );
         let map = |r: &rusqlite::Row| -> rusqlite::Result<(f64, i64, i64, i64)> {
-            Ok((r.get(0)?, r.get(1)?, r.get(2).unwrap_or(0), r.get(3).unwrap_or(0)))
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2).unwrap_or(0),
+                r.get(3).unwrap_or(0),
+            ))
         };
         let (cost, tokens, known, estimated): (f64, i64, i64, i64) = match since_ms {
             Some(since) => self.conn.query_row(&sql, params![id, since], map)?,

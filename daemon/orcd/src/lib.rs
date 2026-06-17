@@ -12,6 +12,7 @@ use std::time::Duration;
 use anyhow::{anyhow, Context, Result};
 
 use orc_api::{serve, AgentHost, LaunchRequest, RunningServer, ServeConfig};
+use orc_engine::HealthPolicy;
 use orc_protocol::domain::{
     arbitrate, AgentObservation, AgentRole, ObservationSource, PersonaRef, PromptAnswer, RunId,
 };
@@ -35,9 +36,14 @@ pub struct TmuxAgentHost {
     /// The default personas directory (`personas/{role}.md`); a project's `.orc/` overrides it.
     /// `None` disables persona resolution (launches carry no addendum).
     personas_dir: Option<PathBuf>,
-    /// Where per-run durable signals live: the `pipe-pane` raw log (`<run>.log`) opened at pane birth
-    /// and the structured transcript (`<run>.jsonl`). `None` disables them (the holder-cwd case).
+    /// Where the per-run **structured transcript** (`<run>.jsonl`) lives — the substrate for a
+    /// structured harness (Claude/fake). `None` disables it (a capture-only harness has none).
     transcripts_dir: Option<PathBuf>,
+    /// Where the per-run **durable `pipe-pane` raw log** (`<run>.log`) lives — the byte-honest output
+    /// archive opened at pane birth and tailed by the live terminal stream (BF-4). Decoupled from
+    /// `transcripts_dir` so the stream works for **every** run (a capture-only harness, a no-transcript
+    /// boot), not only the structured ones. Falls back to `transcripts_dir` when unset.
+    logs_dir: Option<PathBuf>,
     /// The per-pane single-writer queue — the daemon and the human composer serialize on one PTY.
     writes: WriteQueue,
     /// Per-pane last-seen activity epoch (the watchdog), so `liveness` can tell new generic output
@@ -53,6 +59,7 @@ impl TmuxAgentHost {
             workdir: None,
             personas_dir: None,
             transcripts_dir: None,
+            logs_dir: None,
             writes: WriteQueue::new(),
             activity: Mutex::new(HashMap::new()),
         }
@@ -83,9 +90,16 @@ impl TmuxAgentHost {
             .and_then(|p| std::fs::read_to_string(p).ok())
     }
 
-    /// Set the directory for per-run durable signals (pipe-pane log + transcript JSONL).
+    /// Set the directory for the per-run structured transcript JSONL.
     pub fn with_transcripts_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.transcripts_dir = dir;
+        self
+    }
+
+    /// Set the directory for the per-run durable `pipe-pane` raw log (`<run>.log`) — the terminal
+    /// stream's byte-honest source (BF-4). Always set in production so the stream works for every run.
+    pub fn with_logs_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.logs_dir = dir;
         self
     }
 
@@ -131,8 +145,11 @@ impl TmuxAgentHost {
     }
 
     fn log_path(&self, run: &str) -> Option<PathBuf> {
-        self.transcripts_dir
+        // The durable log lives in the dedicated logs dir (always set in production), falling back to
+        // the transcripts dir so a transcript-enabled test keeps its log beside its JSONL.
+        self.logs_dir
             .as_ref()
+            .or(self.transcripts_dir.as_ref())
             .map(|d| d.join(format!("{run}.log")))
     }
 
@@ -307,6 +324,32 @@ impl AgentHost for TmuxAgentHost {
         self.tmux.capture_pane(pane_id)
     }
 
+    fn read_output_tail(&self, run: &str, from: u64) -> Result<(Vec<u8>, u64)> {
+        use std::io::{Read, Seek, SeekFrom};
+        // The raw terminal stream (BF-4): tail the durable `pipe-pane <run>.log` from byte offset
+        // `from`. `pipe_pane_to` opens the log with `cat >>` (append), so on respawn the same
+        // `<run>.log` grows monotonically — the offset **continues** across a (re)birth, never resets,
+        // so no byte is dropped or duplicated. A late subscriber / daemon restart starts at `from = 0`
+        // (AgentStream is ephemeral; re-tailing the archive from the start is honest).
+        let Some(path) = self.log_path(run) else {
+            return Ok((Vec::new(), from));
+        };
+        let mut file = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            // The log is not opened until pane birth; before then there is simply nothing to tail.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), from)),
+            Err(e) => return Err(e.into()),
+        };
+        let len = file.metadata()?.len();
+        // If the file is shorter than `from` (an external truncation/rotation), re-read from the start.
+        let start = if from > len { 0 } else { from };
+        file.seek(SeekFrom::Start(start))?;
+        let mut buf = Vec::with_capacity((len.saturating_sub(start)) as usize);
+        file.read_to_end(&mut buf)?;
+        let new_offset = start + buf.len() as u64;
+        Ok((buf, new_offset))
+    }
+
     fn is_alive(&self, pane_id: &str) -> Result<bool> {
         Ok(!self.tmux.pane_is_dead(pane_id)?)
     }
@@ -337,7 +380,7 @@ impl AgentHost for TmuxAgentHost {
             .observe(pane_id)?
             .ok_or_else(|| anyhow!("no observation"))?
         {
-            AgentObservation::AwaitingInput { kind } => kind,
+            AgentObservation::AwaitingInput { detail } => detail.kind(),
             other => anyhow::bail!("answer_prompt: pane is not awaiting input ({other:?})"),
         };
         match orc_supervisor::answer_prompt(
@@ -451,6 +494,9 @@ pub struct DaemonConfig {
     /// The root/global config tier directory (`ORC_CONFIG_DIR`; its `config` file is the outermost
     /// tier of the three-tier resolution). `None` = no root tier.
     pub config_root: Option<PathBuf>,
+    /// The engine `HealthPolicy` resolved at boot (BF-5). Production default (15 min / 30 min / 3)
+    /// unless `ORC_HEALTH_STALL_MS`/`ORC_HEALTH_RESTART_MS`/`ORC_HEALTH_MAX_RESPAWNS` override it.
+    pub health_policy: HealthPolicy,
 }
 
 impl DaemonConfig {
@@ -470,7 +516,27 @@ impl DaemonConfig {
                 .map(PathBuf::from)
                 .unwrap_or_else(|| "personas".into()),
             config_root: env("ORC_CONFIG_DIR").map(PathBuf::from),
+            health_policy: health_policy_from_env(&env),
         }
+    }
+}
+
+/// Resolve the engine [`HealthPolicy`] from the `ORC_HEALTH_*` env overrides (BF-5), each falling back
+/// to the production default ([`HealthPolicy::default`] = 15 min / 30 min / 3). Only an explicitly-set,
+/// parseable override changes a knob — an absent or malformed value keeps the default — so an e2e
+/// daemon can run a fast stall→respawn policy while production behavior is unchanged.
+fn health_policy_from_env(env: &impl Fn(&str) -> Option<String>) -> HealthPolicy {
+    let d = HealthPolicy::default();
+    HealthPolicy {
+        stall_ms: env("ORC_HEALTH_STALL_MS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(d.stall_ms),
+        restart_ms: env("ORC_HEALTH_RESTART_MS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(d.restart_ms),
+        max_respawns: env("ORC_HEALTH_MAX_RESPAWNS")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(d.max_respawns),
     }
 }
 
@@ -483,11 +549,20 @@ pub async fn run(config: DaemonConfig) -> Result<RunningServer> {
         }
     }
     let db = Db::open(&config.db_path).context("open store")?;
+    // The durable terminal-output logs live in the runtime dir beside the store, always on (BF-4) so
+    // the live stream works for every run regardless of the structured-transcript channel.
+    let logs_dir = config
+        .db_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("logs");
     let host = TmuxAgentHost::new(
         TmuxServer::with_socket(config.tmux_socket),
         config.agent_bin,
     )
-    .with_personas_dir(Some(config.personas_dir));
+    .with_personas_dir(Some(config.personas_dir))
+    .with_logs_dir(Some(logs_dir));
     serve(
         ServeConfig {
             token: config.token,
@@ -495,6 +570,8 @@ pub async fn run(config: DaemonConfig) -> Result<RunningServer> {
             version: env!("CARGO_PKG_VERSION").into(),
             // The root/global tier of every project's three-tier `.orc/config` resolution.
             config_root: config.config_root,
+            // BF-5: the boot-resolved engine health policy (production default unless `ORC_HEALTH_*`).
+            health_policy: config.health_policy,
         },
         host,
         config.port,
@@ -506,4 +583,39 @@ pub async fn run(config: DaemonConfig) -> Result<RunningServer> {
 /// `ORC_FAKE_AGENT_BIN`, `ORC_DB_PATH`, `ORC_PERSONAS_DIR`, `ORC_CONFIG_DIR`).
 pub async fn run_from_env() -> Result<RunningServer> {
     run(DaemonConfig::from_env()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn health_policy_env_overrides_parse_and_default() {
+        let default = HealthPolicy::default();
+
+        // Unset env ⇒ the unchanged production default (15 min / 30 min / 3).
+        let none = health_policy_from_env(&|_| None);
+        assert_eq!(none, default);
+
+        // Explicit overrides resolve to a fast policy (the e2e stall→respawn knobs).
+        let fast = health_policy_from_env(&|k| match k {
+            "ORC_HEALTH_STALL_MS" => Some("500".into()),
+            "ORC_HEALTH_RESTART_MS" => Some("1000".into()),
+            "ORC_HEALTH_MAX_RESPAWNS" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(fast.stall_ms, 500);
+        assert_eq!(fast.restart_ms, 1000);
+        assert_eq!(fast.max_respawns, 1);
+
+        // A malformed value is ignored (falls back to the default for that knob only).
+        let partial = health_policy_from_env(&|k| match k {
+            "ORC_HEALTH_STALL_MS" => Some("not-a-number".into()),
+            "ORC_HEALTH_MAX_RESPAWNS" => Some("7".into()),
+            _ => None,
+        });
+        assert_eq!(partial.stall_ms, default.stall_ms, "malformed ⇒ default");
+        assert_eq!(partial.restart_ms, default.restart_ms, "unset ⇒ default");
+        assert_eq!(partial.max_respawns, 7, "the valid override applies");
+    }
 }

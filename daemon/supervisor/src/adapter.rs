@@ -299,10 +299,24 @@ impl HarnessAdapter for Adapter {
     fn classify_capture(&self, frame: &str) -> Option<AgentObservation> {
         let cassette = self.cassette.as_ref()?;
         // Awaiting is the most specific (a live prompt), then working, then a settled ready frame.
-        for prompt in &cassette.prompts {
-            if frame.contains(&prompt.frame.signature) {
-                return Some(AgentObservation::AwaitingInput { kind: prompt.kind });
-            }
+        // When more than one recorded prompt signature is present (an append-mode pane keeps a stale
+        // prior prompt in scrollback; a real CLI's alt-screen shows only one), the **active** prompt
+        // is the one whose signature appears **latest** in the frame (lowest on screen).
+        let active = cassette
+            .prompts
+            .iter()
+            .filter_map(|prompt| {
+                frame
+                    .rfind(&prompt.frame.signature)
+                    .map(|pos| (pos, prompt))
+            })
+            .max_by_key(|(pos, _)| *pos);
+        if let Some((_, prompt)) = active {
+            // The option-bearing detail: a `Menu` with recorded options carries them; a menu the
+            // recording could not segment fails safe to `Unknown` (never a fabricated option).
+            return Some(AgentObservation::AwaitingInput {
+                detail: prompt.detail(),
+            });
         }
         if cassette
             .working
@@ -507,7 +521,7 @@ mod tests {
         assert_eq!(
             a.classify_capture(&c.prompts[0].frame.render),
             Some(AgentObservation::AwaitingInput {
-                kind: AwaitingKind::Permission
+                detail: c.prompts[0].detail()
             })
         );
         assert_eq!(

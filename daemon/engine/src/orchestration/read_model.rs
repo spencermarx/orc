@@ -60,6 +60,7 @@ pub fn activity(
             name,
             phase,
             involve,
+            planning_seed,
             ..
         } => {
             orch.goals.insert(
@@ -67,6 +68,7 @@ pub fn activity(
                 GoalOrch {
                     project: p.clone(),
                     name,
+                    planning_seed,
                     phase,
                     involve,
                     run: None,

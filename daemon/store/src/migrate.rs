@@ -65,6 +65,11 @@ const STEPS: &[Step] = &[
         name: "UI read-projections (created_at backfill + goal_outcome + caused_by + inbox.cause)",
         up: step_8_ui_read_projections,
     },
+    Step {
+        version: 9,
+        name: "co-planning seed (the goal's planning input, distinct from its display name)",
+        up: step_9_goal_planning_seed,
+    },
 ];
 
 /// Apply every pending step in order, each in its own transaction. Returns the version reached.
@@ -494,13 +499,73 @@ fn step_8_ui_read_projections(conn: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+/// Step 9 — the **co-planning seed**: a nullable `planning_seed TEXT` column on the `goal` row, the
+/// board's planning input (the user's direction or pasted plan), **distinct from `name`** (a short
+/// label). Nullable, no write-model rewrite — existing goals carry a `NULL` seed (the valid Draft
+/// compose-from-scratch state). The command seam writes it from `CreateGoal`; `launch_roster` reads
+/// it as the board seed (replacing the deleted `goal_name`-as-seed overload).
+fn step_9_goal_planning_seed(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch("ALTER TABLE goal ADD COLUMN planning_seed TEXT;")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn target_is_eight() {
-        assert_eq!(target_version(), 8);
+    fn target_is_nine() {
+        assert_eq!(target_version(), 9);
+    }
+
+    #[test]
+    fn v9_adds_the_nullable_planning_seed_column() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        // Simulate an on-disk v8 database with an existing goal (a NULL seed = the valid Draft state).
+        conn.execute_batch("CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY);")
+            .unwrap();
+        step_1_baseline(&conn).unwrap();
+        step_2_state_engine(&conn).unwrap();
+        step_3_live_execution_model(&conn).unwrap();
+        step_4_domain_signal_channel(&conn).unwrap();
+        step_5_goal_review_gate(&conn).unwrap();
+        step_6_run_binding_role(&conn).unwrap();
+        step_7_cost_and_cause(&conn).unwrap();
+        step_8_ui_read_projections(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version) VALUES (1),(2),(3),(4),(5),(6),(7),(8);
+             INSERT INTO goal (id, project_id, name, branch, phase, created_at)
+                 VALUES ('g1', 'proj-system', 'fix-auth', 'orc/goal/g', 'Build', 100);",
+        )
+        .unwrap();
+
+        assert_eq!(run(&mut conn).unwrap(), 9);
+        // The pre-v9 goal carries a NULL seed (the valid Draft state), name preserved.
+        let (name, seed): (String, Option<String>) = conn
+            .query_row(
+                "SELECT name, planning_seed FROM goal WHERE id = 'g1'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "fix-auth");
+        assert_eq!(
+            seed, None,
+            "NULL = the valid Draft compose-from-scratch state"
+        );
+        // A goal may carry a multi-paragraph seed distinct from its short name.
+        conn.execute(
+            "UPDATE goal SET planning_seed = ?1 WHERE id = 'g1'",
+            ["critique this:\n\npara one\n\npara two"],
+        )
+        .unwrap();
+        let seed: Option<String> = conn
+            .query_row("SELECT planning_seed FROM goal WHERE id = 'g1'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(seed.unwrap().contains("para two"));
+        // Idempotent: a re-run applies nothing and stays at v9.
+        assert_eq!(run(&mut conn).unwrap(), 9);
     }
 
     #[test]
@@ -516,8 +581,10 @@ mod tests {
         step_5_goal_review_gate(&conn).unwrap();
         step_6_run_binding_role(&conn).unwrap();
         step_7_cost_and_cause(&conn).unwrap();
-        conn.execute_batch("INSERT INTO schema_migrations (version) VALUES (1),(2),(3),(4),(5),(6),(7);")
-            .unwrap();
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version) VALUES (1),(2),(3),(4),(5),(6),(7);",
+        )
+        .unwrap();
         // A v7-era goal + bead, each with a creation activity-log row (the honest creation time the
         // backfill reads). The goal is created at ts=500, the bead at ts=900.
         conn.execute(
@@ -545,14 +612,18 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 8);
+        assert_eq!(run(&mut conn).unwrap(), 9);
         // created_at is backfilled from each entity's first (MIN ts) activity-log row.
         let goal_ts: i64 = conn
-            .query_row("SELECT created_at FROM goal WHERE id = 'g1'", [], |r| r.get(0))
+            .query_row("SELECT created_at FROM goal WHERE id = 'g1'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(goal_ts, 500, "goal created_at = its GoalCreated ts");
         let bead_ts: i64 = conn
-            .query_row("SELECT created_at FROM bead WHERE id = 'b1'", [], |r| r.get(0))
+            .query_row("SELECT created_at FROM bead WHERE id = 'b1'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(bead_ts, 900, "bead created_at = its BeadCreated ts");
         // The goal_outcome table + the caused_by / inbox.cause columns exist.
@@ -565,7 +636,9 @@ mod tests {
         for (table, col) in [("activity_log", "caused_by"), ("inbox", "cause")] {
             let has: i64 = conn
                 .query_row(
-                    &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{col}'"),
+                    &format!(
+                        "SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = '{col}'"
+                    ),
                     [],
                     |r| r.get(0),
                 )
@@ -573,13 +646,13 @@ mod tests {
             assert_eq!(has, 1, "{table}.{col} column exists");
         }
         // Idempotent: a re-run applies nothing and stays at v8.
-        assert_eq!(run(&mut conn).unwrap(), 8);
+        assert_eq!(run(&mut conn).unwrap(), 9);
     }
 
     #[test]
     fn v7_adds_the_cost_turn_leaf_and_the_typed_condition_cause() {
         let mut conn = Connection::open_in_memory().unwrap();
-        assert_eq!(run(&mut conn).unwrap(), 8);
+        assert_eq!(run(&mut conn).unwrap(), 9);
         // The cost leaf is keyed by (run, turn_index) — the per-turn idempotency backstop.
         conn.execute(
             "INSERT INTO cost_turn (run, turn_index, availability, cost_usd, tokens, at_ms)
@@ -616,13 +689,13 @@ mod tests {
     fn fresh_db_migrates_straight_to_target() {
         let mut conn = Connection::open_in_memory().unwrap();
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 8);
+        assert_eq!(reached, 9);
         let v: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(v, 8);
+        assert_eq!(v, 9);
     }
 
     #[test]
@@ -719,7 +792,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 8);
+        assert_eq!(reached, 9);
         // The system project is typed; the v2 rows carry the new columns with sound defaults.
         let kind: String = conn
             .query_row(
@@ -745,7 +818,7 @@ mod tests {
             .unwrap();
         assert_eq!(involve, None, "NULL = the project config default");
         // Idempotent: a re-run applies nothing and stays at v3.
-        assert_eq!(run(&mut conn).unwrap(), 8);
+        assert_eq!(run(&mut conn).unwrap(), 9);
     }
 
     #[test]
@@ -764,7 +837,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 8);
+        assert_eq!(run(&mut conn).unwrap(), 9);
         // The pre-v4 binding carries the new rails with sound defaults: no bound round (not a
         // review run), no verdict produced.
         let (bound, produced): (Option<i64>, i64) = conn
@@ -795,7 +868,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 8);
+        assert_eq!(run(&mut conn).unwrap(), 9);
         // The pre-v5 goal carries a backfilled round-0 review row (NULL would be a typed hole).
         let round: i64 = conn
             .query_row(
@@ -822,7 +895,7 @@ mod tests {
             "a second gate on the same entity must be rejected"
         );
         // Idempotent: a re-run applies nothing and stays at v5.
-        assert_eq!(run(&mut conn).unwrap(), 8);
+        assert_eq!(run(&mut conn).unwrap(), 9);
     }
 
     #[test]
@@ -843,7 +916,7 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(run(&mut conn).unwrap(), 8);
+        assert_eq!(run(&mut conn).unwrap(), 9);
         // The pre-v6 binding carries a NULL role (recorded from v6 on; the reconcile is conservative).
         let role: Option<String> = conn
             .query_row("SELECT role FROM run_binding WHERE run = 'r1'", [], |r| {
@@ -863,7 +936,7 @@ mod tests {
             .unwrap();
         assert_eq!(consumed, 0);
         // Idempotent: a re-run stays at v6.
-        assert_eq!(run(&mut conn).unwrap(), 8);
+        assert_eq!(run(&mut conn).unwrap(), 9);
     }
 
     #[test]
@@ -883,7 +956,7 @@ mod tests {
         .unwrap();
 
         let reached = run(&mut conn).unwrap();
-        assert_eq!(reached, 8);
+        assert_eq!(reached, 9);
         // The v2 write-model tables now exist.
         for t in [
             "workspace",

@@ -70,7 +70,15 @@ pub fn append_caused(
     conn.execute(
         "INSERT INTO activity_log (project_id, log_seq, topic, seq, event, ts, caused_by)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![project, log_seq, topic, seq, json, clock.now_ms(), caused_by],
+        params![
+            project,
+            log_seq,
+            topic,
+            seq,
+            json,
+            clock.now_ms(),
+            caused_by
+        ],
     )?;
     // Advance the durable resume cursor synchronously (survives restart).
     conn.execute(
