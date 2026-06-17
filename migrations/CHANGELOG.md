@@ -34,6 +34,51 @@ the single source of truth — never describe a wire type that is not generated 
 
 ---
 
+## Phase-5 backend predecessors — BF-1…6 (`SCHEMA_VERSION` 8 → 9)
+
+The `add-phase5-backend-predecessors` change closes the six backend gaps that block the Phase-5 operator
+screens. One contiguous `Step{version: 9}` (steps 1–8 untouched); the rest is wire-protocol + supervisor
+behavior, no further schema change.
+
+### `goal.planning_seed` — Additive
+
+**What changed:** a nullable `planning_seed TEXT` column on the `goal` row — the co-planning board's
+**planning input** (the user's direction or pasted plan), **distinct from the goal's display `name`**.
+**Why:** `launch_roster` previously overloaded the goal *name* as the board seed, so a one-line name could
+never be a `Critique` of a pasted plan and a pasted plan would pollute the name. `CreateGoal`/`GoalCreated`
+now carry `planning_seed`; the seam persists it; `launch_roster` reads **it** (the `goal_name`-as-seed read
+is deleted). **Auto-applied step:** `ALTER TABLE goal ADD COLUMN planning_seed TEXT` (nullable, no data
+transform). **Power-loss & rollback:** additive forward-only; existing goals carry `NULL` (the valid Draft
+compose-from-scratch state). Rollback = git revert; a `NULL` seed is the documented default.
+
+### `AgentAwaitingInput.detail`, `AgentOutput.bytes` — Breaking (wire)
+
+**What changed:** `AgentAwaitingInput` now carries **`detail: AwaitingDetail`** (`Permission | Question |
+Menu{options} | Unknown`) in place of `kind: AwaitingKind`, so a menu await reaches the UI with its
+renderable options; `AgentOutput` now carries **`bytes: TerminalBytes`** (raw VT bytes, valid-UTF-8 by
+construction) in place of `chunk: String`. **Why:** options were unrepresentable on the old `{kind}` shape,
+and the stream is now the **raw `pipe-pane` byte tail** (SGR/CSI intact) rather than normalized capture
+text — a meaning change made type-honest. **Client impact:** direct cutover (no dual-kept field); the
+existing TS consumers were re-pointed to the renamed fields in the same change. **Resume/idempotency:**
+none — `AgentStream` stays ephemeral/non-resumable; `TerminalBytes` is never persisted.
+
+### `QueryKind::RecentActivity{project, limit}` — Compatible (wire)
+
+**What changed:** a new cold query returning a bounded most-recent **Fleet** tail of the `activity_log`
+(`Vec<ActivityRow>`, oldest→newest) so the War-Log dock hydrates cold and folds through the same reducer as
+the live stream. **Why:** the dock was an empty War-Log until new activity occurred. **No schema change** —
+the `activity_log` already carries every column it reads.
+
+### Boot health override — Operational
+
+**What changed:** the engine `HealthPolicy` is resolved at boot from `ORC_HEALTH_STALL_MS` /
+`ORC_HEALTH_RESTART_MS` / `ORC_HEALTH_MAX_RESPAWNS` (parsed in `DaemonConfig::from_env` like `ORC_PORT`),
+threaded through `ServeConfig` → `serve()`. **Why:** lets an e2e daemon run a fast stall→respawn policy in
+wall-clock. **Action required:** none — **production defaults are unchanged** (15 min stall / 30 min restart
+/ 3 respawns); only an explicitly-set env var overrides them.
+
+---
+
 ## UI read-projection surface — the Phase-4 backend predecessor (`SCHEMA_VERSION` 7 → 8)
 
 The `add-ui-read-projections` change closes the 22 read-projection gaps the Phase-4 board found: every datum

@@ -14,12 +14,19 @@ import { APP_PORT, DAEMON_PORT, DAEMON_TOKEN } from "../constants";
 //   forced socket drop shows the non-blocking Reconnecting banner → auto-reconnect →
 //   recovery (the durable Fleet + transcript resume, back to Connected).
 //
-// HOMED (NOT in this wall-clock lane — see v2-specs/_planning/backend-follow-ups.md):
-//   • Stalled→respawn LIVE (BF-5: the daemon's HealthPolicy is a hardcoded 15-min stall
-//     with no boot override) — the FRONTEND fold+render is proven in app `dock.test.tsx`.
-//   • An Inbox condition appear+auto-clear LIVE (BF-6: a bare fleet run raises no
-//     routing-Inbox condition; goal/bead creation is BF-2-blocked) — the frontend
-//     fold+render is proven in app `dock.test.tsx`.
+// HOMED to the Phase-5 surface that consumes it — `add-phase5-backend-predecessors`
+// UNBLOCKED these at the backend; the live wall-clock leg lands with its surface (the
+// predecessor pattern), see v2-specs/_planning/backend-follow-ups.md:
+//   • Stalled→respawn LIVE — now boot-configurable via `ORC_HEALTH_STALL_MS` /
+//     `ORC_HEALTH_RESTART_MS` / `ORC_HEALTH_MAX_RESPAWNS` (BF-5), so a fast-policy daemon
+//     drives stall→respawn in wall-clock. Its own lane (a fast policy conflicts with this
+//     lane's long working windows); lands with the Phase-5 Session health surface. The
+//     FRONTEND fold+render is proven in app `dock.test.tsx`.
+//   • An Inbox condition appear+auto-clear LIVE — a bare fleet run's `Question`/`Unknown`
+//     await now raises + auto-clears an Inbox `QUESTION` on its inhabiting project (BF-6,
+//     locked by the `daemon/store` test `a_bare_fleet_run_question_surfaces_on_its_project_and_clears`).
+//     Lands with the Phase-5 Inbox surface. The frontend fold+render is proven in app
+//     `dock.test.tsx`.
 //   • The Disconnected overlay arm (the gateway reaches `Disconnected` only on a
 //     deliberate teardown / pre-connect, never on a network drop — a drop is
 //     `Reconnecting`) — the full ConnectionStatus render map is proven in app

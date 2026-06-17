@@ -30,6 +30,7 @@ competing source.
 | [021](ADR-021-spa-routing-breadcrumb-canonical-back-stack.md) | SPA-only TanStack Router; the breadcrumb is the canonical back-stack, not browser history | **Accepted** | `frontend-shell-routing` (Phase 4 ch.4a — the SPA route tree + the route-derived canonical breadcrumb; the only new dep, Router ≠ the cut Query) |
 | [022](ADR-022-matchmedia-shell-selection-state-continuity.md) | matchMedia shell-selection (mount one shell) + state-continuity in the shared core | **Accepted** | `frontend-shell-routing` (Phase 4 ch.4a — `useViewport` mounts one shell; the tiny `useSyncExternalStore` shell store above the swap) |
 | [023](ADR-023-degraded-shell-render-map-live-dock.md) | The degraded-shell render map + the live Dock (one VM, two presentations); error boundaries; no optimistic reconcile | **Accepted** | `frontend-shell-resilience` (Phase 4 ch.4b — `useDock` + props-only `Dock`; the exhaustive `ConnectionStatus` degraded switch; route/app error boundaries; the Rejected-toast) |
+| [024](ADR-024-phase5-backend-predecessors.md) | The Phase-5 backend predecessor sweep (BF-1…6): option-bearing `AwaitingDetail`; the raw `pipe-pane` stream (`TerminalBytes`); the planning seed; the War-Log cold seed; the boot health knob | **Accepted** | `domain-model`/`wire-protocol`/`agent-observation`/`command-seam`/`co-planning-board`/`read-projections`/`state-store`/`condition-lifecycle`/`health-policy`/`agent-test-harness` (the Phase-5 backend predecessor — closes `backend-follow-ups.md` BF-1…6) |
 
 Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
 their specs are implemented and verified (see the change `tasks.md` §7). Phase 2 accepted ADR-001 and
@@ -150,3 +151,18 @@ retired in a direct cutover; the **R10 scripted browser lane** (vs the real `orc
 live proof. Three R10 legs the current daemon cannot drive in wall-clock — stall→respawn, an Inbox condition,
 the Disconnected overlay — are proven in the RTL lane and (where backend work is needed) escalated to the
 durable `backend-follow-ups.md` ledger (BF-5/BF-6), homed to the Phase-5 backend predecessor sweep.
+
+**The Phase-5 backend predecessor (BF-1…6) — unblocks Phase 5** — the
+[`add-phase5-backend-predecessors`](../../openspec/specs/wire-protocol/spec.md) change closed the six
+escalations the Phase-4 work logged, in one cohesive backend change before the Phase-5 operator surfaces. It
+**adds ADR-024**: the option-bearing **`AwaitingDetail`** (options unrepresentable off `Menu`, fail-safe to
+`Unknown`); the raw **`pipe-pane` byte tail** as a supervisor effect (`read_output_tail`, byte-offset +
+UTF-8 carry buffer, `AgentOutput.bytes: TerminalBytes`, the `capture-pane` snapshot broadcast deleted, the
+durable log decoupled into an always-on `logs_dir`); the dedicated **`planning_seed`** (edge-derived
+`PlanMode`, off the wire; no new co-plan toggle); the **`RecentActivity`** War-Log cold seed (one reducer,
+two entry points); the boot **`ORC_HEALTH_*`** policy override (production defaults unchanged); and the
+**BF-6 phantom** confirmation + lock (a bare fleet run's question already raises + auto-clears an Inbox
+`QUESTION`). A grounding deep-read corrected two ledger premises (BF-2 narrower, BF-6 a phantom). Direct
+cutover throughout; the existing TS consumers were re-pointed to `bytes`/`detail`; the genuinely-new
+*rendering* + the live wall-clock R10 legs are **homed to their Phase-5 surfaces** (the predecessor pattern).
+This **closes `backend-follow-ups.md` BF-1…6** and unblocks Phase 5 (the operator screens).
