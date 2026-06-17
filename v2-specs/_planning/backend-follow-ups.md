@@ -78,9 +78,46 @@ needed) · **CLOSED** (a backend change shipped it).
 - **Discovered by.** `add-frontend-hooks-and-stream` (3b) — the R10 scripted browser lane surfaced the
   capture-pane delivery. **Status: OPEN.**
 
-> **Homing.** BF-1 + BF-2 + BF-3 + BF-4 are Phase-5 prerequisites. Scaffold a small **Phase-5 backend predecessor** change
-> (sibling to `add-ui-read-projections`) that closes this batch **before** the Phase-5 Session / New-goal
-> surfaces are built. Any further escalations discovered while scaffolding 3b/3c/4 append here.
+### BF-5 — no boot-time `HealthPolicy` override (stall/restart timers hardcoded 15/30 min)
+- **Gap.** `orcd` boots the engine with `FleetState::reconciled(runs)` → the `HealthPolicy` **`Default`**
+  (`daemon/engine/src/fold.rs`: `stall_ms = 15·60_000`, `restart_ms = 30·60_000`, `max_respawns = 3`);
+  `daemon/api/src/server.rs` `serve()` passes no policy and the policy is **read-only** at runtime
+  ("editing the policy is a Phase-5 Settings + config-write concern; this only reads"). No env var
+  (alongside the existing `ORC_PORT`/`ORC_TOKEN`/… in `orcd/src/lib.rs`) overrides the timers at boot.
+- **Why it matters.** A **wall-clock** browser e2e (the R10 lane) cannot deterministically induce
+  **Stalled → auto-respawn**: a hung fake-agent only stalls after 15 real minutes. The frontend fold +
+  render of the stall→respawn chain (the `Composer` `Stalled` arm via `composerStateFor`, the quiet
+  respawn seam) IS proven deterministically in the vitest/RTL lane (`dock.test.tsx` injects
+  `AgentRunStateChanged{Stalled}` → `AgentRespawned` Fleet deltas) — but the **live wall-clock** leg of
+  R10 is blocked.
+- **Needed.** A boot-time override (e.g. `ORC_HEALTH_STALL_MS` / `ORC_HEALTH_RESTART_MS` / `ORC_HEALTH_MAX_RESPAWNS`
+  wiring the existing `HealthPolicy` fields the way `ORC_PORT` etc. already wire `ServeConfig`), so the
+  e2e daemon can run a fast policy and the live R10 lane can drive stall→respawn end-to-end.
+- **Blocks.** The **live wall-clock** stall→respawn leg of the R10 lane (and any future browser e2e of
+  health transitions). NOT the production policy (15/30 min is correct for real agents).
+- **Discovered by.** `add-frontend-shell-resilience` (4b) — the R10 lane. **Status: OPEN.**
+
+### BF-6 — a bare fleet run raises no routing-Inbox condition (Inbox conditions are orchestration-level)
+- **Gap.** A fleet run launched directly (`AgentControl::Launch` inhabiting `proj-system`, no goal/bead)
+  that hits an `AgentAwaitingInput{Question|Permission}` does **not** emit a routing-`Inbox`
+  `ConditionEmitted`. The conditions that reach the Inbox (`Escalation`/`BudgetAlert`/`Capacity`/
+  `GoalComplete`, `daemon/api/src/server.rs`) are emitted by **orchestration** over a goal/bead — and
+  goal/bead creation from the UI is itself **BF-2-blocked** (`CreateGoal` carries no planning-seed).
+- **Why it matters.** The R10 lane cannot drive an **Inbox condition appear + auto-clear** against a bare
+  fleet run in a wall-clock browser window. The frontend fold + render of that chain (the dock
+  OrchestratorSurface "Needs you" increment via `useInbox`, decrement on resolve) IS proven in the
+  vitest/RTL lane (`dock.test.tsx` injects the `Inbox` `QueryResult` appear/clear) — but the **live**
+  leg of R10 is blocked, downstream of BF-2.
+- **Needed.** Either the BF-2 planning-seed (so the e2e can create a goal+bead and drive an orchestrated
+  Question/PlanReview condition), or a minimal seam to elicit a routing-Inbox condition for a fleet run.
+- **Blocks.** The **live** Inbox-appear/auto-clear leg of the R10 lane. (Depends on BF-2.)
+- **Discovered by.** `add-frontend-shell-resilience` (4b) — the R10 lane. **Status: OPEN.**
+
+> **Homing.** BF-1 + BF-2 + BF-3 + BF-4 + BF-5 + BF-6 are Phase-5 prerequisites. Scaffold a small **Phase-5
+> backend predecessor** change (sibling to `add-ui-read-projections`) that closes this batch **before** the
+> Phase-5 Session / New-goal surfaces are built. BF-5 + BF-6 additionally unblock the **live wall-clock**
+> stall→respawn + Inbox legs of the R10 lane (proven in the 4b RTL lane meanwhile). Any further escalations
+> discovered while scaffolding 3b/3c/4 append here.
 
 ---
 
