@@ -15,7 +15,7 @@ use super::cost::CostFigure;
 use super::entity::{AutonomyPosture, InvolveOverrides};
 use super::gate::GateKind;
 use super::ids::{BeadId, ConditionId, GoalId, ProjectId, RunId, WorkspaceId};
-use super::liveness::AwaitingKind;
+use super::liveness::AwaitingDetail;
 use super::phase::LifecyclePhase;
 use super::plan::Plan;
 #[cfg(test)]
@@ -23,6 +23,7 @@ use super::plan::PlanMode;
 use super::run_state::RunState;
 use super::status::DomainStatus;
 use super::supervised_worker::ReviewVerdict;
+use super::terminal::TerminalBytes;
 
 /// An event payload. Internally tagged on `event` → a TS discriminated union.
 ///
@@ -39,12 +40,14 @@ pub enum EventKind {
         role: AgentRole,
         harness: Harness,
     },
-    /// A chunk of an agent's streamed pane output.
-    AgentOutput { run: RunId, chunk: String },
+    /// A chunk of an agent's streamed pane output — raw terminal bytes (incl. SGR/CSI), tailed from
+    /// the durable `pipe-pane` log and rendered through a VT parser (see [`TerminalBytes`]).
+    AgentOutput { run: RunId, bytes: TerminalBytes },
     /// An agent's liveness state changed (the engine's `HealthPolicy` output).
     AgentRunStateChanged { run: RunId, run_state: RunState },
-    /// An agent is blocked awaiting human input of a particular kind.
-    AgentAwaitingInput { run: RunId, kind: AwaitingKind },
+    /// An agent is blocked awaiting human input — carrying the option-bearing [`AwaitingDetail`] so a
+    /// `Menu` await reaches the UI with its renderable options.
+    AgentAwaitingInput { run: RunId, detail: AwaitingDetail },
     /// A stalled agent was auto-respawned in its existing worktree (an engine effect, never a user
     /// command).
     AgentRespawned { run: RunId },
@@ -82,6 +85,9 @@ pub enum EventKind {
         branch: String,
         phase: LifecyclePhase,
         involve: InvolveOverrides,
+        /// The board's **planning seed** (the user's direction or pasted plan), carried distinct
+        /// from `name` and persisted on the goal row. `None` is the valid Draft state.
+        planning_seed: Option<String>,
     },
     /// A bead (work item) was created under a goal, carrying its work detail.
     BeadCreated {
@@ -100,10 +106,7 @@ pub enum EventKind {
     BeadAssigned { bead: BeadId, run: Option<RunId> },
     /// A bead's domain status was set, carrying the **round-bearing** `DomainStatus` (so
     /// `Reviewing{round}` — "REVIEWING · R2" — survives to the wire; the round is engine-owned).
-    BeadStatusSet {
-        bead: BeadId,
-        status: DomainStatus,
-    },
+    BeadStatusSet { bead: BeadId, status: DomainStatus },
     /// A condition was emitted onto an entity (persisted open with its resolution key). `cause` is the
     /// typed reason (3c) — `Some(Budget)` for a budget `Escalation`, `None` where the kind is the reason.
     ConditionEmitted {
@@ -245,7 +248,7 @@ mod tests {
             },
             EventKind::AgentOutput {
                 run: RunId::new("r1"),
-                chunk: "hello".into(),
+                bytes: TerminalBytes::from_utf8_lossy(b"hello"),
             },
             EventKind::AgentRunStateChanged {
                 run: RunId::new("r1"),
@@ -253,7 +256,7 @@ mod tests {
             },
             EventKind::AgentAwaitingInput {
                 run: RunId::new("r1"),
-                kind: AwaitingKind::Permission,
+                detail: AwaitingDetail::Permission,
             },
             EventKind::AgentRespawned {
                 run: RunId::new("r1"),
@@ -280,6 +283,7 @@ mod tests {
                 branch: "goal/fix-auth".into(),
                 phase: LifecyclePhase::Build,
                 involve: InvolveOverrides::default(),
+                planning_seed: Some("critique this plan: …".into()),
             },
             EventKind::BeadCreated {
                 bead: BeadId::new("b1"),

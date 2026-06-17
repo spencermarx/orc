@@ -21,6 +21,7 @@ mod run_state;
 mod state_matrix;
 mod status;
 mod supervised_worker;
+mod terminal;
 mod view;
 
 pub use agent::{Agent, AgentRole, EntityRef, Harness};
@@ -42,7 +43,7 @@ pub use ids::{
     AgentId, BeadId, CommandId, ConditionId, CorrelationId, EventId, GoalId, IdempotencyKey,
     ProjectId, RunId, WorkspaceId,
 };
-pub use liveness::{AwaitingKind, LivenessFact};
+pub use liveness::{AwaitingDetail, AwaitingKind, LivenessFact, MenuOption};
 pub use observation::{
     arbitrate, AgentObservation, FidelityEntry, FidelityMatrix, ObservationSource,
 };
@@ -58,6 +59,7 @@ pub use supervised_worker::{
     ReviewVerdictTag, SupervisedWorker, SupervisionTier, SupervisorDirective, WorkerSignal,
     WorkerSignalTag,
 };
+pub use terminal::TerminalBytes;
 pub use view::{
     BeadView, ConditionHistoryEntry, DependencyEdge, GateMode, GoalHistoryEntry, GoalResult,
     GoalView, InboxEntry, MergeState, ProjectConfigView, ProjectView, RosterEntry,

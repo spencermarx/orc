@@ -4,12 +4,13 @@
 //! rejected rather than silently folded into a default arm (the cross-wire `never`-default property).
 
 use orc_protocol::domain::{
-    AgentCommand, AgentRole, AwaitingKind, CommandKind, EntityCommand, EventKind, Harness,
-    IdempotencyKey, ProjectId, PromptAnswer, RunId, RunState,
+    AgentCommand, AgentRole, AwaitingDetail, CommandKind, CorrelationId, EntityCommand, EventKind,
+    Harness, IdempotencyKey, MenuOption, ProjectId, PromptAnswer, RunId, RunState, TerminalBytes,
 };
 use orc_protocol::wire::{
-    ClientMessage, Command, CommandOutcome, CommandResult, Delta, Query, QueryKind, Seq,
-    ServerMessage, Snapshot, Subscribe, Topic, Unsubscribe, WireError,
+    ActivityRow, ClientMessage, Command, CommandOutcome, CommandResult, Delta, Query, QueryKind,
+    QueryResult, QueryResultKind, Seq, ServerMessage, Snapshot, Subscribe, Topic, Unsubscribe,
+    WireError,
 };
 
 fn client_messages() -> Vec<ClientMessage> {
@@ -99,6 +100,13 @@ fn client_messages() -> Vec<ClientMessage> {
                 goal: orc_protocol::domain::GoalId::new("g1"),
             },
         }),
+        ClientMessage::Query(Query {
+            id: "q4".into(),
+            kind: QueryKind::RecentActivity {
+                project: ProjectId::new("p1"),
+                limit: 200,
+            },
+        }),
         ClientMessage::Subscribe(Subscribe {
             project: ProjectId::new("p1"),
             topic: Topic::AgentStream {
@@ -136,7 +144,7 @@ fn server_messages() -> Vec<ServerMessage> {
             seq: Seq(1),
             event: EventKind::AgentOutput {
                 run: RunId::new("r1"),
-                chunk: "hi".into(),
+                bytes: TerminalBytes::new("\u{1b}[31mhi\u{1b}[0m"),
             },
             caused_by: None,
         }),
@@ -156,7 +164,18 @@ fn server_messages() -> Vec<ServerMessage> {
             seq: Seq(3),
             event: EventKind::AgentAwaitingInput {
                 run: RunId::new("r1"),
-                kind: AwaitingKind::Permission,
+                detail: AwaitingDetail::Menu {
+                    options: vec![
+                        MenuOption {
+                            index: 0,
+                            label: "Yes".into(),
+                        },
+                        MenuOption {
+                            index: 1,
+                            label: "No, and tell me why".into(),
+                        },
+                    ],
+                },
             },
             caused_by: None,
         }),
@@ -184,6 +203,31 @@ fn server_messages() -> Vec<ServerMessage> {
             from: Seq(3),
         }),
         ServerMessage::QueryResult(CommandResultId::query_inbox()),
+        ServerMessage::QueryResult(QueryResult {
+            id: "q4".into(),
+            kind: QueryResultKind::RecentActivity {
+                items: vec![
+                    ActivityRow {
+                        topic: Topic::Fleet,
+                        seq: Seq(1),
+                        event: EventKind::AgentRunStateChanged {
+                            run: RunId::new("r1"),
+                            run_state: RunState::Working,
+                        },
+                        caused_by: None,
+                    },
+                    ActivityRow {
+                        topic: Topic::Fleet,
+                        seq: Seq(2),
+                        event: EventKind::AgentAwaitingInput {
+                            run: RunId::new("r1"),
+                            detail: AwaitingDetail::Question,
+                        },
+                        caused_by: Some(CorrelationId::new("corr-1")),
+                    },
+                ],
+            },
+        }),
         ServerMessage::Error(WireError::Unauthorized),
         ServerMessage::Error(WireError::BadRequest {
             detail: "nope".into(),

@@ -219,6 +219,11 @@ pub enum EntityCommand {
         branch: String,
         phase: LifecyclePhase,
         involve: InvolveOverrides,
+        /// The board's **planning seed** — the user's direction or pasted plan, **distinct from
+        /// `name`** (a short label). The co-planning board's `detect_plan_mode` keys off this
+        /// (`None` ⇒ Draft / a direction ⇒ Extend / a pasted plan ⇒ Critique). Persisted on the
+        /// goal row; never derived from or overloaded onto `name`.
+        planning_seed: Option<String>,
     },
     /// Create a bead (work item) under a goal, carrying its work detail (3b's decomposition sets
     /// these; the dispatch brief composes them).
@@ -409,6 +414,7 @@ mod tests {
                 branch: "goal/fix-auth".into(),
                 phase: LifecyclePhase::Build,
                 involve: InvolveOverrides::default(),
+                planning_seed: Some("critique this plan: …".into()),
             },
             EntityCommand::CreateBead {
                 project: ProjectId::new("p1"),

@@ -18,7 +18,7 @@ const fromDaemon: ServerMessage[] = [
       project: "p1",
       topic: { topic: "AgentStream", run: "r1" },
       seq: 1,
-      event: { event: "AgentOutput", run: "r1", chunk: "hi" },
+      event: { event: "AgentOutput", run: "r1", bytes: "hi" },
       caused_by: null,
     },
   },

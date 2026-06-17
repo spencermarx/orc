@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use super::agent::Harness;
-use super::liveness::AwaitingKind;
+use super::liveness::AwaitingDetail;
 
 /// Which channel an observation was derived from — the substrate (structured) or the fallback
 /// (capture). Used for precedence arbitration and recorded in the [`FidelityMatrix`]. Serializes as
@@ -38,8 +38,9 @@ pub enum AgentObservation {
     Producing,
     /// The agent finished its turn and is now idle.
     TurnComplete,
-    /// The agent is blocked awaiting human input it cannot proceed without.
-    AwaitingInput { kind: AwaitingKind },
+    /// The agent is blocked awaiting human input it cannot proceed without — carrying the
+    /// option-bearing [`AwaitingDetail`] (a `Menu` await carries its extracted options).
+    AwaitingInput { detail: AwaitingDetail },
     /// The agent's process exited with this status.
     Exited { status: i32 },
 }
@@ -52,7 +53,12 @@ impl AgentObservation {
             AgentObservation::Producing,
             AgentObservation::TurnComplete,
             AgentObservation::AwaitingInput {
-                kind: AwaitingKind::Permission,
+                detail: AwaitingDetail::Menu {
+                    options: vec![super::liveness::MenuOption {
+                        index: 0,
+                        label: "Yes".into(),
+                    }],
+                },
             },
             AgentObservation::Exited { status: 0 },
         ]

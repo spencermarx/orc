@@ -25,8 +25,8 @@ fn all_arrays_are_complete() {
     assert_eq!(EntityCommandTag::ALL.len(), 11);
     assert_eq!(AgentCommandTag::ALL.len(), 7);
     assert_eq!(EventTag::ALL.len(), 22);
-    assert_eq!(QueryTag::ALL.len(), 12);
-    assert_eq!(QueryResultTag::ALL.len(), 12);
+    assert_eq!(QueryTag::ALL.len(), 13);
+    assert_eq!(QueryResultTag::ALL.len(), 13);
     assert_eq!(Routing::ALL.len(), 3);
     assert_eq!(AwaitingKind::ALL.len(), 4);
     assert_eq!(ObservationSource::ALL.len(), 2);

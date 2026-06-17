@@ -118,6 +118,9 @@ pub enum QueryKind {
     /// A project's resolved UI-relevant settings (budget caps + threshold, health timeouts/max-workers,
     /// posture, gate modes — read-only).
     ProjectConfig { project: ProjectId },
+    /// A bounded most-recent tail of the project's War-Log (the last `limit` `Fleet` rows), folded
+    /// through the same War-Log reducer as the live `Fleet` stream to hydrate the dock cold.
+    RecentActivity { project: ProjectId, limit: u32 },
 }
 
 /// The unit discriminant of [`QueryKind`] (its first `*Tag` companion — Phase 2).
@@ -135,6 +138,7 @@ pub enum QueryTag {
     GoalHistory,
     ConditionHistory,
     ProjectConfig,
+    RecentActivity,
 }
 
 impl QueryKind {
@@ -153,12 +157,13 @@ impl QueryKind {
             QueryKind::GoalHistory { .. } => QueryTag::GoalHistory,
             QueryKind::ConditionHistory { .. } => QueryTag::ConditionHistory,
             QueryKind::ProjectConfig { .. } => QueryTag::ProjectConfig,
+            QueryKind::RecentActivity { .. } => QueryTag::RecentActivity,
         }
     }
 }
 
 impl QueryTag {
-    pub const ALL: [QueryTag; 12] = [
+    pub const ALL: [QueryTag; 13] = [
         QueryTag::DaemonStatus,
         QueryTag::Projects,
         QueryTag::Inbox,
@@ -171,6 +176,7 @@ impl QueryTag {
         QueryTag::GoalHistory,
         QueryTag::ConditionHistory,
         QueryTag::ProjectConfig,
+        QueryTag::RecentActivity,
     ];
 }
 
@@ -229,6 +235,10 @@ pub enum QueryResultKind {
     ProjectConfig {
         config: ProjectConfigView,
     },
+    /// The bounded War-Log cold seed (oldest→newest), folded through the live War-Log reducer.
+    RecentActivity {
+        items: Vec<ActivityRow>,
+    },
 }
 
 /// The unit discriminant of [`QueryResultKind`] (its first `*Tag` companion — Phase 2).
@@ -246,6 +256,7 @@ pub enum QueryResultTag {
     GoalHistory,
     ConditionHistory,
     ProjectConfig,
+    RecentActivity,
 }
 
 impl QueryResultKind {
@@ -264,12 +275,13 @@ impl QueryResultKind {
             QueryResultKind::GoalHistory { .. } => QueryResultTag::GoalHistory,
             QueryResultKind::ConditionHistory { .. } => QueryResultTag::ConditionHistory,
             QueryResultKind::ProjectConfig { .. } => QueryResultTag::ProjectConfig,
+            QueryResultKind::RecentActivity { .. } => QueryResultTag::RecentActivity,
         }
     }
 }
 
 impl QueryResultTag {
-    pub const ALL: [QueryResultTag; 12] = [
+    pub const ALL: [QueryResultTag; 13] = [
         QueryResultTag::DaemonStatus,
         QueryResultTag::Projects,
         QueryResultTag::Inbox,
@@ -282,6 +294,7 @@ impl QueryResultTag {
         QueryResultTag::GoalHistory,
         QueryResultTag::ConditionHistory,
         QueryResultTag::ProjectConfig,
+        QueryResultTag::RecentActivity,
     ];
 }
 
@@ -323,6 +336,23 @@ pub struct Delta {
     /// events not rooted in a command (liveness, agent output, autonomous re-evaluation). It is
     /// provenance, **not** a UI reconciliation contract: read-your-writes is the synchronous
     /// `CommandResult{Applied|Rejected|Duplicate}`, never a "wait for the full `caused_by` set".
+    pub caused_by: Option<CorrelationId>,
+}
+
+/// One row of the bounded **`RecentActivity`** cold seed — the War-Log tail the gateway folds through
+/// the **same reducer** as the live `Fleet` stream. Mirrors the live [`Delta`] payload (minus the
+/// redundant `project`, which the query already scopes) so the cold seed and the live stream share one
+/// projection. Carries the per-`(project, Fleet)` **`seq`** (not the internal `log_seq`) so the gateway
+/// dedups the cold/live overlap by `(topic, seq)`.
+///
+/// Not `Eq`: it transitively carries real-valued cost via [`EventKind`] (`f64` is `PartialEq`, not
+/// `Eq`), matching [`Delta`]/[`QueryResultKind`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct ActivityRow {
+    pub topic: Topic,
+    pub seq: Seq,
+    pub event: EventKind,
+    /// War-Log provenance (the `CorrelationId` rooting the command cascade), preserved from the log.
     pub caused_by: Option<CorrelationId>,
 }
 
