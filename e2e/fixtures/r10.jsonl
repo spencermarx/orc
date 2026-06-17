@@ -1,0 +1,9 @@
+{"step":"output","text":"fake-agent ready: r10"}
+{"step":"output","text":"$ cargo build --workspace"}
+{"step":"spinner","ticks":80}
+{"step":"output","text":"resolved the build graph"}
+{"step":"permission","prompt":"Allow write to src/main.rs? [y/N]"}
+{"step":"output","text":"edit applied; continuing"}
+{"step":"spinner","ticks":200}
+{"step":"output","text":"done"}
+{"step":"idle"}

@@ -37,12 +37,11 @@ export default defineConfig({
         ORC_TMUX_SOCKET: TMUX_SOCKET,
         ORC_FAKE_AGENT_BIN: FAKE_AGENT_BIN,
         ORC_DB_PATH: DB_PATH,
-        // A longer-streaming fake-agent script: keeps the walking-skeleton's
-        // "fake-agent ready"/"done thinking" lines while giving the bead-card lane
-        // (R10, 3b) a multi-second working window so a forced offline overlaps live
-        // output — the ephemeral AgentStream then re-subscribes with a gap on
-        // reconnect, surfacing the honest seam deterministically.
-        ORC_FAKE_SCRIPT: path.join(repoRoot, "e2e/fixtures/bead-lane.jsonl"),
+        // The R10 fake-agent script: a multi-second working window, then a real
+        // Permission prompt (answered via the live Composer's Approve → AnswerPrompt),
+        // then a long second working window so dropping a couple of live AgentStream
+        // deltas surfaces the honest "reconnected" seam deterministically.
+        ORC_FAKE_SCRIPT: path.join(repoRoot, "e2e/fixtures/r10.jsonl"),
       },
     },
     {
