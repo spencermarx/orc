@@ -6,11 +6,17 @@
 //
 // SELECTOR STABILITY (the one real hook-layer hazard): the gateway rebuilds its
 // snapshot object on every delta, so a naive selector would re-render every consumer
-// on every unrelated delta. We cache the last (snapshot, value) pair and re-run the
-// selector only when the snapshot reference changes; if the freshly-selected slice is
-// `isEqual` to the previous value we return the PREVIOUS reference, so an uninterested
-// consumer keeps a stable value and does not re-render. Callers pass a **stable**
-// selector identity (a module-level fn or a `useCallback`), per the layer rule.
+// on every unrelated delta. We cache the last (snapshot, selector, value) triple and
+// re-run the selector only when the snapshot reference OR the selector identity changes;
+// if the freshly-selected slice is `isEqual` to the previous value we return the
+// PREVIOUS reference, so an uninterested consumer keeps a stable value and does not
+// re-render. Callers pass a **stable** selector identity (a module-level fn or a
+// `useCallback`), per the layer rule.
+//
+// The selector MUST be part of the cache key: a run-keyed selector (e.g. `s.runs[run]`)
+// changes identity when its `run` flips while the SAME snapshot is read — keying on the
+// snapshot alone would return the value the OLD selector computed (a stale read across a
+// dock-target change). So we re-run whenever the selector reference differs.
 
 import { useCallback, useRef, useSyncExternalStore } from "react";
 
@@ -23,20 +29,26 @@ export function useProjection<T>(
   isEqual: (a: T, b: T) => boolean = Object.is,
 ): T {
   const gateway = useGateway();
-  const cache = useRef<{ snapshot: GatewaySnapshot; value: T } | null>(null);
+  const cache = useRef<{
+    snapshot: GatewaySnapshot;
+    selector: (snapshot: GatewaySnapshot) => T;
+    value: T;
+  } | null>(null);
 
   const getSnapshot = useCallback((): T => {
     const snapshot = gateway.getSnapshot();
     const last = cache.current;
-    // Same snapshot reference (repeated reads within a render) → the same value.
-    if (last !== null && last.snapshot === snapshot) return last.value;
-    const next = selector(snapshot);
-    // A new snapshot but an equal slice → keep the previous reference (no re-render).
-    if (last !== null && isEqual(last.value, next)) {
-      cache.current = { snapshot, value: last.value };
+    // Same snapshot AND same selector (repeated reads within a render) → same value.
+    if (last !== null && last.snapshot === snapshot && last.selector === selector) {
       return last.value;
     }
-    cache.current = { snapshot, value: next };
+    const next = selector(snapshot);
+    // A new snapshot but an equal slice (same selector) → keep the previous reference.
+    if (last !== null && last.selector === selector && isEqual(last.value, next)) {
+      cache.current = { snapshot, selector, value: last.value };
+      return last.value;
+    }
+    cache.current = { snapshot, selector, value: next };
     return next;
   }, [gateway, selector, isEqual]);
 
