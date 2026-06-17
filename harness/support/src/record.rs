@@ -13,7 +13,8 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use orc_cassette::{
-    AwaitingKind, Cassette, Frame, GrammarRule, PromptAnswer, PromptCassette, Provenance, SCHEMA,
+    parse_menu_options, AwaitingKind, Cassette, Frame, GrammarRule, PromptAnswer, PromptCassette,
+    Provenance, SCHEMA,
 };
 use orc_protocol::domain::{AgentRole, Harness, RunId};
 use orc_supervisor::{harness_token, launch, AgentLaunch, TmuxServer};
@@ -98,6 +99,29 @@ pub fn record_fake(server: &TmuxServer, fake_bin: &Path) -> Result<Cassette> {
     server.send_enter(&pane_d)?;
     let denied_line = await_line(server, &pane_d, "denied")?;
 
+    // Pass 3 — record a **menu with enumerated options** (BF-1): the fake renders the menu prompt, the
+    // recorder captures the real frame and segments its options via the same parser the adapter uses
+    // (recorded-from-real, never invented), then answers via the choice grammar.
+    let menu_script = r#"[
+        {"step":"output","text":"fake-agent ready for input"},
+        {"step":"menu","prompt":"How should I proceed?\n  1. Apply the change\n  2. Skip this file\n  3. Abort the task"},
+        {"step":"idle"}
+    ]"#;
+    let (pane_m, _f_m) = launch_fake(server, fake_bin, "rec-fake-menu", menu_script)?;
+    await_line(server, &pane_m, "How should I proceed?")?;
+    // Capture the full menu frame (the option lines span multiple rows) and segment its options.
+    let menu_frame = server.capture_pane(&pane_m)?;
+    let menu_options = parse_menu_options(&menu_frame);
+    if menu_options.is_empty() {
+        bail!("recorder: the fake menu frame segmented to zero options:\n{menu_frame}");
+    }
+    let menu_render = menu_frame
+        .lines()
+        .skip_while(|l| !l.contains("How should I proceed?"))
+        .take_while(|l| !l.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+
     Ok(Cassette {
         harness: Harness::Fake,
         schema: SCHEMA,
@@ -115,25 +139,45 @@ pub fn record_fake(server: &TmuxServer, fake_bin: &Path) -> Result<Cassette> {
             render: working_line,
             signature: "thinking".into(),
         }],
-        prompts: vec![PromptCassette {
-            kind: AwaitingKind::Permission,
-            frame: Frame {
-                render: permission_line,
-                signature: "[y/N]".into(),
+        prompts: vec![
+            PromptCassette {
+                kind: AwaitingKind::Permission,
+                frame: Frame {
+                    render: permission_line,
+                    signature: "[y/N]".into(),
+                },
+                grammar: vec![
+                    GrammarRule {
+                        answer: PromptAnswer::Approve,
+                        keys: vec!["y".into(), "Enter".into()],
+                        resolved_signature: signature_of(&approved_line, "approved"),
+                    },
+                    GrammarRule {
+                        answer: PromptAnswer::Deny,
+                        keys: vec!["n".into(), "Enter".into()],
+                        resolved_signature: signature_of(&denied_line, "denied"),
+                    },
+                ],
+                // A permission prompt records no menu options.
+                options: vec![],
             },
-            grammar: vec![
-                GrammarRule {
-                    answer: PromptAnswer::Approve,
-                    keys: vec!["y".into(), "Enter".into()],
-                    resolved_signature: signature_of(&approved_line, "approved"),
+            PromptCassette {
+                kind: AwaitingKind::Menu,
+                frame: Frame {
+                    render: menu_render,
+                    signature: "How should I proceed?".into(),
                 },
-                GrammarRule {
-                    answer: PromptAnswer::Deny,
-                    keys: vec!["n".into(), "Enter".into()],
-                    resolved_signature: signature_of(&denied_line, "denied"),
-                },
-            ],
-        }],
+                // The choice grammar: a `Choice{index}` answer; the write path substitutes the chosen
+                // 1-based index for the recorded exemplar's `1`.
+                grammar: vec![GrammarRule {
+                    answer: PromptAnswer::Choice { index: 0 },
+                    keys: vec!["1".into(), "Enter".into()],
+                    resolved_signature: String::new(),
+                }],
+                // The enumerated options segmented from the real menu frame (recorded, not invented).
+                options: menu_options,
+            },
+        ],
         structured: None,
     })
 }
@@ -286,6 +330,11 @@ pub fn record_real(server: &TmuxServer, recipe: &RealRecipe) -> Result<Cassette>
     let mut prompts = Vec::new();
     if let Some(menu_sig) = recipe.trust_menu_sig {
         let menu_line = await_line(server, &pane, menu_sig)?;
+        // Segment the menu's enumerated options from the **full** captured frame (recorded-from-real,
+        // never invented). A trust frame the parser cannot segment yields an empty list — the adapter
+        // then fails safe to `Unknown` for that prompt (the documented BF-1 fail-safe), never a guess.
+        let menu_frame = server.capture_pane(&pane)?;
+        let options = parse_menu_options(&menu_frame);
         // Approve resolves to the idle ready frame; record that as the resolved signature.
         prompts.push(PromptCassette {
             kind: recipe.trust_kind,
@@ -305,6 +354,7 @@ pub fn record_real(server: &TmuxServer, recipe: &RealRecipe) -> Result<Cassette>
                     resolved_signature: String::new(),
                 },
             ],
+            options,
         });
         // Dismiss the trust gate (execute the Approve grammar) to reach the ready prompt.
         for key in &recipe.approve_keys {

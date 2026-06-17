@@ -43,6 +43,41 @@
           ],
           "resolved_signature": "denied"
         }
+      ],
+      "options": []
+    },
+    {
+      "kind": "Menu",
+      "frame": {
+        "render": "How should I proceed?\n  1. Apply the change\n  2. Skip this file\n  3. Abort the task",
+        "signature": "How should I proceed?"
+      },
+      "grammar": [
+        {
+          "answer": {
+            "answer": "Choice",
+            "index": 0
+          },
+          "keys": [
+            "1",
+            "Enter"
+          ],
+          "resolved_signature": ""
+        }
+      ],
+      "options": [
+        {
+          "index": 0,
+          "label": "Apply the change"
+        },
+        {
+          "index": 1,
+          "label": "Skip this file"
+        },
+        {
+          "index": 2,
+          "label": "Abort the task"
+        }
       ]
     }
   ],

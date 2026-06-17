@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 // Re-export the domain types a cassette is expressed in, so replay consumers (fake-agent) and
 // adapters depend only on `orc-cassette` for the full cassette vocabulary.
-pub use orc_protocol::domain::{AwaitingKind, Harness, PromptAnswer};
+pub use orc_protocol::domain::{AwaitingDetail, AwaitingKind, Harness, MenuOption, PromptAnswer};
 
 /// The current cassette schema version.
 pub const SCHEMA: u32 = 1;
@@ -70,12 +70,39 @@ pub struct PromptCassette {
     pub frame: Frame,
     /// The answer→keystrokes grammar, recorded from the real CLI's prompt.
     pub grammar: Vec<GrammarRule>,
+    /// The recorded **option grammar** for a `Menu` prompt — the enumerated `{index, label}` options
+    /// extracted from the real menu frame, symmetric with the answer grammar (the `index` is what
+    /// [`PromptAnswer::Choice`] injects). Empty for non-menu prompts; an empty list on a `Menu`
+    /// prompt is the honest "unsegmentable" case that [`Self::detail`] fails safe to `Unknown`.
+    #[serde(default)]
+    pub options: Vec<MenuOption>,
 }
 
 impl PromptCassette {
     /// The grammar rule for a typed answer, if the recorded grammar covers it.
     pub fn rule_for(&self, answer: &PromptAnswer) -> Option<&GrammarRule> {
         self.grammar.iter().find(|r| r.matches(answer))
+    }
+
+    /// The option-bearing [`AwaitingDetail`] this prompt observes. A `Menu` with recorded options
+    /// yields `Menu{options}`; a `Menu` whose options could not be segmented **fails safe to
+    /// `Unknown`** (→ human, raw pane) — never a fabricated option or a free-text box. The other
+    /// kinds map one-to-one.
+    pub fn detail(&self) -> AwaitingDetail {
+        match self.kind {
+            AwaitingKind::Permission => AwaitingDetail::Permission,
+            AwaitingKind::Question => AwaitingDetail::Question,
+            AwaitingKind::Unknown => AwaitingDetail::Unknown,
+            AwaitingKind::Menu => {
+                if self.options.is_empty() {
+                    AwaitingDetail::Unknown
+                } else {
+                    AwaitingDetail::Menu {
+                        options: self.options.clone(),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -104,6 +131,47 @@ impl GrammarRule {
                 | (PromptAnswer::Text { .. }, PromptAnswer::Text { .. })
         )
     }
+}
+
+/// Segment the enumerated options of a menu from a captured frame — one option per line of the form
+/// `N. label` or `N) label`, optionally preceded by a selection glyph (`❯`/`●`/`>`/`*`). The displayed
+/// `N` is 1-based; the returned [`MenuOption::index`] is **0-based** to pair with the deployed
+/// [`PromptAnswer::Choice`]. Non-matching lines are ignored. This **extracts from the recorded frame**
+/// (recorded-from-real) — it never invents an option, so a frame the parser cannot segment yields an
+/// empty list (the caller fails safe to `Unknown`).
+pub fn parse_menu_options(frame: &str) -> Vec<MenuOption> {
+    let mut options = Vec::new();
+    for line in frame.lines() {
+        // Strip leading whitespace, then an optional single selection glyph, then whitespace again.
+        let body = line.trim_start();
+        let body = body
+            .strip_prefix('❯')
+            .or_else(|| body.strip_prefix('●'))
+            .or_else(|| body.strip_prefix('>'))
+            .or_else(|| body.strip_prefix('*'))
+            .unwrap_or(body)
+            .trim_start();
+        let digits: String = body.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let rest = &body[digits.len()..];
+        let label = match rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+            Some(after) => after.trim(),
+            None => continue,
+        };
+        let Ok(display_num) = digits.parse::<u32>() else {
+            continue;
+        };
+        if display_num == 0 || label.is_empty() {
+            continue;
+        }
+        options.push(MenuOption {
+            index: display_num - 1,
+            label: label.to_string(),
+        });
+    }
+    options
 }
 
 /// The structured-observation profile a harness emits (Claude): transcript JSONL + hook events +
@@ -219,27 +287,75 @@ mod tests {
                 render: "thinking…".into(),
                 signature: "thinking".into(),
             }],
-            prompts: vec![PromptCassette {
-                kind: AwaitingKind::Permission,
-                frame: Frame {
-                    render: "Allow edit? [y/N]".into(),
-                    signature: "[y/N]".into(),
+            prompts: vec![
+                PromptCassette {
+                    kind: AwaitingKind::Permission,
+                    frame: Frame {
+                        render: "Allow edit? [y/N]".into(),
+                        signature: "[y/N]".into(),
+                    },
+                    grammar: vec![
+                        GrammarRule {
+                            answer: PromptAnswer::Approve,
+                            keys: vec!["y".into(), "Enter".into()],
+                            resolved_signature: "approved".into(),
+                        },
+                        GrammarRule {
+                            answer: PromptAnswer::Deny,
+                            keys: vec!["n".into(), "Enter".into()],
+                            resolved_signature: "denied".into(),
+                        },
+                    ],
+                    options: vec![],
                 },
-                grammar: vec![
-                    GrammarRule {
-                        answer: PromptAnswer::Approve,
-                        keys: vec!["y".into(), "Enter".into()],
-                        resolved_signature: "approved".into(),
+                PromptCassette {
+                    kind: AwaitingKind::Menu,
+                    frame: Frame {
+                        render: "Pick one:\n  1. Yes\n  2. No".into(),
+                        signature: "Pick one:".into(),
                     },
-                    GrammarRule {
-                        answer: PromptAnswer::Deny,
-                        keys: vec!["n".into(), "Enter".into()],
-                        resolved_signature: "denied".into(),
-                    },
-                ],
-            }],
+                    grammar: vec![GrammarRule {
+                        answer: PromptAnswer::Choice { index: 0 },
+                        keys: vec!["1".into(), "Enter".into()],
+                        resolved_signature: "selected".into(),
+                    }],
+                    options: vec![
+                        MenuOption {
+                            index: 0,
+                            label: "Yes".into(),
+                        },
+                        MenuOption {
+                            index: 1,
+                            label: "No".into(),
+                        },
+                    ],
+                },
+            ],
             structured: None,
         }
+    }
+
+    #[test]
+    fn parses_enumerated_options_and_ignores_noise() {
+        let frame = "Pick one:\n ❯ 1. Yes, proceed\n   2. No, exit\nsome trailing prose";
+        let opts = parse_menu_options(frame);
+        assert_eq!(opts.len(), 2);
+        assert_eq!(
+            opts[0],
+            MenuOption {
+                index: 0,
+                label: "Yes, proceed".into()
+            }
+        );
+        assert_eq!(
+            opts[1],
+            MenuOption {
+                index: 1,
+                label: "No, exit".into()
+            }
+        );
+        // A frame with no enumerated lines segments to nothing (caller fails safe to Unknown).
+        assert!(parse_menu_options("Do you trust the files in this folder?").is_empty());
     }
 
     #[test]
@@ -263,7 +379,35 @@ mod tests {
         let p = c.prompt(AwaitingKind::Permission).unwrap();
         let rule = p.rule_for(&PromptAnswer::Approve).unwrap();
         assert_eq!(rule.keys, vec!["y".to_string(), "Enter".to_string()]);
-        assert!(c.prompt(AwaitingKind::Menu).is_none());
+        // The Permission prompt records no menu options; its detail is the bare kind.
+        assert_eq!(p.detail(), AwaitingDetail::Permission);
+    }
+
+    #[test]
+    fn a_menu_prompt_yields_its_options_and_unsegmentable_fails_safe() {
+        let c = sample();
+        let menu = c.prompt(AwaitingKind::Menu).unwrap();
+        // The recorded options surface index-aligned to the answer grammar.
+        match menu.detail() {
+            AwaitingDetail::Menu { options } => {
+                assert_eq!(options.len(), 2);
+                assert_eq!(options[0].index, 0);
+                assert_eq!(options[0].label, "Yes");
+                assert_eq!(options[1].index, 1);
+            }
+            other => panic!("expected Menu, got {other:?}"),
+        }
+        // A menu whose options could not be segmented fails safe to Unknown (never a fabricated option).
+        let unsegmentable = PromptCassette {
+            kind: AwaitingKind::Menu,
+            frame: Frame {
+                render: "??".into(),
+                signature: "??".into(),
+            },
+            grammar: vec![],
+            options: vec![],
+        };
+        assert_eq!(unsegmentable.detail(), AwaitingDetail::Unknown);
     }
 
     #[test]
@@ -299,7 +443,13 @@ mod tests {
             assert_eq!(c.harness, h);
             assert!(!c.ready.signature.is_empty(), "{h:?} has a ready signature");
             for p in &c.prompts {
-                assert!(p.rule_for(&PromptAnswer::Approve).is_some());
+                // Every recorded prompt carries answer grammar covering its own first answer (Approve
+                // for a trust menu / permission; a Choice for an enumerated menu).
+                let first = p
+                    .grammar
+                    .first()
+                    .unwrap_or_else(|| panic!("{h:?} {:?} prompt has answer grammar", p.kind));
+                assert!(p.rule_for(&first.answer).is_some());
             }
         }
         assert_eq!(recorded_harnesses().len(), Harness::ALL.len());

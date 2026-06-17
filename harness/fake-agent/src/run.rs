@@ -52,7 +52,13 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
         Profile::Generic => "generic",
         Profile::Claude => "claude",
     };
-    let _ = writeln!(out, "┌─ fake-agent [{}] · profile={profile} ─┐", opts.label);
+    // SGR-colored, box-drawn banner: genuine SGR/CSI + multibyte glyphs into the real pane, so the
+    // durable `pipe-pane` log carries the raw VT bytes the terminal-stream tail broadcasts (BF-4).
+    let _ = writeln!(
+        out,
+        "\x1b[36m┌─ fake-agent [{}] · profile={profile} ─┐\x1b[0m",
+        opts.label
+    );
     if let Some(persona) = &opts.persona {
         // Surface the received addendum (first line) so persona injection is pane-observable.
         let first = persona.lines().next().unwrap_or_default();
@@ -92,8 +98,15 @@ pub fn run(script: &Script, opts: &Options) -> i32 {
                             let _ = write!(out, "\r{}", fr[(i as usize) % fr.len()]);
                         }
                         _ => {
-                            let _ =
-                                write!(out, "\r{} thinking… {}", SPINNER[(i as usize) % 4], i + 1);
+                            // SGR-colored spinner (emitted after pane birth, so it lands in the
+                            // durable `pipe-pane` log) with a multibyte glyph + ellipsis — the raw VT
+                            // bytes the terminal-stream tail carries (BF-4).
+                            let _ = write!(
+                                out,
+                                "\r\x1b[33m{} thinking… {}\x1b[0m",
+                                SPINNER[(i as usize) % 4],
+                                i + 1
+                            );
                         }
                     }
                     let _ = out.flush();
