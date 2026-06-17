@@ -12,6 +12,8 @@
 // route-derived, never a parallel history list (route-derived was the apply-time
 // mechanism choice; the invariant is fixed here). Exhaustively testable with zero I/O.
 
+import type { EntityRef, ProjectId } from "@orc/protocol";
+
 import type { ChromeTerm } from "./chrome";
 
 /** A typed position in the canonical hierarchy — the discriminant + its machine-truth ids. */
@@ -103,6 +105,46 @@ export function canonicalChain(loc: NodeLocation): NodeLocation[] {
         { node: "Goal", projectId: loc.projectId, goalId: loc.goalId },
         { node: "Bead", projectId: loc.projectId, goalId: loc.goalId, beadId: loc.beadId },
       ];
+    default: {
+      const _never: never = loc;
+      return _never;
+    }
+  }
+}
+
+/**
+ * The deepest entity a location addresses — the dock's **native** node (§9). The
+ * term-only roots (Workspace/Inbox) have no specific entity id on the route → `null`
+ * (the dock falls back to the workspace OrchestratorSurface).
+ */
+export function entityRefForLocation(loc: NodeLocation): EntityRef | null {
+  switch (loc.node) {
+    case "Workspace":
+    case "Inbox":
+      return null;
+    case "Project":
+      return { entity: "Project", id: loc.projectId };
+    case "Goal":
+      return { entity: "Goal", id: loc.goalId };
+    case "Bead":
+      return { entity: "Bead", id: loc.beadId };
+    default: {
+      const _never: never = loc;
+      return _never;
+    }
+  }
+}
+
+/** The project a location belongs to (`null` for the project-less Workspace/Inbox roots). */
+export function projectIdForLocation(loc: NodeLocation): ProjectId | null {
+  switch (loc.node) {
+    case "Workspace":
+    case "Inbox":
+      return null;
+    case "Project":
+    case "Goal":
+    case "Bead":
+      return loc.projectId;
     default: {
       const _never: never = loc;
       return _never;

@@ -37,6 +37,12 @@ export { useConnection } from "./use-connection";
 // Command intent (ULID-per-intent) + the read-your-writes outcome surface.
 export { useCommand, useCommandResult, type UseCommand } from "./use-command";
 
+// The R9 Rejected-toast seam (commandResults → the shell-store toast queue).
+export { useRejectionToasts } from "./use-rejection-toasts";
+
+// The "N live" count (runs in a live health state from the Fleet roster).
+export { useLiveRunCount } from "./use-live-run-count";
+
 // The pure ANSI/alt-screen parser (the `frontend-stream-parser` module).
 export {
   createCarry,
@@ -54,6 +60,7 @@ export { useComposerState } from "./use-composer-state";
 export { useDockSource } from "./use-dock-source";
 export { useWarLog } from "./use-war-log";
 export { useInbox, type InboxView } from "./use-inbox";
+export { useDock } from "./use-dock";
 export { useBeadCard } from "./use-bead-card";
 export {
   useDependencyGraph,

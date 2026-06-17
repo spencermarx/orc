@@ -13,7 +13,7 @@ import { LiveNub } from "../components/LiveNub";
 import { Text } from "../components/Text";
 import { BottomTabBar } from "./BottomTabBar";
 import { Breadcrumb } from "./Breadcrumb";
-import { DockSlot } from "./DockSlot";
+import { Dock } from "./Dock";
 import type { ShellChrome } from "./types";
 
 export function MobileShell({
@@ -24,6 +24,7 @@ export function MobileShell({
   liveCount,
   onOpenPalette,
   dockOpen,
+  dock,
   main,
 }: ShellChrome) {
   return (
@@ -48,7 +49,7 @@ export function MobileShell({
 
       <main className="min-h-0 flex-1 overflow-auto p-3">{main}</main>
 
-      {dockOpen && <DockSlot variant="bar" />}
+      {dockOpen && <Dock {...dock} variant="bar" />}
       <BottomTabBar primaryNav={primaryNav} />
     </div>
   );

@@ -77,7 +77,21 @@ export { MobileShell } from "./shell/MobileShell";
 export { Sidebar, type SidebarProps } from "./shell/Sidebar";
 export { TopBar, type TopBarProps } from "./shell/TopBar";
 export { Breadcrumb, type BreadcrumbProps } from "./shell/Breadcrumb";
-export { DockSlot, type DockSlotProps } from "./shell/DockSlot";
+export {
+  Dock,
+  type DockProps,
+  type DockVM,
+  type DockBodyVM,
+  type DockReachVM,
+  type WarLogRowVM,
+  type DockInboxRowVM,
+} from "./shell/Dock";
 export { BottomTabBar, type BottomTabBarProps } from "./shell/BottomTabBar";
 export { CommandPalette, type CommandPaletteProps } from "./shell/CommandPalette";
 export { PlaceholderMain, type PlaceholderMainProps } from "./shell/PlaceholderMain";
+
+// The R9 resilience surfaces (props-only) — the degraded banner/overlay, the error
+// boundary + its recoverable surface, and the toast queue.
+export { ReconnectBanner, DisconnectedOverlay } from "./shell/DegradedShell";
+export { ErrorBoundary, ErrorSurface, type ErrorBoundaryProps } from "./shell/ErrorBoundary";
+export { Toaster, type ToasterProps, type ToastVM } from "./shell/Toaster";

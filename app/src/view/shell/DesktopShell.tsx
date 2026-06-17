@@ -4,7 +4,7 @@
 // The mobile presentation of the SAME chrome is `MobileShell`; the matchMedia selector
 // mounts exactly one of them.
 
-import { DockSlot } from "./DockSlot";
+import { Dock } from "./Dock";
 import { Sidebar } from "./Sidebar";
 import { TopBar } from "./TopBar";
 import type { ShellChrome } from "./types";
@@ -19,6 +19,7 @@ export function DesktopShell({
   onToggleSidebar,
   onOpenPalette,
   dockOpen,
+  dock,
   main,
 }: ShellChrome) {
   return (
@@ -34,7 +35,7 @@ export function DesktopShell({
         />
         <main className="min-h-0 flex-1 overflow-auto p-4">{main}</main>
       </div>
-      {dockOpen && <DockSlot variant="column" />}
+      {dockOpen && <Dock {...dock} variant="column" />}
     </div>
   );
 }

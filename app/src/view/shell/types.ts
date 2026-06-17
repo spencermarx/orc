@@ -6,6 +6,8 @@
 
 import type { ReactNode } from "react";
 
+import type { DockVM } from "./Dock";
+
 /** A breadcrumb segment — display label + machine-truth id + the in-app back handler. */
 export type BreadcrumbSegmentVM = {
   label: string;
@@ -36,14 +38,16 @@ export type ShellChrome = {
   connectionLabel: string;
   /** Whether the daemon link is live (drives the live nub; the degraded shell is 4b). */
   connected: boolean;
-  /** The count of live agents (a placeholder `0` in 4a — wired in 4b). */
+  /** The count of live agents — `useConnection` gates the nub; this supplies N. */
   liveCount: number;
   sidebarCollapsed: boolean;
   onToggleSidebar: () => void;
   /** Open the ⌘K palette stub. */
   onOpenPalette: () => void;
-  /** Whether the Dock region is open (the live container is 4b; here it is a slot). */
+  /** Whether the Dock region is open (chrome state). */
   dockOpen: boolean;
+  /** The live Dock view-model the shell renders in its Dock region (one VM, two chromes). */
+  dock: DockVM;
   /** The active route's placeholder main (the router `<Outlet/>`). */
   main: ReactNode;
 };

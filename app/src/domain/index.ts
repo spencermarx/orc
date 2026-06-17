@@ -52,6 +52,10 @@ export { rosterFrom, beadsFrom, dependenciesFrom, inboxFrom, beadForRun, costFig
 // Compact relative-age formatter (the bead-card footer).
 export { formatAge } from "./age";
 
+// War-Log row label/treatment map (the OrchestratorSurface dock rows).
+export type { WarLogRowLabel } from "./war-log-row";
+export { warLogRowLabel } from "./war-log-row";
+
 // Lifecycle-rail node-state.
 export type { RailNode, RailNodeState } from "./rail";
 export { railNodeStates } from "./rail";
@@ -66,4 +70,9 @@ export { chromeLabel } from "./chrome";
 // The canonical node hierarchy + the breadcrumb canonical-path model (the route tree
 // mirrors it; the breadcrumb = canonical ancestor path of the current node).
 export type { NodeLocation, NodeKind, Crumb } from "./navigation";
-export { canonicalChain, canonicalCrumbs } from "./navigation";
+export {
+  canonicalChain,
+  canonicalCrumbs,
+  entityRefForLocation,
+  projectIdForLocation,
+} from "./navigation";
