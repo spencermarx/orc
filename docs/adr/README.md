@@ -31,6 +31,7 @@ competing source.
 | [022](ADR-022-matchmedia-shell-selection-state-continuity.md) | matchMedia shell-selection (mount one shell) + state-continuity in the shared core | **Accepted** | `frontend-shell-routing` (Phase 4 ch.4a — `useViewport` mounts one shell; the tiny `useSyncExternalStore` shell store above the swap) |
 | [023](ADR-023-degraded-shell-render-map-live-dock.md) | The degraded-shell render map + the live Dock (one VM, two presentations); error boundaries; no optimistic reconcile | **Accepted** | `frontend-shell-resilience` (Phase 4 ch.4b — `useDock` + props-only `Dock`; the exhaustive `ConnectionStatus` degraded switch; route/app error boundaries; the Rejected-toast) |
 | [024](ADR-024-phase5-backend-predecessors.md) | The Phase-5 backend predecessor sweep (BF-1…6): option-bearing `AwaitingDetail`; the raw `pipe-pane` stream (`TerminalBytes`); the planning seed; the War-Log cold seed; the boot health knob | **Accepted** | `domain-model`/`wire-protocol`/`agent-observation`/`command-seam`/`co-planning-board`/`read-projections`/`state-store`/`condition-lifecycle`/`health-policy`/`agent-test-harness` (the Phase-5 backend predecessor — closes `backend-follow-ups.md` BF-1…6) |
+| [025](ADR-025-p5r2-foundation-admission-clarification.md) | P5-R2 foundation-admission clarified — externally-pinned/low-variance + family membership, not a 2nd-consumer headcount (Slider worked example); + honest typing (`FieldValueProps`) and legible Mode-B `ariaLabel` | **Accepted** | `frontend-control-primitives` (Phase 5 ch.1 — the round-4 architecture-board resolution folded back into the live spec; supplements ADR-008/ADR-012) |
 
 Phase 0 has flipped ADR-006, ADR-010, ADR-011, ADR-013, and ADR-014 from *Proposed* to **Accepted** —
 their specs are implemented and verified (see the change `tasks.md` §7). Phase 2 accepted ADR-001 and
@@ -166,3 +167,16 @@ two entry points); the boot **`ORC_HEALTH_*`** policy override (production defau
 cutover throughout; the existing TS consumers were re-pointed to `bytes`/`detail`; the genuinely-new
 *rendering* + the live wall-clock R10 legs are **homed to their Phase-5 surfaces** (the predecessor pattern).
 This **closes `backend-follow-ups.md` BF-1…6** and unblocks Phase 5 (the operator screens).
+
+**Phase 5 ch.1 — the cross-surface control primitives** — the
+[`add-phase5-control-primitives`](../../openspec/specs/frontend-control-primitives/spec.md) change builds the
+foundation control set the operator surfaces compose on (SegmentedControl/Tabs/Modal/Popover/the FormField
+family/Table/Meter — props-only, React-Aria `use*` hooks + `react-stately`, Storybook-VR + axe gated), the
+direct analogue of Phase-4's `add-frontend-view-primitives`. It **adds ADR-025**: the round-4
+architecture-board clarification of **P5-R2's admission criterion** — a control is foundation when its shape is
+*externally pinned* (a WAI-ARIA pattern / standard input) and low-variance, OR it shares an admitted control
+family's contract; a named 2nd consumer is *evidence* of genericness, not the test (so the zero-variance
+`Slider` is admitted at its one named surface, while a single-consumer data-shaped organism is not). Two
+corollary fixes shipped with it: **honest typing** (`Slider` extends `FieldValueProps`, not `FieldControlProps`
+— no `invalid`/`error` it would ignore) and **legible labelling** (Mode-A visible `label` vs Mode-B `ariaLabel`).
+Promotes the **BF-7** config-write seam (the Settings predecessor) in `backend-follow-ups.md`.

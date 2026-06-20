@@ -2,7 +2,7 @@
 
 - **Status:** **Accepted**
 - **Source of truth:** [`frontend-control-primitives`](../../openspec/specs/frontend-control-primitives/spec.md) (the `add-phase5-control-primitives` change, archived 2026-06-19; this ADR records a round-4 architecture-board clarification of its admission criterion, folded back into the live spec).
-- **Supplements / extends:** the P5-R2 board resolution in [`v2-specs/_planning/phase-5-surfaces-plan.md`](../../v2-specs/_planning/phase-5-surfaces-plan.md) §1.
+- **Supplements / extends:** the P5-R2 board resolution in [`v2-specs/_planning/phase-5-surfaces-plan.md`](../../v2-specs/_planning/phase-5-surfaces-plan.md) §1; [ADR-012](ADR-012-layered-react-storybook-first.md) (the Storybook-first props-only primitive discipline this foundation change applies) and [ADR-008](ADR-008-anti-slop-typed-primitives.md) (the typed-primitive + green-discipline vocabulary the `Meter` role-door + the control cva set extend).
 
 ## Context
 The `Slider` primitive was flagged in three consecutive review rounds: it has exactly **one** named surface
