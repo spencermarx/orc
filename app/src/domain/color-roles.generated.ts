@@ -14,6 +14,7 @@ export type ColorRole =
   | "await-unknown"
   | "budget-alert"
   | "budget-overcap"
+  | "budget-within"
   | "cond-ack"
   | "cond-fyi"
   | "cond-needs-you"
@@ -62,6 +63,7 @@ export const COLOR_ROLES: readonly ColorRole[] = [
   "await-unknown",
   "budget-alert",
   "budget-overcap",
+  "budget-within",
   "cond-ack",
   "cond-fyi",
   "cond-needs-you",

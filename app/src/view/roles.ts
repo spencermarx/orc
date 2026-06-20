@@ -39,6 +39,7 @@ const ROLE_CLASSES = {
   "await-unknown": { text: "text-await-unknown", bg: "bg-await-unknown", border: "border-await-unknown", dot: "bg-await-unknown" },
   "budget-alert": { text: "text-budget-alert", bg: "bg-budget-alert", border: "border-budget-alert", dot: "bg-budget-alert" },
   "budget-overcap": { text: "text-budget-overcap", bg: "bg-budget-overcap", border: "border-budget-overcap", dot: "bg-budget-overcap" },
+  "budget-within": { text: "text-budget-within", bg: "bg-budget-within", border: "border-budget-within", dot: "bg-budget-within" },
   "cond-ack": { text: "text-cond-ack", bg: "bg-cond-ack", border: "border-cond-ack", dot: "bg-cond-ack" },
   "cond-fyi": { text: "text-cond-fyi", bg: "bg-cond-fyi", border: "border-cond-fyi", dot: "bg-cond-fyi" },
   "cond-needs-you": { text: "text-cond-needs-you", bg: "bg-cond-needs-you", border: "border-cond-needs-you", dot: "bg-cond-needs-you" },
@@ -99,6 +100,10 @@ const TREATMENT_TONE = {
   "await-unknown": "neutral",
   "budget-alert": "attention",
   "budget-overcap": "attention",
+  // The within-cap green role-door lives only on the precise `roleClasses` path
+  // (the Meter fill); the chip-fill codomain is green-free, so it buckets to a
+  // harmless non-green tone purely to keep this map total over `ColorRole`.
+  "budget-within": "neutral",
   "cond-ack": "neutral",
   "cond-fyi": "info",
   "cond-needs-you": "attention",

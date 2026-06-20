@@ -113,7 +113,11 @@
   --color-cond-fyi: var(--palette-blue);
   --color-cond-ack: var(--palette-ink-3);
 
-  /* Budget — soft FYI alert ≠ the hard-cap meter amber (§5 / §27). */
+  /* Budget — soft FYI alert ≠ the hard-cap meter amber (§5 / §27). The Meter's
+     within-cap green is the single audited green-discipline exception (§27): it is
+     reached ONLY through the precise `roleClasses("budget-within")` door, never
+     `treatmentToTone` (whose codomain is green-free) and never an inline class. */
+  --color-budget-within: var(--palette-green);
   --color-budget-alert: color-mix(in oklab, var(--palette-amber) 72%, var(--palette-ink-3));
   --color-budget-overcap: var(--palette-amber);
 
@@ -205,6 +209,12 @@
   --radius-input: 7px; /* inputs, ⌘K trigger */
   --radius-panel: 8px; /* cards, panels */
   --radius-modal: 11px; /* modals, overlays */
+
+  /* ── Elevation (§2.2) — the ONE sanctioned drop shadow. Panels separate by
+        elevation + a hairline seam (never a shadow); only TRUE overlays (the
+        Modal/Sheet, the Popover) lift off the canvas. The anti-slop `no-glow`
+        rule allows exactly this `shadow-overlay` token (+ `shadow-none`). ──── */
+  --shadow-overlay: 0 24px 70px rgba(0, 0, 0, 0.7);
 
   /* ── Motion (§4) — purposeful only; ease-out / ease-in-out, no spring. ─── */
   --animate-blink: orcblink 1.15s step-end infinite; /* terminal cursor */
