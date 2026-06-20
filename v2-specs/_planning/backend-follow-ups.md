@@ -15,7 +15,25 @@ needed) · **CLOSED** (a backend change shipped it).
 
 ## OPEN — to sweep into a Phase-5 backend predecessor (before Phase-5 surfaces are built)
 
-_None. BF-1…6 were closed by `add-phase5-backend-predecessors` — see **CLOSED** below._
+### BF-7 — no config-write command (all four Settings pages are writes)
+- **Gap.** Verified against `protocol/bindings/` (2026-06-17, Phase-5 decomposition board): there is **no
+  config-write command** on the wire. `EntityCommand` is `CreateProject|CreateGoal|CreateBead|SetGoalPhase|
+  AddBeadDependency|AssignBead|SetBeadStatus|EmitCondition|ResolveCondition|WithholdGate|ReleaseGate` only;
+  `AgentCommand` has none; **`ProjectConfigView` is `read-only`** (the binding doc-comment says so verbatim:
+  "editing is a Phase-5 Settings + config-write concern"). The deployed `ProjectConfig{project}` query +
+  `config-resolution` re-resolve entry point READ config; nothing WRITES it.
+- **Why it matters.** **All four Phase-5 Settings pages (§20-23) are writes** — default harness + per-project
+  override, the involve-hook NL fields + ask/auto gate modes, the health timeouts (the BF-5 knobs are
+  boot-env, not UI-editable), and the budget caps + alert threshold. Without a config-write seam the Settings
+  surface has no wire path to persist anything. This was logged as the **SOFT "config-write seam"** item; the
+  board promoted it to a concrete OPEN predecessor.
+- **Needed.** Typed config-write entity commands (e.g. `SetHarnessConfig`/`SetInvolveHook`/`SetGateMode`/
+  `SetHealthPolicy`/`SetBudget`, scoped root|project per §20's project→local→root resolution), routed through
+  the deployed `config-resolution` re-resolve entry point + a `ProjectConfigResolved` event so the read
+  projections refresh (read-after-write). Domain rejections (e.g. negative cap) surface as `Rejected`.
+- **Blocks.** The Phase-5 **Settings surfaces** (`add-settings-surfaces`). Scheduled as the backend predecessor
+  `add-settings-write-seam` (Phase-5 plan change (10)) — **before** the Settings frontend change (11).
+- **Discovered by.** the Phase-5 decomposition board (2026-06-17), verified against the bindings. **Status: OPEN.**
 
 ---
 
@@ -31,9 +49,7 @@ _None. BF-1…6 were closed by `add-phase5-backend-predecessors` — see **CLOSE
 
 ## SOFT — homed to a phase, mechanism not yet scaffolded (low risk)
 
-- **Config-write seam** (editing budget caps / config from the UI) → **Phase-5 Settings surface + a
-  config-write seam**. The deployed `config-resolution` re-resolve entry point already backs it; only the
-  write mechanism + UI are deferred. (`add-ui-read-projections` reads config; it never claimed to write it.)
+- _(Promoted 2026-06-17: the **config-write seam** is now a concrete OPEN predecessor — see **BF-7** above.)_
 - **`AutoResolveTrigger` 1:1-per-kind consolidation** → a **future refactor** (a modeling smell logged in
   `add-ui-read-projections` design + ADRs; existing code is correct — this is cleanup, not a gap).
 
