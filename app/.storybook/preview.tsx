@@ -10,9 +10,16 @@ import "../src/styles.css";
 import "./snapshot-freeze.css";
 
 import type { ReactNode } from "react";
+import { I18nProvider } from "react-aria";
 
+// Pin the locale so React-Aria's `useNumberField`/`useSlider` number formatting
+// (MoneyInput, Slider) is deterministic across machines — otherwise it falls back to
+// the runtime's default locale and a fractional fixture could flake the VR baseline
+// between jsdom (`en-US`) and the Storybook Chromium environment.
 const withCanvas = (Story: () => ReactNode): ReactNode => (
-  <div className="bg-surface-bg text-ink p-6">{Story()}</div>
+  <I18nProvider locale="en-US">
+    <div className="bg-surface-bg text-ink p-6">{Story()}</div>
+  </I18nProvider>
 );
 
 const preview: Preview = {

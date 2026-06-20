@@ -95,3 +95,26 @@ export { PlaceholderMain, type PlaceholderMainProps } from "./shell/PlaceholderM
 export { ReconnectBanner, DisconnectedOverlay } from "./shell/DegradedShell";
 export { ErrorBoundary, ErrorSurface, type ErrorBoundaryProps } from "./shell/ErrorBoundary";
 export { Toaster, type ToasterProps, type ToastVM } from "./shell/Toaster";
+
+// Phase-5 control primitives (change 1) — the cross-surface generic controls the
+// operator surfaces compose on. Props-only, React-Aria-backed; built once before any
+// surface wires them. Selection (value-swap vs panel-swap — two distinct primitives),
+// overlays, the FormField family (validation state in, logic out), Table, and the
+// Meter (the single audited green-discipline exception).
+export {
+  SegmentedControl,
+  type SegmentedControlProps,
+  type SegmentedOption,
+} from "./components/SegmentedControl";
+export { Tabs, type TabsProps, type TabSpec } from "./components/Tabs";
+export { Modal, type ModalProps, type ModalPresentation } from "./components/Modal";
+export { Popover, type PopoverProps, type PopoverPlacement } from "./components/Popover";
+export { Field, type FieldProps, type FieldControlProps, type FieldValueProps } from "./components/Field";
+export { TextInput, type TextInputProps } from "./components/TextInput";
+export { TextArea, type TextAreaProps } from "./components/TextArea";
+export { Toggle, type ToggleProps } from "./components/Toggle";
+export { RadioRow, type RadioRowProps, type RadioRowOption } from "./components/RadioRow";
+export { MoneyInput, type MoneyInputProps } from "./components/MoneyInput";
+export { Slider, type SliderProps } from "./components/Slider";
+export { Table, type TableProps, type TableColumn } from "./components/Table";
+export { Meter, type MeterProps, type MeterTelemetry } from "./components/Meter";

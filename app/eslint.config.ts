@@ -72,11 +72,13 @@ export default tseslint.config(
     },
   },
 
-  // The change-3 allowlisted-path override the anti-slop register reserved:
-  // `font-mono` is machine-truth only, and these primitives ARE the machine-truth
-  // renderers — streamed terminal output (`TerminalStream`), cost/metric figures
-  // (`MetricCell`), and the ⌘K kbd hint (`CommandTrigger`). Mono stays forbidden
-  // everywhere else (no "mono everything").
+  // The allowlisted-path override the anti-slop register reserved: `font-mono` is
+  // machine-truth only, and these primitives ARE the machine-truth renderers —
+  // streamed terminal output (`TerminalStream`), cost/metric figures (`MetricCell`),
+  // the ⌘K kbd hint (`CommandTrigger`), and — added by the Phase-5 control primitives
+  // (change 1) — the spend/cap cost figures (`Meter`/`MoneyInput`), the numeric
+  // threshold readout (`Slider`), and the goal-id fixtures the `Table` story renders.
+  // Mono stays forbidden everywhere else (no "mono everything").
   {
     files: [
       "src/view/components/Text.tsx",
@@ -85,6 +87,10 @@ export default tseslint.config(
       "src/view/components/CommandTrigger.tsx",
       "src/view/components/TurnEntry.tsx",
       "src/view/components/Composer.tsx",
+      "src/view/components/Meter.tsx",
+      "src/view/components/MoneyInput.tsx",
+      "src/view/components/Slider.tsx",
+      "src/view/components/Table.stories.tsx",
     ],
     rules: { "anti-slop/no-mono-everything": "off" },
   },
