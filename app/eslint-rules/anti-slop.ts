@@ -133,6 +133,61 @@ const rules: Record<string, Rule.RuleModule> = {
     message:
       "Emoji / unicode-glyph icons are forbidden — use a Lucide icon (lucide-react). The skeleton's ● glyph must be replaced.",
   }),
+  // §28 made structural (SF-3): "Stalled is orchestrator-owned, never a client-derived
+  // rollup." This flags the rollup SHAPE — a `"Stalled"` literal inside an aggregating
+  // member call (`filter`/`reduce`/`some`/`every`/`count`/`map`/`flatMap`) — wherever it
+  // is wired (the config scopes this rule to `domain/**`+`hooks/**`; the `view/` molecule
+  // rendering a single run's `RunState` is legitimate and out of scope). A bare object
+  // KEY `Stalled` (the `runStateToTreatment` map) is untouched — it is not inside an
+  // aggregate call. The asymmetry the review named (a compile-pin for the wire surface,
+  // a single runtime smoke for §28) is closed: a future `RunState::Stalled` rollup helper
+  // fails the lint gate the moment it is authored, not only if it reaches the bento.
+  "no-runstate-rollup": {
+    meta: {
+      type: "problem",
+      docs: { description: "No client-derived RunState::Stalled rollup (§28) — server-owned only." },
+      schema: [],
+    },
+    create(context) {
+      const AGGREGATORS = new Set([
+        "filter",
+        "reduce",
+        "reduceRight",
+        "some",
+        "every",
+        "count",
+        "map",
+        "flatMap",
+      ]);
+      const hasStalled = (node: unknown, seen = new Set<unknown>()): boolean => {
+        if (node === null || typeof node !== "object") return false;
+        if (seen.has(node)) return false;
+        seen.add(node);
+        if (Array.isArray(node)) return node.some((n) => hasStalled(n, seen));
+        const record = node as Record<string, unknown> & { type?: string; value?: unknown };
+        if (record.type === "Literal" && record.value === "Stalled") return true;
+        for (const key of Object.keys(record)) {
+          if (key === "parent") continue;
+          if (hasStalled(record[key], seen)) return true;
+        }
+        return false;
+      };
+      return {
+        CallExpression(node) {
+          const callee = node.callee;
+          if (callee.type !== "MemberExpression" || callee.property.type !== "Identifier") return;
+          if (!AGGREGATORS.has(callee.property.name)) return;
+          if (node.arguments.some((arg) => hasStalled(arg))) {
+            context.report({
+              node,
+              message:
+                "§28: no client-derived `RunState::Stalled` rollup — a `Stalled` literal inside an aggregating call (filter/reduce/some/every/count/map) in domain/hooks is the orchestrator-owned cross-project signal (Hub, server-owned, BF-8). Render run state at its native altitude; never sum it into a project/workspace count.",
+            });
+          }
+        },
+      };
+    },
+  },
 };
 
 const plugin: ESLint.Plugin = { rules };

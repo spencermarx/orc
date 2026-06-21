@@ -72,12 +72,28 @@ export default tseslint.config(
     },
   },
 
+  // §28 made structural (SF-3): no client-derived `RunState::Stalled` rollup. Scoped to
+  // the PRODUCTION derivation layers (`domain/`+`hooks/`); the `view/` molecule rendering
+  // a single run's state is legitimate (out of scope), and tests are excluded so the §28
+  // runtime gate may still assert the ABSENCE of a "stalled" rollup (`… !== "Stalled"`).
+  {
+    files: ["src/domain/**/*.{ts,tsx}", "src/hooks/**/*.{ts,tsx}"],
+    ignores: ["**/*.test.{ts,tsx}", "**/__fixtures__/**"],
+    plugins: { "anti-slop": antiSlop },
+    rules: { "anti-slop/no-runstate-rollup": "error" },
+  },
+
   // The allowlisted-path override the anti-slop register reserved: `font-mono` is
   // machine-truth only, and these primitives ARE the machine-truth renderers —
   // streamed terminal output (`TerminalStream`), cost/metric figures (`MetricCell`),
   // the ⌘K kbd hint (`CommandTrigger`), and — added by the Phase-5 control primitives
   // (change 1) — the spend/cap cost figures (`Meter`/`MoneyInput`), the numeric
   // threshold readout (`Slider`), and the goal-id fixtures the `Table` story renders.
+  // Phase-5 change (2) adds the Project §13 surface renderers — the goal branch / id /
+  // cost / age footer (`GoalCard`), the mono activity feed (`ActivityFeed`), the cost-
+  // rollup figure (`CostRollupPill`), the goal-id/cost history rows (`GoalHistoryTable`),
+  // and the header's mono repo-path subline (`RepoPathSubline` — its own molecule, so the
+  // route file itself stays mono-free per S-12).
   // Mono stays forbidden everywhere else (no "mono everything").
   {
     files: [
@@ -91,6 +107,11 @@ export default tseslint.config(
       "src/view/components/MoneyInput.tsx",
       "src/view/components/Slider.tsx",
       "src/view/components/Table.stories.tsx",
+      "src/view/components/GoalCard.tsx",
+      "src/view/components/ActivityFeed.tsx",
+      "src/view/components/CostRollupPill.tsx",
+      "src/view/components/GoalHistoryTable.tsx",
+      "src/view/components/RepoPathSubline.tsx",
     ],
     rules: { "anti-slop/no-mono-everything": "off" },
   },
