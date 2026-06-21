@@ -58,6 +58,29 @@ export {
   type LabeledTreatment,
 } from "./components/BeadCard";
 
+// The Project §13 surface molecules (props-only; fed by the `useProject`/`useGoals`/
+// `useGoalHistory`/`useCost` hooks). Built Storybook-first (VR + axe) before wiring.
+export {
+  PhaseProgressUnderline,
+  type PhaseProgressUnderlineProps,
+} from "./components/PhaseProgressUnderline";
+export { ActivityFeed, type ActivityFeedProps } from "./components/ActivityFeed";
+export {
+  GoalCard,
+  type GoalCardProps,
+  type GoalCardVM,
+  type GoalCardVariant,
+  type GoalCardFooterVM,
+  type CostRollupVM,
+} from "./components/GoalCard";
+export {
+  GoalHistoryTable,
+  type GoalHistoryTableProps,
+  type GoalHistoryRowVM,
+} from "./components/GoalHistoryTable";
+export { CostRollupPill, type CostRollupPillProps } from "./components/CostRollupPill";
+export { RepoPathSubline, type RepoPathSublineProps } from "./components/RepoPathSubline";
+
 // The §17.2 dependency-graph DAG (props-only; fed by the `useDependencyGraph` hook).
 export {
   DependencyGraph,
