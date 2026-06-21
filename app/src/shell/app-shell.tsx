@@ -33,6 +33,7 @@ import {
   useConnection,
   useDock,
   useLiveRunCount,
+  useProtocolErrorToasts,
   useRejectionToasts,
   useShellDispatch,
   useShellState,
@@ -77,6 +78,9 @@ export function AppShell() {
   const dock = useDock(activeProject, nativeEntity, disconnected);
   const liveCount = useLiveRunCount();
   useRejectionToasts();
+  // Protocol-level `WireError`s are surfaced here (R9 toast), not swallowed and not a
+  // per-surface "error" state — they are global connection signals (N-1).
+  useProtocolErrorToasts();
 
   // ⌘K opens the palette stub (the keybinding seam; the focus-trap is the palette's).
   useEffect(() => {
