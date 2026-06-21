@@ -8,7 +8,12 @@
 > Fowler). **Change (1) `add-phase5-control-primitives` DELIVERED** (the cross-surface generic controls —
 > SegmentedControl/Tabs/Modal/Popover/the FormField family/Table/Meter — built once, Storybook-first,
 > props-only, all states VR+axe-gated; `react-stately` + the `--color-budget-within`/`--shadow-overlay`
-> tokens added). **Next: change (2) `add-monitoring-surfaces`** (Hub + Project).
+> tokens added). **Change (2) SPLIT (board 2026-06-20, BF-8):** Hub §11 has a backend gap (a server-owned
+> cross-project rollup — §28 forbids client-deriving Stalled), deferred to `add-workspace-rollup` [backend] →
+> `add-hub-surface`. **Change (2) `add-project-surface` DELIVERED** (Project §13 route main + the BF-3 War-Log
+> dock cold-seed — the gateway `RecentActivity` issue + the idempotent, order-preserving `(topic,seq)` War-Log
+> merge-insert; no wire gap). **Next: `add-inbox-surface`** (§12, the mobile centerpiece, BF-6 live auto-clear).
+> Full 13-change sequence in §2.
 
 ## 0. What Orc is, and where this sits
 
@@ -61,11 +66,20 @@ Investigate/Deliver) → **(6) the co-planning board** (§16: roster + plan-doc 
 present→re-spin→approve loop) → **(7) build/review** (§17: bead bento ⇄ dependency-graph toggle). 6 and 7
 plug into 5's typed per-phase body slots.
 
-**P5-R4 [→ monitoring grain]. Hub + Project = one change; Inbox = its own.** Hub and Project share the
-OrchestratorSurface dock + the bento card family (project-card/goal-card) + read-only posture + the identical
-acceptance matrix → one coherent slice. Inbox is also OrchestratorSurface but carries distinct, substantial
-mechanics (Active/History tabs, type/scope filters, **live auto-clear**, read≠resolved, the jump-to-resolution,
-the **mobile centerpiece** §29.8) + a distinct gate → its own change.
+**P5-R4 [→ monitoring grain] — REVISED 2026-06-20 (change (2) board).** Originally "Hub + Project = one
+change." **Corrected:** Hub and Project do NOT group, because they have **different data-source status**.
+Project §13 is per-project and fully served by the deployed queries (`Goals`/`GoalHistory`/`Cost`/`Inbox`/
+`RecentActivity`) — zero wire gap. **Hub §11 is a cross-project rollup with a backend gap (BF-8):** its
+metric cells (Needs-you/Stalled/Shipped/Spend) + per-project footers aggregate across all projects, and §28
+("**Stalled is orchestrator-owned, never a UI heuristic**") forbids the client deriving them by fanning out N
+per-project subscriptions and summing `RunState::Stalled` (run-health Stalled ≠ the orchestrator project-stall
+signal; Shipped/Spend carry windowed/comparative figures the flat queries can't express). The Hub read model
+is **server-owned** (a `WorkspaceRollup` query — BF-8), so the Hub waits on a backend predecessor. Therefore:
+**(2) `add-project-surface` ships now** (Project §13 + the BF-3 War-Log dock cold-seed); the Hub becomes a
+later **`add-workspace-rollup` [backend, BF-8] → `add-hub-surface`** pair (the BF-7→Settings precedent). Inbox
+stays its own change (Active/History tabs, filters, **live auto-clear**, read≠resolved, jump-to-resolution,
+the **mobile centerpiece** §29.8). The faked-Hub alternative (client fan-out) is rejected: it re-derives an
+orchestrator-owned read model, has no single cold-query source, and double-counts across the cold/live seam.
 
 **P5-R5 [BLOCKER → Settings is backend-blocked]. A config-write seam is a NEW Phase-5 backend predecessor.**
 Verified against `protocol/bindings/`: there is **no config-write command** — `EntityCommand` is
@@ -100,7 +114,7 @@ real forms (New-goal, all 4 Settings). `useForm<T>` holds local field state (a t
 runs `domain/` **pure validators** on change/submit, calls `useCommand().send(toCommandKind(values))`, and
 surfaces `useCommandResult(key)` so a wire `Rejected{reason}` becomes the inline error (+ the deployed
 `useRejectionToasts`). **No optimistic reconcile** (ADR-019) — authoritative deltas fold state back.
-Validation stays pure `domain/`; the hook only orchestrates. Born in New-goal (4), reused by Settings (11).
+Validation stays pure `domain/`; the hook only orchestrates. Born in New-goal (4), reused by Settings (13).
 
 **P5-R10 [→ green-discipline]. The `SpendCapMeter` green→amber goes through a role-door** (`treatmentToTone`
 with a `budget-overcap` treatment), **never an inline amber class** — the single audited green→amber exception
@@ -119,14 +133,25 @@ dividers), Popover, the FormField family, Meter. Storybook-first, props-only, al
 wiring**. *Gate (met):* Storybook VR + axe + dep-cruiser-clean (props-only, no gateway/hooks) + every-state
 coverage per control, both viewport renderings — the 3a-style primitive gate.
 
-**(2) `add-monitoring-surfaces`** — Hub (§11) + Project (§13): metrics row (×`MetricCell`), projects/goals
-bento (new `ProjectCard`/`GoalCard` molecules + embedded live-activity feed), Goal-History `Table`, the cost
-rollup pills (`Meter`/`costFigureLabel`), the **OrchestratorSurface dock seeded by BF-3 `RecentActivity`**
-(gateway issues it on subscribe, folds via the deployed War-Log reducer). Both shells; all five acceptance
-states.
-*Gate:* cold-load renders the War-Log dock **seeded** from `RecentActivity` (not empty) AND folds a
-subsequent live Fleet `Delta` through the **same** reducer with **no duplicate** across the seed/live seam
-(BF-3 dedup), at desktop + mobile, in the scripted `fake-agent` lane.
+**(2) `add-project-surface`** — ✅ **DELIVERED** — Project (§13) ONLY (the Hub split out — P5-R4 revised, BF-8): the header
+(name/posture/cost-pill/+New-goal affordance), the Active&Paused Goals bento (new `GoalCard` molecule:
+status dot + branch + colored state + **phase-progress-underline** [a new `view/` molecule, NOT retrofitted
+into change (1) — single-consumer now, promote on the Goal screen's 2nd use per R13] + embedded `ActivityFeed`
++ mono footer; blocked red-edge / paused recede), the **Goal-History** `Table` (Type · Goal · Result · Cost ·
+When), the cost-rollup pill (`Meter`/`costFigureLabel`), and the **OrchestratorSurface dock seeded by BF-3
+`RecentActivity`** (the gateway-issue + War-Log cold-fold wiring — MODIFY `frontend-gateway`). New `hooks/`
+(`useProject`/`useGoals`/`useGoalHistory`/`useCost` + the generic `useQuery` point-query) + `domain/` selectors
+(`projectViewFrom`/`goalsFrom`/`goalHistoryFrom`/`goalStatusFrom` over `queryResults`, and `goalActivityFrom`
+over the **folded** War-Log — M1: NOT a `recentActivityFrom` over the un-folded seed); aggregation/derivation
+strictly in `domain/`+`hooks/`. Both shells; all five acceptance
+states. Replaces the `ProjectMain` placeholder (direct cutover). The `+New-goal` affordance renders; the modal
+it opens lands in change (4). **NO new wire** (Project §13 is served by the deployed per-project queries).
+*Gate:* (a) the BF-3 seam — cold-load renders the War-Log dock **seeded** from `RecentActivity` (not empty)
+AND folds a subsequent live Fleet `Delta` through the **same** reducer with **no duplicate** across the
+seed/live seam (`(topic,seq)` dedup), table-tested at the fold layer + in the scripted `fake-agent` lane; (b)
+the Project surface renders goals bento + Goal-History from the deployed per-project queries, cost via
+`Cost{Project}` (never client-summed), at desktop + mobile; (c) **no new `QueryKind` variant** introduced
+(the split gate — Hub's rollup is BF-8, not here).
 
 **(3) `add-inbox-surface`** — Inbox + History (§12, the mobile centerpiece): Active/History `Tabs`, type-chip
 + scope filters (`Popover`), the three-zone `InboxRow` (never split the lead glyph+label), the "Earlier · read
@@ -185,7 +210,29 @@ Settings). Mobile = the Search tab.
 *Gate:* each group's keyboard path works against real data — ⌘K→type→↵ jumps (breadcrumb canonical-rewrite),
 ⌘↵ opens the target's dock in reach mode, an Act row dispatches its command, Go-to navigates — both viewports.
 
-**(10) `add-settings-write-seam`** — **BACKEND predecessor** (P5-R5): add the typed config-write entity
+**(10) `add-workspace-rollup`** — **BACKEND predecessor** (P5-R4 revised, BF-8): add the cross-project
+`QueryKind::WorkspaceRollup{workspace}` → `QueryResultKind::WorkspaceRollup{totals, projects}` (the §11
+metrics + per-project footer counts) projected from the deployed store — `goal` (active), open `condition`
+rows where `kind.needs_you()` (needs-you), the **engine-folded `RunState::Stalled` grouped by
+`run_binding.project_id`** as the §28 orchestrator-owned count (daemon owns it; the client never recomputes),
+the cost joins incl. `workspace_spend_usd` (spend), windowed `goal_outcome` (shipped 7d/prev-7d). Cold
+request-response only (no Delta/Topic/Seq — mirrors `Cost{Workspace}`); regenerate bindings; drift/round-trip/
+exhaustiveness green.
+*Gate:* `WorkspaceRollup` round-trips; the Stalled count comes from the engine's folded `RunState::Stalled`
+projection (NOT a client/UI heuristic — §28), shipped is a windowed `goal_outcome` count, spend is the
+cost-join figure — proven through the real store seam with a temp SQLite DB.
+
+**(11) `add-hub-surface`** — Hub (§11) ONLY (consumes (10)): the page header (+New-project), the **MetricsRow**
+(4 `MetricCell`s: Needs-you/Stalled/Shipped/Spend, from `WorkspaceRollup.totals`), the projects bento (new
+`ProjectCard` + `GoalPreviewRow` molecules, footers from `WorkspaceRollup.projects`), the OrchestratorSurface
+dock (the BF-3 seed wiring already deployed by (2)). New `hooks/` (`useWorkspaceRollup`/`useHub`) — one VM,
+two shells. Replaces the `HubMain` placeholder. **NO client-side aggregation** (the rollup is server-owned);
+the Hub renders `WorkspaceRollup` numbers verbatim.
+*Gate:* the Hub renders all 4 metrics + per-project footers from a single `WorkspaceRollup` read (a
+dep-cruiser/grep gate asserts **no `domain/`/`hooks/` code sums `RunState.Stalled` into a project/workspace
+count** — the §28 gate); refetches on the existing per-project Fleet deltas; both viewports.
+
+**(12) `add-settings-write-seam`** — **BACKEND predecessor** (P5-R5, BF-7): add the typed config-write entity
 commands (harness / involve-hook / gate-mode / health-policy / budget-cap+threshold, scoped root|project),
 routed through the deployed `config-resolution` re-resolve entry point + a `ProjectConfigResolved` event so the
 read projections refresh; regenerate bindings; drift/round-trip/exhaustiveness green.
@@ -193,10 +240,10 @@ read projections refresh; regenerate bindings; drift/round-trip/exhaustiveness g
 write), with a domain rejection (e.g. negative cap) surfaced as `Rejected` — proven through the real store seam
 with a temp SQLite DB.
 
-**(11) `add-settings-surfaces`** — the four pages (§20-23): built **Settings-primitive-set-first internally**
+**(13) `add-settings-surfaces`** — the four pages (§20-23): built **Settings-primitive-set-first internally**
 (scope selector, NL-hook field, ask/auto radios, harness segmented, inherit/override row, money input,
 threshold slider, spend-vs-cap `Meter`, label-map `Popover`), then the pages compose them via a
-`<SettingsPage>`/`<Section>`/`<Field>` compound scaffold + the mobile Settings list hub. Consumes (10)'s
+`<SettingsPage>`/`<Section>`/`<Field>` compound scaffold + the mobile Settings list hub. Consumes (12)'s
 config-write commands via `useForm` (P5-R9) + the deployed Cost query + BF-5 health knobs + the `ChromeLabel`
 relabel layer (Appearance Fantastical toggle relabels **chrome words only**).
 *Gate:* the scope selector resolves config project→local→root across all four pages; the harness selector is
@@ -205,11 +252,24 @@ toggle provably leaves statuses/paths/ids/data unchanged; both viewports incl. t
 
 **Hard dependency edges (the rest is risk-ordering):** (1) before all surfaces that consume its controls;
 New-goal (4) *produces* the goals Goal renders; (5) *hosts* (6)+(7); (7)'s node-tap jumps *into* (8); (1)-(8)
-must exist before ⌘K (9) binds them; (10) *blocks* (11). **Every backend item has a named consumer:** BF-1→(8),
-BF-2→(4), BF-3→(2), BF-4→(7), BF-5→(11), BF-6→(3); the new config-write seam (10)→(11).
++ (11) must exist before ⌘K (9) binds them (⌘K may follow Hub if its Go-to-Hub is gated; the breadcrumb
+substrate is deployed so the order is risk-not-hard); **(10) `add-workspace-rollup` blocks (11) `add-hub-surface`**;
+(12) blocks (13). **Every backend item has a named consumer:** BF-1→(8), BF-2→(4), BF-3→(2), BF-4→(7),
+BF-5→(13), BF-6→(3), **BF-7→(12)→(13)**, **BF-8→(10)→(11)**.
 
 ## 3. Deferral homing (nothing floats)
 
+- **`PhaseProgressUnderline`** (the goal-card 8-bar state-colored underline) → built as a single-consumer
+  `view/` molecule in **(2) `add-project-surface`**; **promoted to a shared primitive on its 2nd use** in the
+  Goal screen **(5) `add-goal-lifecycle-hinge`** (R13/ADR-025 extract-on-2nd-use — not retrofitted into change (1)).
+- **`goalStatusFrom` colored-state sources** — change (2)'s apply session SHALL confirm each goal colored-state
+  (Building/Reviewing/Blocked/**Paused**) has a goal-owned wire source (`GoalView`.phase/review_round/
+  withheld_gate + conditions); **any state lacking a source is escalated as a new BF** (the §28 "no invented
+  heuristic" discipline), not faked. (Logged here so it can't float if discovered at apply.)
+- **`useForm`** (the form/mutation hook pattern) → born in **(4) `add-goal-creation-flow`**, reused by Settings
+  (13) — not built in the primitive foundation (P5-R9).
+- **Hub molecules** (`MetricsRow`/`ProjectCard`/`GoalPreviewRow`) → built in **(11) `add-hub-surface`** (with
+  the BF-8 `WorkspaceRollup`), not in change (2).
 - **Inline plan decision-anchors** (the `⚑` in §16) → **Phase 8** (spec-confirmed fast-follow; V1 is the flat
   Decisions rail).
 - **Light theme** + the **Fantastical full string-map** → **Phase 8** (the `ChromeLabel` indirection layer +
@@ -231,5 +291,7 @@ cutover (replace the placeholder mains, no `v2`/dead code); `no-v1-survivors` + 
 two backend changes 10) green. Each change: scaffold (`/openspec:proposal`) → adversarial audit → prepare the
 `next-prompt.md` apply hand-off → a fresh session applies (`/openspec:apply`) → archive.
 
-**NEXT: scaffold change (2) `add-monitoring-surfaces`** (Hub §11 + Project §13 — the bento card family + the
-OrchestratorSurface dock seeded by `RecentActivity`/BF-3; composes the change-(1) primitives now delivered).
+**NEXT: change (3) `add-inbox-surface`** (Inbox + History, the §12 mobile centerpiece, BF-6 live auto-clear).
+Change (2) `add-project-surface` is **DELIVERED + archived** (Project §13 route main + the BF-3 War-Log dock
+cold-seed; composed the change-(1) primitives). The Hub §11 split out to **(10) `add-workspace-rollup`
+[backend, BF-8] → (11) `add-hub-surface`** (server-owned cross-project rollup; §28).
