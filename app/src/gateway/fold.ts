@@ -27,18 +27,19 @@ import type {
   Seq,
   ServerMessage,
   Topic,
+  WireError,
 } from "@orc/protocol";
 
 import {
-  appendWarLog,
+  mergeWarLog,
   EMPTY_WAR_LOG,
   entityForEvent,
+  WAR_LOG_CAPACITY,
   type WarLogProjection,
-} from "./war-log";
+} from "../domain";
 
-/** Bounded-ring capacities (ephemeral stream chunks; durable war-log entries). */
+/** The ephemeral AgentStream client-ring capacity (the durable War-Log bound lives in `domain/war-log`). */
 export const STREAM_RING_CAPACITY = 2000;
-export const WAR_LOG_CAPACITY = 1000;
 
 /** The live source for an agent run — the roster identity + the folded `AwaitingKind` (G2). */
 export type RunRecord = {
@@ -69,6 +70,14 @@ export type FoldState = {
   queryResults: Readonly<Record<string, QueryResultKind>>;
   /** The per-`(project, topic)` resume cursor (the last folded seq for that pair). */
   cursors: Readonly<Record<string, Seq>>;
+  /**
+   * The latest **protocol-level** `WireError` (`Unauthorized`/`UnknownTopic`/`BadRequest`),
+   * surfaced — NOT swallowed (N-1). It is a connection/protocol signal (global, not
+   * per-query — `QueryResultKind` has no in-band error arm), so the connection layer
+   * renders it (an R9 toast via `useProtocolErrorToasts`), never a per-surface "error"
+   * acceptance state. A fresh wire object per message, so a consumer fires once per error.
+   */
+  lastError: WireError | null;
 };
 
 export const initialFoldState: FoldState = {
@@ -78,6 +87,7 @@ export const initialFoldState: FoldState = {
   commandResults: {},
   queryResults: {},
   cursors: {},
+  lastError: null,
 };
 
 export type FoldResult = { state: FoldState; outbound: readonly ClientMessage[] };
@@ -121,8 +131,10 @@ export function fold(state: FoldState, msg: ServerMessage): FoldResult {
       return { state: markReconnected(next, topic.run), outbound: [] };
     }
     case "Error":
-      // A protocol-level error is surfaced via the connection layer, not the fold.
-      return { state, outbound: [] };
+      // Surface the protocol-level error on the projection (N-1) — never silently
+      // swallowed. The connection layer renders it (R9 toast); it is a global protocol
+      // signal, not a per-surface data error, so no surface "error" state consumes it.
+      return { state: { ...state, lastError: msg.data }, outbound: [] };
     default: {
       const _never: never = msg;
       return { state: _never, outbound: [] };
@@ -161,15 +173,17 @@ function applyEvent(state: FoldState, delta: DeltaData): FoldState {
   if (delta.topic.topic === "AgentStream") {
     return foldStreamEvent(state, delta.topic.run, delta.event);
   }
-  // Fleet: fold the run roster, then append to the War-Log with its provenance.
+  // Fleet: fold the run roster, then append to the War-Log with its provenance. The
+  // append is idempotent + order-preserving (BF-3), so a live↔cold-seed overlap on the
+  // same `(topic, seq)` collapses to one entry regardless of arrival order.
   const withRuns = foldFleetEvent(state, delta.event);
   return {
     ...withRuns,
-    warLog: appendWarLog(
+    warLog: mergeWarLog(
       withRuns.warLog,
       {
         seq: delta.seq,
-        project: delta.project,
+        topic: delta.topic,
         event: delta.event,
         entity: entityForEvent(delta.event),
         causedBy: delta.caused_by,
@@ -237,9 +251,33 @@ function patchRun(state: FoldState, run: RunId, patch: (r: RunRecord) => RunReco
   return { ...state, runs: { ...state.runs, [run]: patch(prev) } };
 }
 
-/** Seed cache from a `QueryResult`; a `Roster` result also seeds the run roster. */
+/**
+ * Seed cache from a `QueryResult`. A `Roster` result also seeds the run roster; a
+ * `RecentActivity` result cold-seeds the War-Log (BF-3) — each `ActivityRow` is folded
+ * through the **same** idempotent, order-preserving append as a live `Delta`, so the
+ * cold tail and the live stream share one projection and a cold/live overlap dedups by
+ * `(topic, seq)`. The seed is a backfill of OLDER entries, so it bypasses the forward
+ * resume cursor (`foldDelta`) entirely.
+ */
 function seedQuery(state: FoldState, id: string, kind: QueryResultKind): FoldState {
   const queryResults = { ...state.queryResults, [id]: kind };
+  if (kind.query === "RecentActivity") {
+    let warLog = state.warLog;
+    for (const row of kind.items) {
+      warLog = mergeWarLog(
+        warLog,
+        {
+          seq: row.seq,
+          topic: row.topic,
+          event: row.event,
+          entity: entityForEvent(row.event),
+          causedBy: row.caused_by,
+        },
+        WAR_LOG_CAPACITY,
+      );
+    }
+    return { ...state, queryResults, warLog };
+  }
   if (kind.query !== "Roster") return { ...state, queryResults };
   const runs = { ...state.runs };
   for (const entry of kind.entries) {

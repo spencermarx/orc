@@ -152,4 +152,30 @@ describe("gateway over the real fake-agent daemon", () => {
     gw.disconnect();
     expect(gw.getSnapshot().connection).toBe("Disconnected");
   }, 60_000);
+
+  it("cold-seeds the War-Log on a fresh (project, Fleet) subscribe (BF-3)", async () => {
+    // Drive some durable Fleet activity on a first gateway (a launch fans out
+    // GoalCreated/AgentSpawned/… into the War-Log).
+    const driver = new Gateway(URL);
+    driver.connect();
+    driver.subscribeTopic(SYSTEM_PROJECT, { topic: "Fleet" });
+    launchEngineer(driver, "itest-seed-driver");
+    await waitUntil(() => driver.getSnapshot().connection === "Connected", "driver connected");
+    await waitUntil(() => driver.getSnapshot().warLog.entries.length > 0, "driver saw live activity");
+    driver.disconnect();
+
+    // A SECOND, fresh gateway cold-loads: its live subscription replays only future
+    // deltas (the War-Log is delta-only), so a non-empty dock here proves the
+    // RecentActivity cold seed folded the recent tail rather than "No recent activity".
+    const cold = new Gateway(URL);
+    cold.connect();
+    cold.subscribeTopic(SYSTEM_PROJECT, { topic: "Fleet" });
+    await waitUntil(() => cold.getSnapshot().connection === "Connected", "cold connected");
+    await waitUntil(() => cold.getSnapshot().warLog.entries.length > 0, "cold War-Log seeded");
+
+    // The seeded tail is ordered oldest→newest by seq (no inversion from a late seed).
+    const seqs = cold.getSnapshot().warLog.entries.map((e) => e.seq);
+    expect(seqs).toEqual([...seqs].sort((a, b) => a - b));
+    cold.disconnect();
+  }, 60_000);
 });

@@ -19,12 +19,8 @@ export {
   initialFoldState,
   pairKey,
   STREAM_RING_CAPACITY,
-  WAR_LOG_CAPACITY,
 } from "./fold";
 export type { FoldState, FoldResult, RunRecord, AgentStreamRing } from "./fold";
-
-export { entityForEvent, appendWarLog, EMPTY_WAR_LOG } from "./war-log";
-export type { WarLogEntry, WarLogProjection } from "./war-log";
 
 export {
   WebSocketTransport,

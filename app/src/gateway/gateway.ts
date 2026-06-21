@@ -15,6 +15,7 @@ import type {
   QueryResultKind,
   ServerMessage,
   Topic,
+  WireError,
 } from "@orc/protocol";
 
 import type { ConnectionStatus } from "./connection-status";
@@ -26,7 +27,7 @@ import {
   type FoldState,
   type RunRecord,
 } from "./fold";
-import type { WarLogProjection } from "./war-log";
+import { recentActivityQueryId, WAR_LOG_SEED_LIMIT, type WarLogProjection } from "../domain";
 import {
   webSocketTransportFactory,
   type Transport,
@@ -41,11 +42,13 @@ export type GatewaySnapshot = {
   warLog: WarLogProjection;
   commandResults: Readonly<Record<string, CommandOutcome>>;
   queryResults: Readonly<Record<string, QueryResultKind>>;
+  /** The latest protocol-level `WireError` (N-1) — surfaced via the R9 toast, never swallowed. */
+  lastError: WireError | null;
 };
 
 type Listener = () => void;
 
-type ActiveSub = { project: ProjectId; topic: Topic; seed: Query | null; refs: number };
+type ActiveSub = { project: ProjectId; topic: Topic; refs: number };
 
 export type GatewayOptions = {
   /** Inject a transport factory (defaults to the real WebSocket); reconnect delay in ms. */
@@ -65,6 +68,8 @@ export class Gateway {
 
   readonly #listeners = new Set<Listener>();
   readonly #subs = new Map<string, ActiveSub>();
+  /** Standing point-queries (Goals/GoalHistory/Cost/Beads/Roster), ref-counted by `Query.id`. */
+  readonly #queries = new Map<string, { query: Query; refs: number }>();
   /** One-shot client messages buffered until the socket is open (e.g. commands). */
   #pending: Command[] = [];
   #closedByUs = false;
@@ -118,6 +123,8 @@ export class Gateway {
     // Re-subscribe every active pair from its in-memory cursor (resume across a drop;
     // a fresh `Gateway` cold-loads from `null`), re-issuing seeds, then flush commands.
     for (const sub of this.#subs.values()) this.#sendSubscribe(sub);
+    // Re-issue every standing point-query so its result refreshes after a resume.
+    for (const { query } of this.#queries.values()) this.#rawSend({ type: "Query", data: query });
     const pending = this.#pending;
     this.#pending = [];
     for (const command of pending) this.#rawSend({ type: "Command", data: command });
@@ -143,13 +150,13 @@ export class Gateway {
 
   // ── Subscription manager (ref-counted per `(project, topic)`) ─────────────────
   /** Subscribe a `(project, topic)` pair (ref-counted); returns the unsubscribe. */
-  subscribeTopic(project: ProjectId, topic: Topic, seed: Query | null = null): () => void {
+  subscribeTopic(project: ProjectId, topic: Topic): () => void {
     const key = pairKey(project, topic);
     const existing = this.#subs.get(key);
     if (existing) {
       existing.refs += 1;
     } else {
-      const sub: ActiveSub = { project, topic, seed, refs: 1 };
+      const sub: ActiveSub = { project, topic, refs: 1 };
       this.#subs.set(key, sub);
       if (this.#connection === "Connected") this.#sendSubscribe(sub);
     }
@@ -170,8 +177,60 @@ export class Gateway {
   #sendSubscribe(sub: ActiveSub): void {
     const from = this.#state.cursors[pairKey(sub.project, sub.topic)] ?? null;
     this.#rawSend({ type: "Subscribe", data: { project: sub.project, topic: sub.topic, from } });
-    // Gateway owns query-issuance: send the seed and let the fold correlate `QueryResult` by id.
-    if (sub.seed) this.#rawSend({ type: "Query", data: sub.seed });
+    // BF-3 cold-seed: on a `(project, Fleet)` subscribe the gateway issues
+    // `RecentActivity{project, limit}` so the War-Log (and the OrchestratorSurface dock
+    // it feeds) is non-empty on cold load. The fold merge-inserts each `ActivityRow`
+    // idempotently by `(topic, seq)`, so re-issuing on reconnect-resume is harmless
+    // (a row already present from the live stream collapses to one). The id is
+    // deterministic per project so a re-issue overwrites the same `queryResults` slot.
+    if (sub.topic.topic === "Fleet") {
+      this.#rawSend({
+        type: "Query",
+        data: {
+          id: recentActivityQueryId(sub.project),
+          kind: { query: "RecentActivity", project: sub.project, limit: WAR_LOG_SEED_LIMIT },
+        },
+      });
+    }
+  }
+
+  /**
+   * Issue a standing point-query (Goals / GoalHistory / Cost / Beads / Roster) — the
+   * non-topic reads the surfaces seed. Ref-counted by `Query.id` (many consumers, one
+   * issuance), sent now if connected, and re-issued on reconnect so the result refreshes
+   * after a resume. Returns a disposer that drops one ref; on the LAST disposal it also
+   * **evicts the cached `queryResults[id]` slot** (SF-6: a standing query is not a
+   * session cache — a disposed-then-re-subscribed consumer must get a fresh result, never
+   * a stale read from before its own query lands).
+   */
+  query(query: Query): () => void {
+    const existing = this.#queries.get(query.id);
+    if (existing) {
+      existing.refs += 1;
+    } else {
+      this.#queries.set(query.id, { query, refs: 1 });
+      if (this.#connection === "Connected") this.#rawSend({ type: "Query", data: query });
+    }
+    return () => {
+      const q = this.#queries.get(query.id);
+      if (!q) return;
+      q.refs -= 1;
+      if (q.refs <= 0) {
+        this.#queries.delete(query.id);
+        this.#evictQuerySlot(query.id);
+      }
+    };
+  }
+
+  /** Drop a disposed query's cached slot so the next subscribe re-reads it fresh (SF-6). */
+  #evictQuerySlot(id: string): void {
+    if (!(id in this.#state.queryResults)) return;
+    // Spread-rest rebuilds the record on each disposal. Deliberately NOT a `Map.delete`
+    // (S2-13): at today's scale the record is small and disposals are infrequent; swap to a
+    // `Map` only if a real performance signal (a large standing-query set churning) appears.
+    const { [id]: _removed, ...rest } = this.#state.queryResults;
+    this.#state = { ...this.#state, queryResults: rest };
+    this.#recompute();
   }
 
   /** Issue a command; buffered until the socket is open, then surfaced via `CommandResult`. */
@@ -207,6 +266,7 @@ export class Gateway {
       warLog: this.#state.warLog,
       commandResults: this.#state.commandResults,
       queryResults: this.#state.queryResults,
+      lastError: this.#state.lastError,
     };
   }
 }

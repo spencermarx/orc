@@ -13,7 +13,7 @@ import type {
 import { describe, expect, it } from "vitest";
 
 import { fold, initialFoldState, pairKey, type FoldResult, type FoldState } from "./fold";
-import { entityForEvent } from "./war-log";
+import { entityForEvent } from "../domain";
 
 const P: ProjectId = "proj-system";
 const FLEET: Topic = { topic: "Fleet" };
@@ -87,7 +87,7 @@ describe("fold — Seq gap detection (Fleet, durable)", () => {
     const { state, outbound } = run(
       snapshot(FLEET, 0),
       fleet(1, { event: "DaemonReady", version: "1" }),
-      // seq jumps 1 → 3 (seq 2 lost): a gap.
+      // seq jumps 1 -> 3 (seq 2 lost): a gap.
       fleet(3, { event: "GoalCreated", goal: "g1", project: P, name: "n", branch: "b", phase: "Plan", involve: {} as never, planning_seed: null }),
     );
     expect(outbound).toContainEqual({ type: "Subscribe", data: { project: P, topic: FLEET, from: 1 } });
@@ -120,7 +120,7 @@ describe("fold — AgentStream (ephemeral, bounded ring)", () => {
   it("appends chunks and shows an honest seam on a gap (bytes are gone)", () => {
     const { state } = run(
       output("r1", 1, "fake-agent ready\n"),
-      output("r1", 3, "done thinking\n"), // a dropped chunk (seq 2) → reconnect seam
+      output("r1", 3, "done thinking\n"), // a dropped chunk (seq 2) -> reconnect seam
     );
     const ring = state.streams.r1!;
     expect(ring.chunks).toEqual(["fake-agent ready\n", "done thinking\n"]);
@@ -148,6 +148,78 @@ describe("fold — War-Log provenance", () => {
     expect(state.warLog.byCorrelation.get(corr)?.map((e) => e.seq)).toEqual([1, 2]);
     expect(state.warLog.entries[0]?.entity).toEqual({ entity: "Goal", id: "g1" });
     expect(state.warLog.entries[1]?.entity).toEqual({ entity: "Bead", id: "b1" });
+  });
+});
+
+describe("fold — War-Log cold seed (BF-3, idempotent + order-preserving)", () => {
+  // A `RecentActivity` cold seed (the recent tail) for the `(project, Fleet)` pair.
+  const seed = (...rows: { seq: number; event: EventKind; caused_by?: CorrelationId | null }[]): ServerMessage => ({
+    type: "QueryResult",
+    data: {
+      id: "recent-activity:proj-system",
+      kind: {
+        query: "RecentActivity",
+        items: rows.map((r) => ({ topic: FLEET, seq: r.seq, event: r.event, caused_by: r.caused_by ?? null })),
+      },
+    },
+  });
+  const daemonReady: EventKind = { event: "DaemonReady", version: "1" };
+  const goalCreated = (goal: string): EventKind => ({
+    event: "GoalCreated",
+    goal,
+    project: P,
+    name: goal,
+    branch: "b",
+    phase: "Plan",
+    involve: {} as never,
+    planning_seed: null,
+  });
+
+  it("cold seed alone seeds the ring, oldest->newest, preserving caused_by", () => {
+    const { state } = run(seed({ seq: 1, event: daemonReady }, { seq: 2, event: goalCreated("g1"), caused_by: "corr-1" }));
+    expect(state.warLog.entries.map((e) => e.seq)).toEqual([1, 2]);
+    expect(state.warLog.byCorrelation.get("corr-1")?.map((e) => e.seq)).toEqual([2]);
+  });
+
+  it("live-delta-before-cold-seed -> the older seed merge-inserts ahead (no inversion)", () => {
+    // The gateway issues Subscribe + Query concurrently, so a NEWER live delta can land
+    // BEFORE the cold seed of OLDER rows. The seed must merge-insert, not blind-append.
+    const { state } = run(
+      snapshot(FLEET, 4),
+      fleet(5, goalCreated("g-live")), // newer live row arrives first
+      seed({ seq: 1, event: daemonReady }, { seq: 2, event: goalCreated("g-old") }), // older tail seeds after
+    );
+    expect(state.warLog.entries.map((e) => e.seq)).toEqual([1, 2, 5]);
+  });
+
+  it("cold/live overlap on the same (topic, seq) -> exactly one entry, either order", () => {
+    // Seed-then-live.
+    const a = run(seed({ seq: 5, event: goalCreated("g") }), snapshot(FLEET, 4), fleet(5, goalCreated("g")));
+    expect(a.state.warLog.entries.map((e) => e.seq)).toEqual([5]);
+    // Live-then-seed.
+    const b = run(snapshot(FLEET, 4), fleet(5, goalCreated("g")), seed({ seq: 5, event: goalCreated("g") }));
+    expect(b.state.warLog.entries.map((e) => e.seq)).toEqual([5]);
+  });
+
+  it("cold + non-overlapping live -> both present, ordered, no dropped live seam", () => {
+    const { state } = run(
+      seed({ seq: 1, event: daemonReady }, { seq: 2, event: goalCreated("g1") }),
+      snapshot(FLEET, 2),
+      fleet(3, goalCreated("g2")),
+    );
+    expect(state.warLog.entries.map((e) => e.seq)).toEqual([1, 2, 3]);
+  });
+});
+
+describe("fold — protocol error (N-1, surfaced not swallowed)", () => {
+  it("surfaces the latest WireError on the projection", () => {
+    const { state } = run({ type: "Error", data: { error: "BadRequest", detail: "nope" } });
+    expect(state.lastError).toEqual({ error: "BadRequest", detail: "nope" });
+  });
+
+  it("is null until a protocol error arrives", () => {
+    const { state } = run(snapshot(FLEET, 0), fleet(1, { event: "DaemonReady", version: "1" }));
+    expect(state.lastError).toBeNull();
   });
 });
 
