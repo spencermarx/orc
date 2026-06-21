@@ -30,15 +30,26 @@ export {
 export { useViewport, DESKTOP_QUERY, type Viewport } from "./use-viewport";
 export { useBreadcrumbs, type BreadcrumbVM, type BreadcrumbSegment } from "./use-breadcrumbs";
 
-// Mount-scoped subscription + the typed connection status.
+// Mount-scoped subscription + standing point-query (+ single-slot read) + the typed
+// connection status.
 export { useTopic } from "./use-topic";
+export { useQuery } from "./use-query";
+export { useSlot } from "./use-slot";
 export { useConnection } from "./use-connection";
+
+// The Project §13 surface view-models (data, no JSX).
+export { useProject } from "./use-project";
+export { useGoals, type ProjectSurfaceState } from "./use-goals";
+export { useGoalCard } from "./use-goal-card";
+export { useGoalHistory } from "./use-goal-history";
+export { useCost } from "./use-cost";
 
 // Command intent (ULID-per-intent) + the read-your-writes outcome surface.
 export { useCommand, useCommandResult, type UseCommand } from "./use-command";
 
 // The R9 Rejected-toast seam (commandResults → the shell-store toast queue).
 export { useRejectionToasts } from "./use-rejection-toasts";
+export { useProtocolErrorToasts } from "./use-protocol-error-toasts";
 
 // The "N live" count (runs in a live health state from the Fleet roster).
 export { useLiveRunCount } from "./use-live-run-count";
