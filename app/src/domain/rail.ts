@@ -19,3 +19,21 @@ export function railNodeStates(
     state: current === -1 ? "pending" : index < current ? "done" : index === current ? "active" : "pending",
   }));
 }
+
+/** The canonical ordered lifecycle phases (the 8-phase rail) — pinned once (DRY). */
+export const LIFECYCLE_PHASES: readonly LifecyclePhase[] = [
+  "Investigate",
+  "Plan",
+  "Decompose",
+  "Dispatch",
+  "Setup",
+  "Build",
+  "Review",
+  "Deliver",
+];
+
+/** A phase's 1-based progress along the canonical rail (`done` of `total`) for the underline. */
+export function phaseProgress(phase: LifecyclePhase): { total: number; done: number } {
+  const idx = LIFECYCLE_PHASES.indexOf(phase);
+  return { total: LIFECYCLE_PHASES.length, done: idx < 0 ? 0 : idx + 1 };
+}

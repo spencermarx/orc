@@ -25,7 +25,9 @@ export {
   inboxSeverityTreatment,
   needsYouCount,
   costFigureLabel,
+  costRollupLabel,
   commandOutcomeTreatment,
+  wireErrorLabel,
   ALL_TREATMENTS,
 } from "./treatments";
 
@@ -46,8 +48,24 @@ export {
 } from "./dock";
 
 // Pure selectors over the seeded query-results map (roster/beads/inbox/cost slices).
-export type { QueryResults } from "./queries";
-export { rosterFrom, beadsFrom, dependenciesFrom, inboxFrom, beadForRun, costFigureFor } from "./queries";
+export type { QueryResults, QuerySlot } from "./queries";
+export {
+  rosterFrom,
+  beadsFrom,
+  dependenciesFrom,
+  inboxFrom,
+  beadForRun,
+  costFigureFor,
+  goalStatusFrom,
+  // Id-keyed slot narrowers (the Project §13 per-slice reads — B-1 / SF-1).
+  projectFromSlot,
+  goalsFromSlot,
+  goalHistoryFromSlot,
+  inboxFromSlot,
+  beadsFromSlot,
+  rosterFromSlot,
+  costFromSlot,
+} from "./queries";
 
 // Compact relative-age formatter (the bead-card footer).
 export { formatAge } from "./age";
@@ -56,12 +74,38 @@ export { formatAge } from "./age";
 export type { WarLogRowLabel } from "./war-log-row";
 export { warLogRowLabel } from "./war-log-row";
 
-// Lifecycle-rail node-state.
+// The War-Log projection — the pure projection the gateway fold appends into and the
+// Project surface's goal-activity feed reads (M1: the FOLDED, deduped War-Log).
+export type { WarLogEntry, WarLogProjection, FeedGlyph, GoalActivityRow } from "./war-log";
+export {
+  EMPTY_WAR_LOG,
+  warLogKey,
+  entityForEvent,
+  mergeWarLog,
+  goalActivityFrom,
+  ACTIVITY_FEED_LIMIT,
+  WAR_LOG_CAPACITY,
+  WAR_LOG_SEED_LIMIT,
+} from "./war-log";
+
+// Lifecycle-rail node-state + the canonical phase order / progress.
 export type { RailNode, RailNodeState } from "./rail";
-export { railNodeStates } from "./rail";
+export { railNodeStates, LIFECYCLE_PHASES, phaseProgress } from "./rail";
 
 // Idempotency-key rule.
 export { newIdempotencyKey, isIdempotencyKey } from "./idempotency";
+
+// The query-id convention (the useQuery/useSlot/gateway-seed contract — S2-2).
+export {
+  projectsQueryId,
+  goalsQueryId,
+  inboxQueryId,
+  goalHistoryQueryId,
+  beadsQueryId,
+  rosterQueryId,
+  costQueryId,
+  recentActivityQueryId,
+} from "./query-ids";
 
 // Branded chrome label + the relabelable-noun union (the relabel MAP is the gateway's).
 export type { ChromeLabel, ChromeTerm } from "./chrome";

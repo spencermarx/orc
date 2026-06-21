@@ -15,6 +15,7 @@ import type {
   Harness,
   InboxEntry,
   RunState,
+  WireError,
 } from "@orc/protocol";
 
 import type { ColorRole } from "./color-roles.generated";
@@ -126,6 +127,33 @@ export function costFigureLabel(figure: CostFigure, harness: Harness): CostLabel
   }
 }
 
+// ── Cost rollup pill (§13/§27). The harness-less project/goal spend rollup: a
+// neutral mono "$12 · 640k tok", or muted "cost unavailable" — never a green figure,
+// never a fabricated $0. (Distinct from `costFigureLabel`, which names the harness in
+// the per-run no-telemetry case; a rolled-up scope spans harnesses, so it does not.) ─
+export function costRollupLabel(figure: CostFigure): CostLabel {
+  switch (figure.availability) {
+    case "Known":
+      return { label: `$${figure.cost_usd.toFixed(2)} · ${formatTokens(figure.tokens)}`, treatment: "cost-known" };
+    case "Estimated":
+      return { label: `~$${figure.cost_usd.toFixed(2)} · ${formatTokens(figure.tokens)}`, treatment: "cost-estimated" };
+    case "Unavailable":
+      return { label: "cost unavailable", treatment: "cost-unavailable" };
+    default: {
+      const _never: never = figure;
+      return _never;
+    }
+  }
+}
+
+/** Compact token count — `640k tok` / `1.2M tok` / `820 tok`. */
+function formatTokens(tokens: bigint): string {
+  const n = Number(tokens);
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M tok`;
+  if (n >= 1_000) return `${Math.round(n / 1_000)}k tok`;
+  return `${n} tok`;
+}
+
 // ── Command outcome. Discriminated on `outcome` → exhaustive `switch`. Applied/
 // Duplicate are silent (read-your-writes already succeeded); Rejected surfaces an
 // inline error carrying its reason. ──────────────────────────────────────────
@@ -142,6 +170,24 @@ export function commandOutcomeTreatment(outcome: CommandOutcome): CommandOutcome
       return { kind: "Error", reason: outcome.reason, treatment: "status-blocked" };
     default: {
       const _never: never = outcome;
+      return _never;
+    }
+  }
+}
+
+// ── Protocol error (N-1). A `WireError` is a global protocol-level signal
+// (`Unauthorized`/`UnknownTopic`/`BadRequest`), surfaced as an R9 toast — exhaustive
+// `switch` + `never` default, so a new wire-error variant is a compile error here. ──
+export function wireErrorLabel(error: WireError): string {
+  switch (error.error) {
+    case "Unauthorized":
+      return "Unauthorized — the daemon rejected this client.";
+    case "UnknownTopic":
+      return "Unknown topic — a subscription was refused by the daemon.";
+    case "BadRequest":
+      return `Bad request — ${error.detail}`;
+    default: {
+      const _never: never = error;
       return _never;
     }
   }
